@@ -23,11 +23,6 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("设置").strong().size(SZ_TITLE));
-            if let Some((m, c)) = &self.msg {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(m).size(SZ_SMALL).color(*c));
-                });
-            }
         });
         ui.add_space(6.0);
         self.error_banner(ui);
@@ -48,7 +43,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
-                        "上游按优先级取第一个存活者；监听/健康参数修改后需「保存并应用」重启引擎生效",
+                        "上游按优先级取第一个存活者；转发规则优先于上游链；修改后需「保存并应用」重启引擎生效",
                     )
                     .size(SZ_TINY)
                     .color(p.weak),
@@ -76,29 +71,18 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new("排除名单（命中直连，不经上游）")
-                    .size(SZ_SMALL)
-                    .color(p.weak),
-            );
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut self.bypass_text)
-                        .desired_rows(3)
-                        .desired_width(ui.available_width())
-                        .font(egui::TextStyle::Monospace),
-                )
-                .changed()
-            {
-                self.dirty = true;
-            }
-            ui.label(
-                egui::RichText::new(
-                    "每行一条：example.com 含子域；*.a.com 仅子域；192.168.* 前缀通配；IP 精确",
-                )
-                .size(SZ_TINY)
-                .color(p.weak),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("直连目标请在「转发规则」中配置")
+                        .size(SZ_SMALL)
+                        .color(p.weak),
+                );
+                if styled_button_ex(ui, "前往转发规则", ButtonVariant::Ghost, self.dark, 24.0)
+                    .clicked()
+                {
+                    self.page = super::Page::Rules;
+                }
+            });
             ui.add_space(6.0);
             let mut on = self.dark;
             if switch_row(ui, self.dark, "深色主题", "浅色 / 深色即时切换", &mut on) {

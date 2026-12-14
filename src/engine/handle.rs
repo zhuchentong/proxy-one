@@ -1,8 +1,6 @@
 //! 引擎生命周期：在后台线程中运行 tokio runtime，并提供启动/停止控制。
 
-use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -23,6 +21,7 @@ pub struct EngineHandle {
     state: Arc<StateStore>,
     worker: Option<Worker>,
     test_tx: Option<mpsc::UnboundedSender<()>>,
+    pool_tx: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl EngineHandle {
@@ -31,6 +30,14 @@ impl EngineHandle {
             state: Arc::new(StateStore::new(cfg)),
             worker: None,
             test_tx: None,
+            pool_tx: None,
+        }
+    }
+
+    /// 触发一次 CF 优选池的手动刷新（引擎运行中才有效）。
+    pub fn refresh_pool(&self) {
+        if let Some(tx) = &self.pool_tx {
+            let _ = tx.send(());
         }
     }
 
@@ -93,6 +100,7 @@ impl EngineHandle {
         let (stop_tx, stop_rx) = watch::channel(false);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (test_tx, test_rx) = mpsc::unbounded_channel();
+        let (pool_tx, pool_rx) = mpsc::unbounded_channel();
         let spawn_result = std::thread::Builder::new()
             .name("proxyone-engine".into())
             .spawn(move || {
@@ -107,7 +115,7 @@ impl EngineHandle {
                         return;
                     }
                 };
-                rt.block_on(engine_main(cfg, state, test_rx, stop_rx));
+                rt.block_on(engine_main(cfg, state, test_rx, pool_rx, stop_rx));
                 rt.shutdown_timeout(Duration::from_secs(1));
                 let _ = done_tx.send(());
             });
@@ -115,6 +123,7 @@ impl EngineHandle {
             Ok(_join) => {
                 self.worker = Some(Worker { stop_tx, done_rx });
                 self.test_tx = Some(test_tx);
+                self.pool_tx = Some(pool_tx);
             }
             Err(e) => {
                 self.state
@@ -126,6 +135,7 @@ impl EngineHandle {
     /// 停止引擎并等待线程退出；线程卡死时最多阻塞 8 秒后放弃等待。
     pub fn stop(&mut self) {
         self.test_tx = None;
+        self.pool_tx = None;
         if let Some(w) = self.worker.take() {
             let _ = w.stop_tx.send(true);
             let _ = w.done_rx.recv_timeout(Duration::from_secs(8));
@@ -137,6 +147,7 @@ async fn engine_main(
     cfg: Arc<Config>,
     state: Arc<StateStore>,
     test_rx: mpsc::UnboundedReceiver<()>,
+    pool_rx: mpsc::UnboundedReceiver<()>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     state.set_phase(Phase::Starting, &cfg.general.listen, None);
@@ -157,13 +168,7 @@ async fn engine_main(
         .unwrap_or_else(|_| cfg.general.listen.clone());
 
     let (health_tx, health_rx) = mpsc::unbounded_channel();
-    let ctx = Arc::new(EngineCtx {
-        cfg: cfg.clone(),
-        state: state.clone(),
-        health_tx: health_tx.clone(),
-        kind_cache: Mutex::new(HashMap::new()),
-        url_warned: AtomicBool::new(false),
-    });
+    let ctx = EngineCtx::new(cfg.clone(), state.clone(), health_tx.clone());
 
     state.set_phase(Phase::Running, &addr, None);
     state.log(
@@ -173,6 +178,12 @@ async fn engine_main(
     if cfg.upstreams.is_empty() {
         state.log(LogLevel::Warn, "未配置任何上游，请求将全部直连");
     }
+    if !cfg.routes.is_empty() {
+        state.log(
+            LogLevel::Info,
+            format!("转发规则 {} 条（first-match）", cfg.routes.len()),
+        );
+    }
 
     let srv = tokio::spawn(server::run(listener, ctx.clone(), stop_rx.clone()));
     let hlth = tokio::spawn(health::run(
@@ -181,7 +192,8 @@ async fn engine_main(
         test_rx,
         stop_rx.clone(),
     ));
-    let rates = tokio::spawn(super::rates::run(ctx, stop_rx.clone()));
+    let rates = tokio::spawn(super::rates::run(ctx.clone(), stop_rx.clone()));
+    let cf = tokio::spawn(super::cf::run(ctx.pool.clone(), stop_rx.clone(), pool_rx));
     let _ = health_tx.send(()); // 启动即做一轮健康检查
 
     let _ = stop_rx.changed().await;
@@ -190,6 +202,7 @@ async fn engine_main(
     srv.abort();
     hlth.abort();
     rates.abort();
+    cf.abort();
     tokio::time::sleep(Duration::from_millis(150)).await;
     state.log(LogLevel::Info, "引擎已停止");
     state.set_phase(Phase::Stopped, &addr, None);

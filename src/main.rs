@@ -25,14 +25,21 @@ fn main() -> eframe::Result<()> {
     let dark = loaded.config.general.theme != "light";
 
     if headless {
-        run_headless(loaded.config);
+        run_headless(loaded);
         return Ok(());
     }
     run_gui(loaded, dark, minimized)
 }
 
 /// 无界面常驻模式：Ctrl+C 优雅退出。
-fn run_headless(cfg: config::Config) {
+fn run_headless(loaded: LoadedConfig) {
+    for w in &loaded.warnings {
+        eprintln!("[WARN] {w}");
+    }
+    if let Some(e) = &loaded.parse_error {
+        eprintln!("[ERROR] {}", e.message);
+    }
+    let cfg = loaded.config;
     let mut engine = engine::EngineHandle::new(&cfg);
     engine.start(cfg);
     let rt = tokio::runtime::Runtime::new().expect("创建 tokio runtime 失败");
@@ -64,13 +71,23 @@ fn run_gui(loaded: LoadedConfig, dark: bool, minimized: bool) -> eframe::Result<
             // SVG 图标（侧边栏 Lucide 图标）按显示尺寸光栅化所需
             egui_extras::install_image_loaders(&cc.egui_ctx);
             let mut app = ui::App::new(loaded);
-            match platform::tray::TrayHandle::new(cc.egui_ctx.clone()) {
-                Ok(t) => app.set_tray(t),
-                Err(e) => eprintln!("托盘初始化失败: {e:#}"),
-            }
+            let has_tray = match platform::tray::TrayHandle::new(cc.egui_ctx.clone()) {
+                Ok(t) => {
+                    app.set_tray(t);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("托盘初始化失败: {e:#}");
+                    false
+                }
+            };
             if minimized {
-                cc.egui_ctx
-                    .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+                if has_tray {
+                    cc.egui_ctx
+                        .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+                } else {
+                    eprintln!("托盘不可用，忽略 --minimized，保持窗口可见");
+                }
             }
             Ok(Box::new(app))
         }),

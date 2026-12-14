@@ -85,11 +85,6 @@ impl App {
                 ui.label(egui::RichText::new("·").color(p.weak));
                 ui.label(egui::RichText::new("当前上游").size(SZ_SMALL).color(p.weak));
                 chip(ui, snap.active.as_deref().unwrap_or("—"), GREEN, p.chip);
-                if let Some((m, c)) = &self.msg {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(m).size(SZ_SMALL).color(*c));
-                    });
-                }
             });
             // 行 4（可选）：累计转发流量与连接数（有活动才显示）
             if tot_conns > 0 || tot_up > 0 || tot_down > 0 {
@@ -113,7 +108,7 @@ impl App {
         let p = palette(self.dark);
         card(ui, p.card, RED, |ui| {
             ui.label(
-                egui::RichText::new(format!("⚠ 配置解析失败，使用默认配置：{pe}"))
+                egui::RichText::new(format!("⚠ 配置加载失败，使用默认配置：{}", pe.message))
                     .size(SZ_SMALL)
                     .color(RED),
             );
@@ -368,6 +363,18 @@ impl App {
     /// 页脚：未保存标记 + 「保存并应用」。自带 8px 底部留白，
     /// 按钮永不贴住窗口下边缘；调用方的预算应预留 [`App::FOOTER_H`] 高度。
     pub(crate) fn footer(&mut self, ui: &mut egui::Ui) {
+        let can_save = self.dirty || self.parse_error.is_some();
+        let running = self.engine.is_running();
+        let label = if running {
+            "保存并应用"
+        } else {
+            "保存配置"
+        };
+        let hint = if running {
+            "保存后将重启引擎，现有连接会断开"
+        } else {
+            "保存配置（引擎未运行，不会重启）"
+        };
         ui.horizontal(|ui| {
             if self.dirty {
                 ui.label(
@@ -375,10 +382,28 @@ impl App {
                         .size(SZ_SMALL)
                         .color(ORANGE),
                 );
+            } else if self.parse_error.is_some() {
+                ui.label(
+                    egui::RichText::new("● 配置需修复后保存")
+                        .size(SZ_SMALL)
+                        .color(RED),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("无未保存修改")
+                        .size(SZ_SMALL)
+                        .color(palette(self.dark).weak),
+                );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if styled_button(ui, "保存并应用", ButtonVariant::Primary, self.dark).clicked()
-                {
+                let clicked = ui
+                    .add_enabled_ui(can_save, |ui| {
+                        styled_button(ui, label, ButtonVariant::Primary, self.dark)
+                            .on_hover_text(hint)
+                            .clicked()
+                    })
+                    .inner;
+                if clicked {
                     self.save_and_apply();
                 }
             });
@@ -438,7 +463,7 @@ impl App {
 }
 
 /// 行内幽灵图标钮：透明底、按传入色着色（hover 排用弱化色避免行高抖动）。
-fn row_icon_button(
+pub(crate) fn row_icon_button(
     ui: &mut egui::Ui,
     glyph: &str,
     tooltip: &str,

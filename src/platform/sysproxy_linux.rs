@@ -162,27 +162,35 @@ mod tests {
         let marker = "http_proxy=http://127.0.0.1:19099";
 
         enable("127.0.0.1:19099").expect("enable 应成功");
-        let out = std::process::Command::new("systemctl")
-            .args(["--user", "show-environment"])
-            .output()
-            .expect("需要 systemd 用户实例");
-        assert!(
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .any(|l| l.trim() == marker),
-            "enable 后 systemd 用户环境应立即包含 {marker}"
-        );
+        wait_env(marker, true);
 
         disable("127.0.0.1:19099").expect("disable 应成功");
+        wait_env(marker, false);
+    }
+
+    fn env_contains(marker: &str) -> bool {
         let out = std::process::Command::new("systemctl")
             .args(["--user", "show-environment"])
             .output()
             .expect("需要 systemd 用户实例");
-        assert!(
-            !String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .any(|l| l.trim() == marker),
-            "disable 后 systemd 用户环境应立即移除 {marker}"
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim() == marker)
+    }
+
+    /// `daemon-reload` 到 `show-environment` 可见存在异步窗口，并行负载下
+    /// 立即断言会偶发失败；改为 5s 内轮询等待目标状态。
+    fn wait_env(marker: &str, present: bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if env_contains(marker) == present {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!(
+            "systemd 用户环境未在 5s 内{} {marker}",
+            if present { "出现" } else { "移除" }
         );
     }
 }

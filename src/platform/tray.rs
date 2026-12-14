@@ -458,6 +458,7 @@ mod tests {
             upstreams,
             active: active.map(|s| s.to_string()),
             logs: Vec::new(),
+            pool: Default::default(),
         }
     }
 

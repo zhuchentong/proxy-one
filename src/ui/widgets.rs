@@ -60,18 +60,23 @@ pub(crate) fn styled_button_ex(
     height: f32,
 ) -> egui::Response {
     let p = palette(dark);
-    let (fill, text_color, stroke) = match variant {
-        ButtonVariant::Primary => (GREEN, egui::Color32::WHITE, egui::Stroke::NONE),
-        ButtonVariant::Danger => (
-            RED.gamma_multiply(0.16),
-            RED,
-            egui::Stroke::new(1.0, RED.gamma_multiply(0.55)),
-        ),
-        ButtonVariant::Ghost => (
-            egui::Color32::TRANSPARENT,
-            p.text,
-            egui::Stroke::new(1.0, p.card_stroke),
-        ),
+    let enabled = ui.is_enabled();
+    let (fill, text_color, stroke) = if !enabled {
+        (p.hover, p.weak, egui::Stroke::new(1.0, p.card_stroke))
+    } else {
+        match variant {
+            ButtonVariant::Primary => (GREEN, egui::Color32::WHITE, egui::Stroke::NONE),
+            ButtonVariant::Danger => (
+                RED.gamma_multiply(0.16),
+                RED,
+                egui::Stroke::new(1.0, RED.gamma_multiply(0.55)),
+            ),
+            ButtonVariant::Ghost => (
+                egui::Color32::TRANSPARENT,
+                p.text,
+                egui::Stroke::new(1.0, p.card_stroke),
+            ),
+        }
     };
     let font_size = if height >= 26.0 { 12.5 } else { 11.0 };
     ui.add(

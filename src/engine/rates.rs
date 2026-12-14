@@ -74,20 +74,11 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::engine::state::StateStore;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
 
     fn ctx() -> Arc<EngineCtx> {
         let cfg = Config::default();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        Arc::new(EngineCtx {
-            cfg: Arc::new(cfg.clone()),
-            state: Arc::new(StateStore::new(&cfg)),
-            health_tx: tx,
-            kind_cache: Mutex::new(HashMap::new()),
-            url_warned: AtomicBool::new(false),
-        })
+        EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx)
     }
 
     #[test]

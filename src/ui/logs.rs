@@ -119,6 +119,17 @@ impl App {
                 level_toggle(ui, self.dark, "OK", GREEN, &mut self.log_levels.ok);
                 level_toggle(ui, self.dark, "WARN", YELLOW, &mut self.log_levels.warn);
                 level_toggle(ui, self.dark, "ERR", RED, &mut self.log_levels.error);
+                ui.add_space(6.0);
+                let mut follow = self.log_follow;
+                if ui.checkbox(&mut follow, "跟随最新").changed() {
+                    self.log_follow = follow;
+                }
+                if !self.log_follow
+                    && styled_button_ex(ui, "跳到最新", ButtonVariant::Ghost, self.dark, 22.0)
+                        .clicked()
+                {
+                    self.log_follow = true;
+                }
                 if filtered
                     && styled_button_ex(ui, "重置", ButtonVariant::Ghost, self.dark, 22.0)
                         .on_hover_text("恢复显示全部级别并清除关键字")
@@ -146,7 +157,7 @@ impl App {
         let body_h = Self::page_body_height(ui, 60.0);
         egui::ScrollArea::vertical()
             .id_salt("logs-page")
-            .stick_to_bottom(true)
+            .stick_to_bottom(self.log_follow)
             .auto_shrink([false, false])
             .max_height(body_h)
             .show(ui, |ui| {

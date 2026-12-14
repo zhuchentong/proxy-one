@@ -34,8 +34,11 @@ pub struct General {
     pub sysproxy: bool,
     /// 排除名单：命中的目标直连、不经上游。匹配语义见
     /// `engine::router::is_bypassed`（域名后缀 / `*.子域` / `前缀*` / IP 字面量）。
-    #[serde(default = "d_bypass")]
+    #[serde(default = "d_bypass", skip_serializing_if = "Vec::is_empty")]
     pub bypass_hosts: Vec<String>,
+    /// 是否已经提示过「关闭窗口后驻留托盘」；勾选「不再提示」后置为 true。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub close_hint_shown: bool,
 }
 
 impl Default for General {
@@ -46,6 +49,7 @@ impl Default for General {
             forward_log: d_forward_log(),
             sysproxy: false,
             bypass_hosts: d_bypass(),
+            close_hint_shown: false,
         }
     }
 }
@@ -57,13 +61,8 @@ fn d_bypass() -> Vec<String> {
         .collect()
 }
 
-/// 把设置页多行文本解析成排除名单：按行拆分、去两端空白、丢空行（保持出现顺序）。
-pub(crate) fn parse_host_list(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn d_listen() -> String {
@@ -152,6 +151,282 @@ fn d_true() -> bool {
     true
 }
 
+/// 转发动作：`proxy` 经上游链、`direct` 系统 DNS 直连、`cf` 拨 Cloudflare 优选 IP。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RouteAction {
+    #[default]
+    Proxy,
+    Direct,
+    Cf,
+    /// 未知取值：加载期降级为 [`RouteAction::Proxy`] 并告警，避免整份配置解析失败。
+    Unknown,
+}
+
+impl RouteAction {
+    pub fn key(self) -> &'static str {
+        match self {
+            RouteAction::Proxy => "proxy",
+            RouteAction::Direct => "direct",
+            RouteAction::Cf => "cf",
+            RouteAction::Unknown => "proxy",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RouteAction::Proxy => "代理",
+            RouteAction::Direct => "直连",
+            RouteAction::Cf => "CF 优选",
+            RouteAction::Unknown => "代理",
+        }
+    }
+}
+
+impl Serialize for RouteAction {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteAction {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "proxy" => RouteAction::Proxy,
+            "direct" => RouteAction::Direct,
+            "cf" => RouteAction::Cf,
+            _ => RouteAction::Unknown,
+        })
+    }
+}
+
+/// CF 优选的排序策略：`latency` 延迟优先、`throughput` 吞吐优先。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RouteStrategy {
+    #[default]
+    Latency,
+    Throughput,
+    Unknown,
+}
+
+impl RouteStrategy {
+    pub fn key(self) -> &'static str {
+        match self {
+            RouteStrategy::Latency => "latency",
+            RouteStrategy::Throughput => "throughput",
+            RouteStrategy::Unknown => "latency",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RouteStrategy::Latency => "延迟优先",
+            RouteStrategy::Throughput => "吞吐优先",
+            RouteStrategy::Unknown => "延迟优先",
+        }
+    }
+}
+
+impl Serialize for RouteStrategy {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteStrategy {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "throughput" => RouteStrategy::Throughput,
+            "latency" => RouteStrategy::Latency,
+            _ => RouteStrategy::Unknown,
+        })
+    }
+}
+
+/// 一条转发规则：按配置顺序 first-match，命中即停。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteRule {
+    /// 匹配模式：精确域名 / 域名后缀 / `*.子域` / 前缀 `*` / IP 字面量。
+    pub host: String,
+    /// 仅匹配该端口；缺省表示任意端口。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub action: RouteAction,
+    /// 仅覆盖全局策略；`None` 继承 `[cf_pool] strategy`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<RouteStrategy>,
+    /// `cf` 手写候选 IP；非空时优先于池，池始终作为兜底。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
+    /// `cf` 探活路径（校验证书与状态码用）。
+    #[serde(default = "d_test_path", skip_serializing_if = "is_root_path")]
+    pub test_path: String,
+    /// `proxy` 动作强制使用的上游名；空串表示按优先级链。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream: String,
+    #[serde(default = "d_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// 已废弃：旧配置的 `use_pool` 仅用于加载告警，不再序列化。
+    #[serde(default, rename = "use_pool", skip_serializing)]
+    pub legacy_use_pool: Option<bool>,
+}
+
+impl Default for RouteRule {
+    fn default() -> Self {
+        RouteRule {
+            host: String::new(),
+            port: None,
+            action: RouteAction::Proxy,
+            strategy: None,
+            candidates: Vec::new(),
+            test_path: d_test_path(),
+            upstream: String::new(),
+            enabled: true,
+            legacy_use_pool: None,
+        }
+    }
+}
+
+fn d_test_path() -> String {
+    "/".into()
+}
+
+fn is_root_path(path: &String) -> bool {
+    path == "/"
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn is_latency(s: &RouteStrategy) -> bool {
+    *s == RouteStrategy::Latency
+}
+
+fn pool_is_default(p: &CfPool) -> bool {
+    *p == CfPool::default()
+}
+
+/// CF 优选池参数（全局）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CfPool {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// 全局默认排序策略；规则可用 `strategy` 单独覆盖。
+    #[serde(default, skip_serializing_if = "is_latency")]
+    pub strategy: RouteStrategy,
+    /// 采集来源：`seed` / `dns` / `range`。
+    #[serde(default = "d_sources")]
+    pub sources: Vec<String>,
+    #[serde(default = "d_refresh")]
+    pub refresh_secs: u64,
+    #[serde(default = "d_revalidate")]
+    pub revalidate_secs: u64,
+    #[serde(default = "d_health")]
+    pub health_secs: u64,
+    #[serde(default = "d_scan_sample")]
+    pub scan_sample: u32,
+    #[serde(default = "d_scan_concurrency")]
+    pub scan_concurrency: u32,
+    #[serde(default = "d_probe_concurrency")]
+    pub probe_concurrency: u32,
+    #[serde(default = "d_dial_timeout_ms")]
+    pub dial_timeout_ms: u64,
+    #[serde(default = "d_probe_timeout_secs")]
+    pub probe_timeout_secs: u64,
+    #[serde(default = "d_max_hosts")]
+    pub max_hosts: usize,
+    #[serde(default = "d_max_candidates")]
+    pub max_candidates: usize,
+    /// 绝对延迟门槛（毫秒）；0 表示只做相对排序。
+    #[serde(default)]
+    pub max_latency_ms: u64,
+    #[serde(default = "d_throughput_bytes")]
+    pub throughput_bytes: u64,
+    #[serde(default = "d_throughput_top_n")]
+    pub throughput_top_n: usize,
+    #[serde(default = "d_rotate_candidates")]
+    pub rotate_candidates: usize,
+    #[serde(default = "d_budget_mb")]
+    pub budget_mb_per_refresh: u64,
+}
+
+impl Default for CfPool {
+    fn default() -> Self {
+        CfPool {
+            enabled: true,
+            strategy: RouteStrategy::Latency,
+            sources: d_sources(),
+            refresh_secs: d_refresh(),
+            revalidate_secs: d_revalidate(),
+            health_secs: d_health(),
+            scan_sample: d_scan_sample(),
+            scan_concurrency: d_scan_concurrency(),
+            probe_concurrency: d_probe_concurrency(),
+            dial_timeout_ms: d_dial_timeout_ms(),
+            probe_timeout_secs: d_probe_timeout_secs(),
+            max_hosts: d_max_hosts(),
+            max_candidates: d_max_candidates(),
+            max_latency_ms: 0,
+            throughput_bytes: d_throughput_bytes(),
+            throughput_top_n: d_throughput_top_n(),
+            rotate_candidates: d_rotate_candidates(),
+            budget_mb_per_refresh: d_budget_mb(),
+        }
+    }
+}
+
+fn d_sources() -> Vec<String> {
+    ["seed", "dns", "range"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+fn d_refresh() -> u64 {
+    7 * 24 * 3600
+}
+fn d_revalidate() -> u64 {
+    24 * 3600
+}
+fn d_health() -> u64 {
+    600
+}
+fn d_scan_sample() -> u32 {
+    1500
+}
+fn d_scan_concurrency() -> u32 {
+    32
+}
+fn d_probe_concurrency() -> u32 {
+    6
+}
+fn d_dial_timeout_ms() -> u64 {
+    1500
+}
+fn d_probe_timeout_secs() -> u64 {
+    4
+}
+fn d_max_hosts() -> usize {
+    32
+}
+fn d_max_candidates() -> usize {
+    12
+}
+fn d_throughput_bytes() -> u64 {
+    256 * 1024
+}
+fn d_throughput_top_n() -> usize {
+    24
+}
+fn d_rotate_candidates() -> usize {
+    3
+}
+fn d_budget_mb() -> u64 {
+    15
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -162,6 +437,12 @@ pub struct Config {
     pub update: UpdateCfg,
     #[serde(default = "default_upstreams")]
     pub upstreams: Vec<UpstreamConfig>,
+    /// 转发规则表：first-match，优先于 `general.bypass_hosts` 与上游链。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteRule>,
+    /// CF 优选池参数；全默认时整个段不落盘。
+    #[serde(default, skip_serializing_if = "pool_is_default")]
+    pub cf_pool: CfPool,
 }
 
 impl Default for Config {
@@ -171,8 +452,149 @@ impl Default for Config {
             health: Health::default(),
             update: UpdateCfg::default(),
             upstreams: default_upstreams(),
+            routes: Vec::new(),
+            cf_pool: CfPool::default(),
         }
     }
+}
+
+/// 加载期清洗：丢弃非法规则、降级未知取值、收敛数值参数。
+///
+/// 返回的告警由调用方写入日志；任何情况下都不 panic，保证坏配置不会
+/// 让整个应用回退到默认配置。
+pub fn sanitize(cfg: &mut Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let upstream_names: Vec<String> = cfg.upstreams.iter().map(|u| u.name.clone()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(cfg.routes.len());
+    for mut r in cfg.routes.drain(..) {
+        r.host = r.host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if r.host.is_empty() {
+            warnings.push("转发规则缺少 host，已忽略".into());
+            continue;
+        }
+        let ip_literal = r.host.parse::<std::net::IpAddr>().is_ok();
+        if r.host.contains('/') || (r.host.contains(':') && !ip_literal) {
+            warnings.push(format!("转发规则 host 非法（{}），已忽略", r.host));
+            continue;
+        }
+        if r.action == RouteAction::Unknown {
+            warnings.push(format!("规则 {}: 未知动作，已按代理处理", r.host));
+            r.action = RouteAction::Proxy;
+        }
+        if r.strategy == Some(RouteStrategy::Unknown) {
+            r.strategy = None;
+        }
+        if r.legacy_use_pool.take().is_some() {
+            warnings.push(format!(
+                "规则 {}: use_pool 已废弃（手写候选优先、池始终兜底），已忽略",
+                r.host
+            ));
+        }
+        if !r.test_path.starts_with('/') {
+            r.test_path.insert(0, '/');
+        }
+        if r.action == RouteAction::Proxy
+            && !r.upstream.is_empty()
+            && !upstream_names.iter().any(|n| n == &r.upstream)
+        {
+            warnings.push(format!(
+                "规则 {}: 上游 [{}] 不存在，已改为按优先级链",
+                r.host, r.upstream
+            ));
+            r.upstream.clear();
+        }
+        if r.action == RouteAction::Cf {
+            let mut cands = Vec::new();
+            for c in r.candidates.drain(..) {
+                match c.trim().parse::<std::net::IpAddr>() {
+                    Ok(ip) => {
+                        let s = ip.to_string();
+                        if !cands.contains(&s) {
+                            cands.push(s);
+                        }
+                    }
+                    Err(_) => {
+                        warnings.push(format!("规则 {}: 候选 IP 非法（{c}），已丢弃", r.host))
+                    }
+                }
+            }
+            r.candidates = cands;
+        }
+        let key = (r.host.clone(), r.port);
+        if !seen.insert(key) {
+            warnings.push(format!(
+                "规则 {} 端口 {} 重复，仅第一条生效",
+                r.host,
+                r.port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "任意".into())
+            ));
+        }
+        kept.push(r);
+    }
+    cfg.routes = kept;
+
+    let p = &mut cfg.cf_pool;
+    if p.strategy == RouteStrategy::Unknown {
+        p.strategy = RouteStrategy::Latency;
+    }
+    p.scan_sample = p.scan_sample.clamp(1, 20_000);
+    p.scan_concurrency = p.scan_concurrency.clamp(1, 256);
+    p.probe_concurrency = p.probe_concurrency.clamp(1, 64);
+    p.max_hosts = p.max_hosts.clamp(1, 256);
+    p.max_candidates = p.max_candidates.clamp(1, 64);
+    p.rotate_candidates = p.rotate_candidates.clamp(1, 16);
+    p.throughput_top_n = p.throughput_top_n.clamp(0, 256);
+    p.budget_mb_per_refresh = p.budget_mb_per_refresh.clamp(1, 1024);
+    p.dial_timeout_ms = p.dial_timeout_ms.clamp(200, 10_000);
+    p.probe_timeout_secs = p.probe_timeout_secs.clamp(1, 30);
+    p.refresh_secs = p.refresh_secs.max(60);
+    p.revalidate_secs = p.revalidate_secs.max(60);
+    p.health_secs = p.health_secs.max(30);
+    let known = ["seed", "dns", "range"];
+    p.sources.retain(|s| known.contains(&s.as_str()));
+    if p.sources.is_empty() {
+        p.sources = d_sources();
+    }
+    warnings
+}
+
+/// 把旧版 `general.bypass_hosts` 迁移为 `action = "direct"` 的规则。
+///
+/// 迁移项置于规则表**顶部**，保持「排除名单命中即直连」的旧语义；
+/// 已有同 host 规则时跳过（显式规则优先）。返回迁移条数并清空原名单。
+pub fn migrate_legacy_bypass(cfg: &mut Config) -> usize {
+    if cfg.general.bypass_hosts.is_empty() {
+        return 0;
+    }
+    let mut existing: std::collections::HashSet<String> =
+        cfg.routes.iter().map(|r| r.host.clone()).collect();
+    let mut migrated = Vec::new();
+    for raw in cfg.general.bypass_hosts.drain(..) {
+        let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.contains('/') {
+            continue;
+        }
+        let ip_literal = host.parse::<std::net::IpAddr>().is_ok();
+        if host.contains(':') && !ip_literal {
+            continue;
+        }
+        if !existing.insert(host.clone()) {
+            continue;
+        }
+        migrated.push(RouteRule {
+            host,
+            action: RouteAction::Direct,
+            ..RouteRule::default()
+        });
+    }
+    let count = migrated.len();
+    if count > 0 {
+        migrated.append(&mut cfg.routes);
+        cfg.routes = migrated;
+    }
+    count
 }
 
 fn default_upstreams() -> Vec<UpstreamConfig> {
@@ -199,7 +621,34 @@ fn default_upstreams() -> Vec<UpstreamConfig> {
 pub struct LoadedConfig {
     pub config: Config,
     pub path: PathBuf,
-    pub parse_error: Option<String>,
+    pub parse_error: Option<LoadError>,
+    /// 加载期清洗告警（非法规则被丢弃/降级等），启动后写入日志。
+    pub warnings: Vec<String>,
+}
+
+/// 配置加载失败的类型：只有 [`LoadErrorKind::Parse`] 适合在覆盖前备份原文件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadErrorKind {
+    Parse,
+    Read,
+    Dir,
+    Write,
+}
+
+/// 配置加载错误：类型用于保存策略，消息用于 UI 展示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadError {
+    pub kind: LoadErrorKind,
+    pub message: String,
+}
+
+impl LoadError {
+    fn new(kind: LoadErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -293,18 +742,38 @@ pub fn load_or_create() -> LoadedConfig {
         if path.exists() {
             match std::fs::read_to_string(path) {
                 Ok(text) => match toml::from_str::<Config>(&text) {
-                    Ok(cfg) => {
+                    Ok(mut cfg) => {
+                        let mut warnings = sanitize(&mut cfg);
+                        let migrated = migrate_legacy_bypass(&mut cfg);
+                        if migrated > 0 || !warnings.is_empty() {
+                            let saved = save(path, &cfg);
+                            if migrated > 0 {
+                                let note = format!(
+                                    "已将 {migrated} 条旧版排除名单迁移为直连规则（置于规则表顶部）"
+                                );
+                                match saved {
+                                    Ok(()) => warnings.push(format!("{note}，并已写回配置")),
+                                    Err(e) => {
+                                        warnings.push(format!("{note}，但写回配置失败: {e:#}"))
+                                    }
+                                }
+                            } else if let Err(e) = saved {
+                                warnings.push(format!("配置规范化后写回失败: {e:#}"));
+                            }
+                        }
                         return LoadedConfig {
                             config: cfg,
                             path: path.clone(),
                             parse_error: None,
+                            warnings,
                         };
                     }
                     Err(e) => {
                         return LoadedConfig {
                             config: Config::default(),
                             path: path.clone(),
-                            parse_error: Some(e.to_string()),
+                            parse_error: Some(LoadError::new(LoadErrorKind::Parse, e.to_string())),
+                            warnings: Vec::new(),
                         };
                     }
                 },
@@ -312,7 +781,11 @@ pub fn load_or_create() -> LoadedConfig {
                     return LoadedConfig {
                         config: Config::default(),
                         path: path.clone(),
-                        parse_error: Some(format!("读取失败: {e}")),
+                        parse_error: Some(LoadError::new(
+                            LoadErrorKind::Read,
+                            format!("读取失败: {e}"),
+                        )),
+                        warnings: Vec::new(),
                     };
                 }
             }
@@ -333,25 +806,35 @@ pub fn load_or_create() -> LoadedConfig {
         .map(|d| d.join("config.toml"))
         .or_else(|| candidates.first().cloned())
         .unwrap_or_else(|| PathBuf::from("config.toml"));
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    migrate_legacy_bypass(&mut cfg);
     if let Err(e) = target.parent().map_or(Ok(()), std::fs::create_dir_all) {
         return LoadedConfig {
             config: cfg,
             path: target,
-            parse_error: Some(format!("创建配置目录失败: {e}")),
+            parse_error: Some(LoadError::new(
+                LoadErrorKind::Dir,
+                format!("创建配置目录失败: {e}"),
+            )),
+            warnings: Vec::new(),
         };
     }
     if let Err(e) = save(&target, &cfg) {
         return LoadedConfig {
             config: cfg,
             path: target,
-            parse_error: Some(format!("默认配置写入失败: {e}")),
+            parse_error: Some(LoadError::new(
+                LoadErrorKind::Write,
+                format!("默认配置写入失败: {e}"),
+            )),
+            warnings: Vec::new(),
         };
     }
     LoadedConfig {
         config: cfg,
         path: target,
         parse_error: None,
+        warnings: Vec::new(),
     }
 }
 
@@ -359,6 +842,35 @@ pub fn save(path: &Path, cfg: &Config) -> Result<()> {
     let text = toml::to_string_pretty(cfg).context("序列化配置失败")?;
     std::fs::write(path, text).with_context(|| format!("写入 {} 失败", path.display()))?;
     Ok(())
+}
+
+/// 生成与目标文件同目录的时间戳备份路径（不创建文件）。
+///
+/// 文件名形如 `config.toml.bak.20261214-153000`；同秒冲突时追加 `-1`、`-2`。
+pub fn backup_path(path: &Path) -> PathBuf {
+    let file = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".into());
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut candidate = path.with_file_name(format!("{file}.bak.{stamp}"));
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = path.with_file_name(format!("{file}.bak.{stamp}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// 把现有配置复制为时间戳备份；返回备份路径。
+pub fn backup_file(path: &Path) -> Result<PathBuf> {
+    if !path.exists() {
+        anyhow::bail!("原配置不存在，无法备份: {}", path.display());
+    }
+    let target = backup_path(path);
+    std::fs::copy(path, &target)
+        .with_context(|| format!("备份配置到 {} 失败", target.display()))?;
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -416,12 +928,201 @@ mod tests {
     }
 
     #[test]
-    fn parse_host_list_splits_trims_and_drops_blank_lines() {
-        assert_eq!(
-            parse_host_list(" a.com \n\nb.com\n\n\n   \n*.c.com"),
-            ["a.com", "b.com", "*.c.com"]
+    fn close_hint_defaults_false_and_serializes_when_enabled() {
+        let cfg = Config::default();
+        assert!(!cfg.general.close_hint_shown);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("close_hint_shown"));
+        let mut cfg = cfg;
+        cfg.general.close_hint_shown = true;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("close_hint_shown = true"));
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(parsed.general.close_hint_shown);
+    }
+
+    #[test]
+    fn backup_file_copies_original_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "proxyone-config-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"not valid = [").unwrap();
+        let backup = backup_file(&path).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"not valid = [");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rule(host: &str, action: RouteAction) -> RouteRule {
+        RouteRule {
+            host: host.into(),
+            action,
+            ..RouteRule::default()
+        }
+    }
+
+    #[test]
+    fn routes_and_cf_pool_roundtrip_through_toml() {
+        let mut cfg = Config::default();
+        cfg.routes.push(RouteRule {
+            host: "opencode.ai".into(),
+            port: Some(443),
+            action: RouteAction::Cf,
+            strategy: Some(RouteStrategy::Throughput),
+            candidates: vec!["104.18.33.45".into()],
+            test_path: "/models".into(),
+            upstream: String::new(),
+            enabled: true,
+            legacy_use_pool: None,
+        });
+        cfg.cf_pool.scan_sample = 1500;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn sanitize_lowercases_and_downgrades_unknown_action() {
+        let mut cfg = Config::default();
+        cfg.routes.push(rule("OpenCode.AI.", RouteAction::Unknown));
+        let warnings = sanitize(&mut cfg);
+        assert_eq!(cfg.routes[0].host, "opencode.ai");
+        assert_eq!(cfg.routes[0].action, RouteAction::Proxy);
+        assert!(warnings.iter().any(|w| w.contains("未知动作")));
+    }
+
+    #[test]
+    fn sanitize_drops_invalid_rules_and_candidates() {
+        let mut cfg = Config::default();
+        cfg.routes.push(rule("", RouteAction::Direct));
+        cfg.routes.push(rule("a.com/path", RouteAction::Direct));
+        let mut cf = rule("cf.example", RouteAction::Cf);
+        cf.candidates = vec!["not-an-ip".into(), "1.2.3.4".into(), "1.2.3.4".into()];
+        cfg.routes.push(cf);
+        let warnings = sanitize(&mut cfg);
+        assert_eq!(cfg.routes.len(), 1);
+        assert_eq!(cfg.routes[0].candidates, ["1.2.3.4"]);
+        assert!(warnings.iter().any(|w| w.contains("缺少 host")));
+        assert!(warnings.iter().any(|w| w.contains("host 非法")));
+        assert!(warnings.iter().any(|w| w.contains("候选 IP 非法")));
+    }
+
+    #[test]
+    fn default_rule_serializes_to_host_and_action_only() {
+        let mut cfg = Config::default();
+        cfg.general.bypass_hosts.clear();
+        cfg.routes.push(rule("a.com", RouteAction::Direct));
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("use_pool"));
+        assert!(!text.contains("strategy"));
+        assert!(!text.contains("test_path"));
+        assert!(!text.contains("bypass_hosts"));
+        assert!(!text.contains("[cf_pool]"));
+        let block = text.split("[[routes]]").nth(1).unwrap();
+        assert!(block.contains("host = \"a.com\""));
+        assert!(block.contains("action = \"direct\""));
+    }
+
+    #[test]
+    fn legacy_use_pool_is_warned_and_dropped() {
+        let text = r#"
+[[routes]]
+host = "cf.example"
+action = "cf"
+use_pool = false
+"#;
+        let mut cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.routes[0].legacy_use_pool, Some(false));
+        let warnings = sanitize(&mut cfg);
+        assert_eq!(cfg.routes[0].action, RouteAction::Cf);
+        assert_eq!(cfg.routes[0].legacy_use_pool, None);
+        assert!(warnings.iter().any(|w| w.contains("use_pool")));
+        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("use_pool"));
+    }
+
+    #[test]
+    fn sanitize_clears_unknown_upstream_and_warns_duplicates() {
+        let mut cfg = Config::default();
+        let mut a = rule("dup.example", RouteAction::Proxy);
+        a.upstream = "nope".into();
+        cfg.routes.push(a);
+        cfg.routes.push(rule("dup.example", RouteAction::Direct));
+        let warnings = sanitize(&mut cfg);
+        assert!(cfg.routes[0].upstream.is_empty());
+        assert!(warnings.iter().any(|w| w.contains("不存在")));
+        assert!(warnings.iter().any(|w| w.contains("重复")));
+    }
+
+    #[test]
+    fn sanitize_clamps_pool_and_filters_sources() {
+        let mut cfg = Config::default();
+        cfg.cf_pool.scan_sample = 0;
+        cfg.cf_pool.max_candidates = 9999;
+        cfg.cf_pool.refresh_secs = 1;
+        cfg.cf_pool.sources = vec!["seed".into(), "bogus".into()];
+        sanitize(&mut cfg);
+        assert_eq!(cfg.cf_pool.scan_sample, 1);
+        assert_eq!(cfg.cf_pool.max_candidates, 64);
+        assert_eq!(cfg.cf_pool.refresh_secs, 60);
+        assert_eq!(cfg.cf_pool.sources, ["seed"]);
+        cfg.cf_pool.sources.clear();
+        sanitize(&mut cfg);
+        assert_eq!(cfg.cf_pool.sources, ["seed", "dns", "range"]);
+    }
+
+    #[test]
+    fn migrate_bypass_converts_to_direct_rules_and_clears_list() {
+        let mut cfg = Config::default();
+        cfg.routes.push(rule("explicit.com", RouteAction::Proxy));
+        cfg.general.bypass_hosts = vec![
+            " Example.COM. ".into(),
+            "explicit.com".into(),
+            "".into(),
+            "bad/path".into(),
+            "::1".into(),
+            "127.*".into(),
+        ];
+        assert_eq!(migrate_legacy_bypass(&mut cfg), 3);
+        assert!(cfg.general.bypass_hosts.is_empty());
+        // 迁移项置顶，旧「名单命中即直连」语义优先
+        assert_eq!(cfg.routes[0].host, "example.com");
+        assert_eq!(cfg.routes[0].action, RouteAction::Direct);
+        assert!(
+            cfg.routes
+                .iter()
+                .any(|r| r.host == "::1" && r.action == RouteAction::Direct)
         );
-        assert!(parse_host_list("  \n\t\n").is_empty());
-        assert!(parse_host_list("").is_empty());
+        assert!(
+            cfg.routes
+                .iter()
+                .any(|r| r.host == "127.*" && r.action == RouteAction::Direct)
+        );
+        // 已有显式规则不被覆盖
+        assert!(
+            cfg.routes
+                .iter()
+                .any(|r| r.host == "explicit.com" && r.action == RouteAction::Proxy)
+        );
+    }
+
+    #[test]
+    fn migrate_bypass_is_idempotent_and_dedupes() {
+        let mut cfg = Config::default();
+        cfg.general.bypass_hosts = vec!["a.com".into(), "A.com".into()];
+        assert_eq!(migrate_legacy_bypass(&mut cfg), 1);
+        assert_eq!(migrate_legacy_bypass(&mut cfg), 0);
+        assert_eq!(
+            cfg.routes
+                .iter()
+                .filter(|r| r.host == "a.com" && r.action == RouteAction::Direct)
+                .count(),
+            1
+        );
     }
 }

@@ -114,10 +114,10 @@ async fn handle_connect(
     match router::connect_target(&ctx, "CONNECT", &host, port).await {
         Ok((route, up)) => {
             // 上游流包一层实时记账：转发字节随传输入账（含 CONNECT 首段的 leftover）；
-            // 直连不经上游，无归属即不记账
-            let (on_write, on_read) = match route {
-                router::Route::Upstream(idx) => traffic_callbacks(ctx.state.clone(), idx),
-                router::Route::Direct => noop_callbacks(),
+            // 直连 / 优选不经上游，无归属即不记账
+            let (on_write, on_read) = match route.upstream_idx() {
+                Some(idx) => traffic_callbacks(ctx.state.clone(), idx),
+                None => noop_callbacks(),
             };
             let mut up = CountingStream::new(up, on_write, on_read);
             if stream.write_all(CONNECTION_ESTABLISHED).await.is_err() {
@@ -149,15 +149,15 @@ async fn handle_plain(mut stream: TcpStream, ctx: Arc<EngineCtx>, req: Request, 
     match router::connect_target(&ctx, &req.method, &host, port).await {
         Ok((route, up)) => {
             // 同 CONNECT：包装流实时记账，改写后的请求头也是上行流量
-            let (on_write, on_read) = match route {
-                router::Route::Upstream(idx) => traffic_callbacks(ctx.state.clone(), idx),
-                router::Route::Direct => noop_callbacks(),
+            let (on_write, on_read) = match route.upstream_idx() {
+                Some(idx) => traffic_callbacks(ctx.state.clone(), idx),
+                None => noop_callbacks(),
             };
             let mut up = CountingStream::new(up, on_write, on_read);
             // Proxy-Authorization 逐跳生效：拿到上游后才能按其类型补凭据；直连无需代理凭据
-            let proxy_auth = match route {
-                router::Route::Upstream(idx) => upstream::proxy_auth_header(&ctx, idx).await,
-                router::Route::Direct => None,
+            let proxy_auth = match route.upstream_idx() {
+                Some(idx) => upstream::proxy_auth_header(&ctx, idx).await,
+                None => None,
             };
             let new_head = build_origin_head(
                 &req,
@@ -272,9 +272,6 @@ mod tests {
 
     use crate::config::{Config, UpstreamConfig, UpstreamKind};
     use crate::engine::state::StateStore;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -296,13 +293,7 @@ mod tests {
             ..Config::default()
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = Arc::new(EngineCtx {
-            cfg: Arc::new(cfg.clone()),
-            state: Arc::new(StateStore::new(&cfg)),
-            health_tx: tx,
-            kind_cache: Mutex::new(HashMap::new()),
-            url_warned: AtomicBool::new(false),
-        });
+        let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
         (ctx, rx)
     }
 
@@ -349,13 +340,7 @@ mod tests {
         cfg.upstreams.clear();
         cfg.general.bypass_hosts = vec![target.clone()];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = Arc::new(EngineCtx {
-            cfg: Arc::new(cfg.clone()),
-            state: Arc::new(StateStore::new(&cfg)),
-            health_tx: tx,
-            kind_cache: Mutex::new(HashMap::new()),
-            url_warned: AtomicBool::new(false),
-        });
+        let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
 
         let client = TcpStream::connect(listener.local_addr().unwrap())
             .await

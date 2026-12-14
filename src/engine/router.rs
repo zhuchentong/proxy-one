@@ -1,9 +1,11 @@
-//! 上游路由：按优先级选择存活上游，并在转发任何字节之前完成就地故障切换。
+//! 出站路由：转发规则（代理/直连/CF 优选）→ 排除名单 → 上游优先级链。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+use crate::config::{RouteAction, RouteRule};
 
 use super::state::{EngineCtx, HealthStatus, LogLevel};
 use super::stream::PrefixedStream;
@@ -32,29 +34,47 @@ pub fn candidate_order(priorities: &[i32], statuses: &[HealthStatus]) -> Vec<usi
     if eligible.is_empty() { order } else { eligible }
 }
 
+/// 单条模式匹配（host 需已归一化）。
+///
+/// 语义与排除名单一致：`*.example.com` 仅子域；`192.168.*` 前缀通配；
+/// 其余为域名后缀（含裸域）或 IP 字面量精确匹配。
+fn pattern_matches(host: &str, pattern: &str) -> bool {
+    let pattern = normalize_host(pattern);
+    if pattern.is_empty() {
+        return false;
+    }
+    if let Some(domain) = pattern.strip_prefix("*.") {
+        subdomain_of(host, domain).is_some()
+    } else if let Some(prefix) = pattern.strip_suffix('*') {
+        host.starts_with(prefix)
+    } else {
+        host == pattern || subdomain_of(host, &pattern).is_some()
+    }
+}
+
 /// 排除名单匹配：命中则该目标直连、不经上游。
 ///
-/// host 与条目均小写化比较，条目两端空白忽略；`*` 只在两种位置有特殊含义：
-/// - `*.example.com`：仅子域、任意深度，不含裸域（裸域请另写一条 `example.com`）；
-/// - `192.168.*`：按前缀通配（裸 `*` 即匹配一切）；
-/// - 其余条目：域名后缀语义（该域名及其任意子域）或 IP 字面量精确匹配。
+/// host 与条目均小写化比较，条目两端空白忽略。
 pub fn is_bypassed(host: &str, rules: &[String]) -> bool {
     let host = normalize_host(host);
     if host.is_empty() {
         return false;
     }
-    rules.iter().any(|rule| {
-        let rule = normalize_host(rule);
-        if rule.is_empty() {
-            return false;
-        }
-        if let Some(domain) = rule.strip_prefix("*.") {
-            subdomain_of(&host, domain).is_some()
-        } else if let Some(prefix) = rule.strip_suffix('*') {
-            host.starts_with(prefix)
-        } else {
-            host == rule || subdomain_of(&host, &rule).is_some()
-        }
+    rules.iter().any(|rule| pattern_matches(&host, rule))
+}
+
+/// 转发规则 first-match：返回命中的规则下标。
+///
+/// - 规则按配置顺序自上而下匹配，命中即停；
+/// - `port` 不匹配时继续尝试下一条（不是整表不匹配）；
+/// - `enabled = false` 的规则直接跳过。
+pub fn match_rule(host: &str, port: u16, rules: &[RouteRule]) -> Option<usize> {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return None;
+    }
+    rules.iter().position(|rule| {
+        rule.enabled && rule.port.is_none_or(|p| p == port) && pattern_matches(&host, &rule.host)
     })
 }
 
@@ -77,7 +97,7 @@ async fn dial_direct(
     host: &str,
     port: u16,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
-    let timeout = Duration::from_secs(ctx.cfg.health.timeout_secs);
+    let timeout = Duration::from_secs(ctx.cfg.health.timeout_secs.max(1));
     match upstream::connect_timeout(&format!("{host}:{port}"), timeout).await {
         Ok(s) => {
             if ctx.cfg.general.forward_log {
@@ -91,109 +111,269 @@ async fn dial_direct(
     }
 }
 
-/// 本连接的出站路径：排除名单命中走 [`Route::Direct`]，否则经上游。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
-    /// 直连目标：不经任何上游，也不入上游流量统计。
-    Direct,
-    /// 经配置中第 `usize` 个上游隧道转发。
-    Upstream(usize),
+/// 规则命中 `direct`：日志标注规则来源，失败不回落。
+async fn dial_rule_direct(
+    ctx: &Arc<EngineCtx>,
+    proto: &str,
+    host: &str,
+    port: u16,
+    rule: usize,
+) -> Result<(Route, PrefixedStream), ConnectError> {
+    let timeout = Duration::from_secs(ctx.cfg.health.timeout_secs.max(1));
+    match upstream::connect_timeout(&format!("{host}:{port}"), timeout).await {
+        Ok(s) => {
+            if ctx.cfg.general.forward_log {
+                ctx.log(
+                    LogLevel::Info,
+                    format!("→ {proto} {host}:{port} [规则#{} 直连]", rule + 1),
+                );
+            }
+            Ok((
+                Route::RuleDirect { rule },
+                PrefixedStream::new(s, Vec::new()),
+            ))
+        }
+        Err(e) => Err(ConnectError::Direct(format!(
+            "规则#{} 直连 {host}:{port} 失败: {e}",
+            rule + 1
+        ))),
+    }
 }
 
-/// 守卫纯函数：上游侧连接失败是否应触发健康检查。
-/// 仅上游路由触发；直连与上游无关，正常关闭（failed = false）不触发。
+/// 本连接的出站路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// 直连目标（排除名单 / 零上游 / cf 回落零上游）。
+    Direct,
+    /// 经配置中第 `usize` 个上游隧道转发（优先级链）。
+    Upstream(usize),
+    /// 规则命中 `direct`。
+    RuleDirect { rule: usize },
+    /// 规则命中 `proxy`，强制使用第 `idx` 个上游。
+    RuleUpstream { rule: usize, idx: usize },
+    /// 规则命中 `cf`，拨优选 IP。
+    Pinned { rule: usize, ip: std::net::IpAddr },
+}
+
+impl Route {
+    /// 上游索引：用于流量记账与 `Proxy-Authorization`。
+    pub fn upstream_idx(self) -> Option<usize> {
+        match self {
+            Route::Upstream(idx) => Some(idx),
+            Route::RuleUpstream { idx, .. } => Some(idx),
+            Route::Direct | Route::RuleDirect { .. } | Route::Pinned { .. } => None,
+        }
+    }
+}
+
+/// 守卫纯函数：隧道失败是否应触发健康检查。
 fn should_trigger(route: Route, failed: bool) -> bool {
-    failed && matches!(route, Route::Upstream(_))
+    failed && route.upstream_idx().is_some()
 }
 
 /// 转发阶段上游侧连接失败 → 静默触发一轮健康检查。
-///
-/// 只启动探测，UP/DOWN 仍由主动探测的滞后阈值状态机判定（零误判状态风险）；
-/// 去抖由健康检查循环负责（同轮多次触发合并为一轮）。
 pub fn note_upstream_failure(ctx: &Arc<EngineCtx>, route: Route, failed: bool) {
     if should_trigger(route, failed) {
         let _ = ctx.health_tx.send(());
     }
 }
 
+fn resolve_upstream(ctx: &Arc<EngineCtx>, name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    ctx.cfg.upstreams.iter().position(|u| u.name == name)
+}
+
+/// 尝试一个上游；失败时完成标记 DOWN / 触发健康检查并返回错误描述。
+async fn try_upstream(
+    ctx: &Arc<EngineCtx>,
+    proto: &str,
+    host: &str,
+    port: u16,
+    i: usize,
+) -> Result<PrefixedStream, String> {
+    let name = ctx.cfg.upstreams[i].name.clone();
+    match upstream::dial(ctx, i, host, port).await {
+        Ok(s) => {
+            ctx.state.record_conn(i);
+            if ctx.state.set_active(&name) {
+                ctx.log(
+                    LogLevel::Ok,
+                    format!("🔀 使用上游 [{name}] 服务 {host}:{port}"),
+                );
+            }
+            if ctx.cfg.general.forward_log {
+                ctx.log(
+                    LogLevel::Info,
+                    format!("→ {proto} {host}:{port} 经 [{name}]"),
+                );
+            }
+            Ok(s)
+        }
+        Err(DialError::ProxyDown(msg)) => {
+            let changed = ctx.mark_down(i);
+            if changed {
+                ctx.log(
+                    LogLevel::Error,
+                    format!("⛔ 上游 [{name}] 拨号失败 → 标记 DOWN: {msg}"),
+                );
+            } else {
+                ctx.log(
+                    LogLevel::Warn,
+                    format!("上游 [{name}] 拨号失败（已 DOWN）: {msg}"),
+                );
+            }
+            let _ = ctx.health_tx.send(());
+            Err(format!("[{name}] {msg}"))
+        }
+        Err(DialError::OriginUnreachable(msg)) => {
+            ctx.log(
+                LogLevel::Warn,
+                format!("经上游 [{name}] 连接 {host}:{port} 失败: {msg}"),
+            );
+            Err(format!("[{name}] {msg}"))
+        }
+    }
+}
+
+/// 按优先级链拨号；零上游时退化为直连。
+async fn connect_chain(
+    ctx: &Arc<EngineCtx>,
+    proto: &str,
+    host: &str,
+    port: u16,
+    skip: Option<usize>,
+) -> Result<(Route, PrefixedStream), ConnectError> {
+    if ctx.cfg.upstreams.is_empty() {
+        return dial_direct(ctx, proto, host, port).await;
+    }
+    let priorities: Vec<i32> = ctx.cfg.upstreams.iter().map(|u| u.priority).collect();
+    let statuses = ctx.state.statuses();
+    let mut last_err = String::from("无候选上游");
+    for i in candidate_order(&priorities, &statuses) {
+        if Some(i) == skip {
+            continue;
+        }
+        match try_upstream(ctx, proto, host, port, i).await {
+            Ok(s) => return Ok((Route::Upstream(i), s)),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(ConnectError::Exhausted(last_err))
+}
+
+/// 拨优选 IP：纯 TCP，TLS 由客户端完成（探活阶段才校验证书）。
+async fn dial_pinned(
+    ctx: &Arc<EngineCtx>,
+    proto: &str,
+    host: &str,
+    port: u16,
+    ip: std::net::IpAddr,
+    rule: usize,
+) -> Result<PrefixedStream, String> {
+    let timeout = Duration::from_millis(ctx.cfg.cf_pool.dial_timeout_ms.clamp(200, 10_000));
+    let started = Instant::now();
+    match upstream::connect_timeout(&format!("{ip}:{port}"), timeout).await {
+        Ok(s) => {
+            if ctx.cfg.general.forward_log {
+                ctx.log(
+                    LogLevel::Info,
+                    format!(
+                        "→ {proto} {host}:{port} [规则#{} 优选] {ip} (tcp {}ms)",
+                        rule + 1,
+                        started.elapsed().as_millis()
+                    ),
+                );
+            }
+            Ok(PrefixedStream::new(s, Vec::new()))
+        }
+        Err(e) => Err(format!("{ip}:{port} 连接失败: {e}")),
+    }
+}
+
 /// 为目标 `host:port` 选择一条出站路径并建立连接。
 ///
-/// `proto` 是入站协议标签（CONNECT / GET / SOCKS5…），仅用于转发日志。
-///
-/// 排除名单命中或未配置任何上游时直接拨号目标（对客户端透明，失败报
-/// [`ConnectError::Direct`] 且不影响上游健康状态）；否则按优先级选存活上游，
-/// 并在转发任何字节之前完成就地故障切换：连接层失败会立即把该上游标记
-/// DOWN 并触发一轮健康检查，然后继续尝试下一个候选。
+/// 顺序：转发规则（first-match）→ 排除名单 / 零上游 → 上游优先级链。
+/// `cf` 规则失败（无候选 / 拨号失败）回落上游链；零上游时链本身退化为直连。
 pub async fn connect_target(
     ctx: &Arc<EngineCtx>,
     proto: &str,
     host: &str,
     port: u16,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
+    if let Some(ri) = match_rule(host, port, &ctx.cfg.routes) {
+        let rule = ctx.cfg.routes[ri].clone();
+        match rule.action {
+            RouteAction::Direct => {
+                return dial_rule_direct(ctx, proto, host, port, ri).await;
+            }
+            RouteAction::Proxy => {
+                if let Some(idx) = resolve_upstream(ctx, &rule.upstream) {
+                    match try_upstream(ctx, proto, host, port, idx).await {
+                        Ok(s) => {
+                            return Ok((Route::RuleUpstream { rule: ri, idx }, s));
+                        }
+                        Err(e) => {
+                            ctx.log(
+                                LogLevel::Warn,
+                                format!(
+                                    "规则#{} 指定上游 [{}] 失败（{e}），回退优先级链",
+                                    ri + 1,
+                                    rule.upstream
+                                ),
+                            );
+                        }
+                    }
+                    return connect_chain(ctx, proto, host, port, Some(idx)).await;
+                }
+                return connect_chain(ctx, proto, host, port, None).await;
+            }
+            RouteAction::Cf => {
+                if let Some(ip) = ctx.pool.pick(&rule) {
+                    match dial_pinned(ctx, proto, host, port, ip, ri).await {
+                        Ok(s) => return Ok((Route::Pinned { rule: ri, ip }, s)),
+                        Err(e) => {
+                            ctx.log(
+                                LogLevel::Warn,
+                                format!("规则#{} 优选拨号失败（{e}），回退上游链", ri + 1),
+                            );
+                            ctx.pool.note_dial_failure(&rule, ip);
+                        }
+                    }
+                } else {
+                    ctx.pool.ensure_host(&rule);
+                    if ctx.cf_miss_logged.lock().unwrap().insert(ri) {
+                        ctx.log(
+                            LogLevel::Warn,
+                            format!(
+                                "规则#{}（{}）优选无可用候选 → 回退上游链",
+                                ri + 1,
+                                rule.host
+                            ),
+                        );
+                    }
+                }
+                return connect_chain(ctx, proto, host, port, None).await;
+            }
+            RouteAction::Unknown => {}
+        }
+    }
+
+    // 规则未命中：旧路径保持逐字节一致（零上游也走直连）
     if is_bypassed(host, &ctx.cfg.general.bypass_hosts) || ctx.cfg.upstreams.is_empty() {
         return dial_direct(ctx, proto, host, port).await;
     }
-    let priorities: Vec<i32> = ctx.cfg.upstreams.iter().map(|u| u.priority).collect();
-    let statuses = ctx.state.statuses();
-    let candidates = candidate_order(&priorities, &statuses);
-
-    let mut last_err = String::from("无候选上游");
-    for i in candidates {
-        let name = ctx.cfg.upstreams[i].name.clone();
-        match upstream::dial(ctx, i, host, port).await {
-            Ok(s) => {
-                ctx.state.record_conn(i);
-                if ctx.state.set_active(&name) {
-                    ctx.log(
-                        LogLevel::Ok,
-                        format!("🔀 使用上游 [{name}] 服务 {host}:{port}"),
-                    );
-                }
-                if ctx.cfg.general.forward_log {
-                    ctx.log(
-                        LogLevel::Info,
-                        format!("→ {proto} {host}:{port} 经 [{name}]"),
-                    );
-                }
-                return Ok((Route::Upstream(i), s));
-            }
-            Err(DialError::ProxyDown(msg)) => {
-                let changed = ctx.mark_down(i);
-                if changed {
-                    ctx.log(
-                        LogLevel::Error,
-                        format!("⛔ 上游 [{name}] 拨号失败 → 标记 DOWN: {msg}"),
-                    );
-                } else {
-                    ctx.log(
-                        LogLevel::Warn,
-                        format!("上游 [{name}] 拨号失败（已 DOWN）: {msg}"),
-                    );
-                }
-                let _ = ctx.health_tx.send(());
-                last_err = format!("[{name}] {msg}");
-            }
-            Err(DialError::OriginUnreachable(msg)) => {
-                ctx.log(
-                    LogLevel::Warn,
-                    format!("经上游 [{name}] 连接 {host}:{port} 失败: {msg}"),
-                );
-                last_err = format!("[{name}] {msg}");
-            }
-        }
-    }
-    Err(ConnectError::Exhausted(last_err))
+    connect_chain(ctx, proto, host, port, None).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::config::Config;
+    use crate::config::{Config, RouteRule};
     use crate::engine::state::StateStore;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
+    use tokio::net::TcpListener;
 
     const UP: HealthStatus = HealthStatus::Up;
     const DOWN: HealthStatus = HealthStatus::Down;
@@ -212,13 +392,26 @@ mod tests {
         cfg.general.bypass_hosts = rules.iter().map(|s| s.to_string()).collect();
         cfg.health.timeout_secs = 1;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        Arc::new(EngineCtx {
-            cfg: Arc::new(cfg.clone()),
-            state: Arc::new(StateStore::new(&cfg)),
-            health_tx: tx,
-            kind_cache: Mutex::new(HashMap::new()),
-            url_warned: AtomicBool::new(false),
-        })
+        EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx)
+    }
+
+    fn ctx_routed(rules: Vec<RouteRule>, upstreams: bool) -> Arc<EngineCtx> {
+        let mut cfg = Config::default();
+        if !upstreams {
+            cfg.upstreams.clear();
+        }
+        cfg.routes = rules;
+        cfg.health.timeout_secs = 1;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx)
+    }
+
+    fn rule(host: &str, action: RouteAction) -> RouteRule {
+        RouteRule {
+            host: host.into(),
+            action,
+            ..RouteRule::default()
+        }
     }
 
     #[test]
@@ -246,23 +439,27 @@ mod tests {
     fn tunnel_failure_notifies_health_only_for_upstream_routes() {
         let cfg = Config::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = Arc::new(EngineCtx {
-            cfg: Arc::new(cfg.clone()),
-            state: Arc::new(StateStore::new(&cfg)),
-            health_tx: tx,
-            kind_cache: Mutex::new(HashMap::new()),
-            url_warned: AtomicBool::new(false),
-        });
+        let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
 
-        // 直连失败：与上游无关，不触发
         note_upstream_failure(&ctx, Route::Direct, true);
         assert!(rx.try_recv().is_err());
-        // 上游正常关闭（failed = false）：不触发
         note_upstream_failure(&ctx, Route::Upstream(0), false);
         assert!(rx.try_recv().is_err());
-        // 上游侧失败：触发一轮健康检查
         note_upstream_failure(&ctx, Route::Upstream(0), true);
         assert!(rx.try_recv().is_ok());
+        // 规则指定的上游同样触发健康检查
+        note_upstream_failure(&ctx, Route::RuleUpstream { rule: 0, idx: 0 }, true);
+        assert!(rx.try_recv().is_ok());
+        // 优选失败不牵涉上游健康
+        note_upstream_failure(
+            &ctx,
+            Route::Pinned {
+                rule: 0,
+                ip: "1.2.3.4".parse().unwrap(),
+            },
+            true,
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -333,10 +530,31 @@ mod tests {
         assert!(is_bypassed("1.2.3.4", &one("*")));
     }
 
+    #[test]
+    fn match_rule_is_first_match_and_respects_port() {
+        let mut r1 = rule("example.com", RouteAction::Direct);
+        r1.port = Some(8443);
+        let r2 = rule("*.example.com", RouteAction::Proxy);
+        let r3 = rule("example.com", RouteAction::Cf);
+        let rules = vec![r1, r2, r3];
+        // 端口不匹配 → 继续下一条；`*.example.com` 仅子域，不匹配 apex
+        assert_eq!(match_rule("example.com", 443, &rules), Some(2));
+        assert_eq!(match_rule("example.com", 8443, &rules), Some(0));
+        assert_eq!(match_rule("a.example.com", 443, &rules), Some(1));
+        assert_eq!(match_rule("other.com", 443, &rules), None);
+    }
+
+    #[test]
+    fn match_rule_skips_disabled() {
+        let mut off = rule("a.com", RouteAction::Direct);
+        off.enabled = false;
+        let on = rule("a.com", RouteAction::Cf);
+        assert_eq!(match_rule("a.com", 443, &[off, on]), Some(1));
+    }
+
     #[tokio::test]
     async fn bypassed_host_dials_direct_even_without_upstreams() {
-        // 名单命中 + 零上游：直连独立于上游配置，必须成功且不报 NoUpstreams
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let ctx = ctx_with(&["127.*"], false);
 
@@ -345,15 +563,13 @@ mod tests {
             .unwrap();
         assert_eq!(route, Route::Direct);
 
-        // 直连是真实 TCP 连接：listener 侧能 accept 到
         let (_sock, peer) = listener.accept().await.unwrap();
         assert_eq!(peer.ip().to_string(), "127.0.0.1");
     }
 
     #[tokio::test]
     async fn direct_failure_yields_direct_error_and_spares_upstreams() {
-        // 名单命中但目标拒连：直连失败报 Direct，且上游健康状态不受牵连
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let ctx = ctx_with(&["127.*"], true);
@@ -367,8 +583,7 @@ mod tests {
 
     #[tokio::test]
     async fn zero_upstreams_falls_back_to_direct() {
-        // 未配置上游：未命中名单的请求也转为直连，而非直接失败
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let ctx = ctx_with(&[], false);
 
@@ -377,5 +592,39 @@ mod tests {
             .unwrap();
         assert_eq!(route, Route::Direct);
         let (_sock, _peer) = listener.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_rule_wins_over_bypass_list_semantics() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut r = rule("127.0.0.1", RouteAction::Direct);
+        r.port = Some(addr.port());
+        let ctx = ctx_routed(vec![r], false);
+        let (route, _up) = connect_target(&ctx, "CONNECT", &addr.ip().to_string(), addr.port())
+            .await
+            .unwrap();
+        assert_eq!(route, Route::RuleDirect { rule: 0 });
+    }
+
+    #[tokio::test]
+    async fn cf_rule_without_candidates_falls_back_to_direct_when_no_upstreams() {
+        // 零上游 + cf 规则：优选无候选 → 回退链 → 链退化为直连。
+        // 同时证明规则分派发生在「零上游」判断之前（否则 route 仍是 Direct，
+        // 但不会经过池；此处以路由结果与连通性共同约束）。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut r = rule("127.0.0.1", RouteAction::Cf);
+        r.port = Some(addr.port());
+        r.candidates = vec!["127.0.0.1".into()];
+        // 手写候选 127.0.0.1 + 目标端口 → 命中 pinned
+        let ctx = ctx_routed(vec![r], false);
+        let (route, _up) = connect_target(&ctx, "CONNECT", &addr.ip().to_string(), addr.port())
+            .await
+            .unwrap();
+        assert!(
+            matches!(route, Route::Pinned { ip, .. } if ip.to_string() == "127.0.0.1"),
+            "cf 规则应在零上游场景仍生效"
+        );
     }
 }

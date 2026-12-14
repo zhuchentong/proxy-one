@@ -48,6 +48,8 @@ pub(crate) fn side_panel(app: &mut App, ui: &mut egui::Ui) {
 fn page_icon(page: Page) -> egui::ImageSource<'static> {
     match page {
         Page::Main => egui::include_image!("../../assets/icons/house.svg"),
+        Page::Rules => egui::include_image!("../../assets/icons/route.svg"),
+        Page::CfPool => egui::include_image!("../../assets/icons/cloud.svg"),
         Page::Stats => egui::include_image!("../../assets/icons/chart-column.svg"),
         Page::Logs => egui::include_image!("../../assets/icons/file-text.svg"),
         Page::Settings => egui::include_image!("../../assets/icons/settings.svg"),
@@ -99,8 +101,10 @@ mod tests {
     /// 若 SVG 用 `currentColor`（usvg 按 SVG 规范解析为黑），`黑 × tint = 黑`，染色失效。
     #[test]
     fn icons_rasterize_to_white_for_tinting() {
-        let svgs: [&[u8]; 5] = [
+        let svgs: [&[u8]; 7] = [
             include_bytes!("../../assets/icons/house.svg"),
+            include_bytes!("../../assets/icons/route.svg"),
+            include_bytes!("../../assets/icons/cloud.svg"),
             include_bytes!("../../assets/icons/chart-column.svg"),
             include_bytes!("../../assets/icons/file-text.svg"),
             include_bytes!("../../assets/icons/settings.svg"),

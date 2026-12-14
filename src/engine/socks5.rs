@@ -95,9 +95,9 @@ pub async fn handle(mut stream: TcpStream, ctx: Arc<EngineCtx>) {
 
     match router::connect_target(&ctx, "SOCKS5", &host, port).await {
         Ok((route, up)) => {
-            let (on_write, on_read) = match route {
-                router::Route::Upstream(idx) => traffic_callbacks(ctx.state.clone(), idx),
-                router::Route::Direct => noop_callbacks(),
+            let (on_write, on_read) = match route.upstream_idx() {
+                Some(idx) => traffic_callbacks(ctx.state.clone(), idx),
+                None => noop_callbacks(),
             };
             let mut up = CountingStream::new(up, on_write, on_read);
             let _ = stream

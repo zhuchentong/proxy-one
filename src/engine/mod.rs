@@ -9,6 +9,7 @@
 //! [`handle::EngineHandle`] 负责后台线程与 runtime 的启停控制。
 
 mod b64;
+mod cf;
 mod filelog;
 mod handle;
 mod health;

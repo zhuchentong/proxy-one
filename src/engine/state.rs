@@ -1,7 +1,7 @@
 //! 引擎与 GUI 之间共享的状态：快照、日志、上游运行信息与引擎上下文。
 //! 日志落盘见 [`super::filelog`]。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::config::Config;
 
+use super::cf::{PoolRuntime, PoolStatus};
 use super::filelog::FileLogger;
 use super::upstream::ResolvedKind;
 
@@ -156,6 +157,8 @@ pub struct Snapshot {
     pub upstreams: Vec<UpstreamState>,
     pub active: Option<String>,
     pub logs: Vec<LogEntry>,
+    /// CF 优选池状态（规则页展示）。
+    pub pool: PoolStatus,
 }
 
 impl Snapshot {
@@ -183,6 +186,8 @@ pub struct StateStore {
     testing: Vec<AtomicUsize>,
     /// 每上游健康检查时间线样本（独立于快照，避免 Snapshot 克隆放大）
     timeline: Mutex<Vec<VecDeque<CheckSample>>>,
+    /// CF 优选池状态：由池任务定期写入，GUI 经快照读取
+    pool: Mutex<PoolStatus>,
     /// 日志文件写入器；独立锁，文件 IO 不与快照锁互相放大竞争
     file: Mutex<FileLogger>,
 }
@@ -233,10 +238,12 @@ impl StateStore {
                 upstreams,
                 active: None,
                 logs: Vec::new(),
+                pool: PoolStatus::default(),
             }),
             stats,
             testing,
             timeline,
+            pool: Mutex::new(PoolStatus::default()),
             // 测试构建不落盘：cargo test 会构造 StateStore，避免污染用户真实日志
             file: Mutex::new(FileLogger::open(if cfg!(test) {
                 None
@@ -443,7 +450,13 @@ impl StateStore {
                 .map(|t| t.load(Ordering::Relaxed) > 0)
                 .unwrap_or(false);
         }
+        snap.pool = self.pool.lock().unwrap().clone();
         snap
+    }
+
+    /// CF 优选池状态写入（池任务每次刷新/发布时调用）。
+    pub fn set_pool_status(&self, status: PoolStatus) {
+        *self.pool.lock().unwrap() = status;
     }
 }
 
@@ -471,9 +484,31 @@ pub struct EngineCtx {
     pub health_tx: mpsc::UnboundedSender<()>,
     pub kind_cache: Mutex<HashMap<String, ResolvedKind>>,
     pub url_warned: AtomicBool,
+    /// CF 优选池（规则命中的 `cf` 动作使用）。
+    pub pool: Arc<PoolRuntime>,
+    /// 已提示过「优选无候选」的规则下标，避免每连接刷日志。
+    pub cf_miss_logged: Mutex<HashSet<usize>>,
 }
 
 impl EngineCtx {
+    /// 统一构造入口：同时创建池运行时并发布一次初始状态。
+    pub fn new(
+        cfg: Arc<Config>,
+        state: Arc<StateStore>,
+        health_tx: mpsc::UnboundedSender<()>,
+    ) -> Arc<Self> {
+        let pool = PoolRuntime::new(&cfg, state.clone());
+        Arc::new(EngineCtx {
+            cfg,
+            state,
+            health_tx,
+            kind_cache: Mutex::new(HashMap::new()),
+            url_warned: AtomicBool::new(false),
+            pool,
+            cf_miss_logged: Mutex::new(HashSet::new()),
+        })
+    }
+
     pub fn log(&self, level: LogLevel, msg: impl Into<String>) {
         self.state.log(level, msg);
     }

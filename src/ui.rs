@@ -4,8 +4,11 @@
 //! 主题配色见 [`theme`]，基础控件见 [`widgets`]。
 
 mod cards;
+mod cf_pool;
+mod dialogs;
 mod logs;
 mod nav;
+mod rules;
 mod settings;
 mod stats;
 mod theme;
@@ -28,15 +31,75 @@ use update_flow::UpdateUi;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
     Main,
+    Rules,
+    /// CF 优选池管理页：池启停、默认策略、刷新状态与候选明细。
+    CfPool,
     Stats,
     Logs,
     Settings,
 }
 
+/// 关闭窗口时的确认状态：首次托盘提示 / 未保存修改。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ClosePrompt {
+    #[default]
+    None,
+    FirstHint,
+    Dirty {
+        quit: bool,
+    },
+}
+
+enum SaveFailure {
+    NeedsConfirm,
+    Message(String),
+}
+
+/// 关闭决策纯函数：托盘可用性 × 未保存修改 × 是否已提示 × 退出/隐藏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    Exit,
+    Hide,
+    PromptFirstHint,
+    PromptDirty { quit: bool },
+}
+
+fn close_action(tray: bool, dirty: bool, hint_shown: bool, quit: bool) -> CloseAction {
+    if !tray {
+        return if dirty {
+            CloseAction::PromptDirty { quit: true }
+        } else {
+            CloseAction::Exit
+        };
+    }
+    if dirty {
+        return CloseAction::PromptDirty { quit };
+    }
+    if quit {
+        return CloseAction::Exit;
+    }
+    if !hint_shown {
+        return CloseAction::PromptFirstHint;
+    }
+    CloseAction::Hide
+}
+
+/// 即时保存的配置快照：从已落盘基线克隆，只应用目标字段。
+fn incidental_snapshot(
+    persisted: &config::Config,
+    update: &impl Fn(&mut config::Config),
+) -> config::Config {
+    let mut snapshot = persisted.clone();
+    update(&mut snapshot);
+    snapshot
+}
+
 impl Page {
     /// 侧栏导航项：(页面, 悬停提示)，顺序即侧栏自上而下的顺序。
-    pub(crate) const NAV: [(Page, &'static str); 4] = [
+    pub(crate) const NAV: [(Page, &'static str); 6] = [
         (Page::Main, "主页"),
+        (Page::Rules, "转发规则"),
+        (Page::CfPool, "CF 优选"),
         (Page::Stats, "统计"),
         (Page::Logs, "日志"),
         (Page::Settings, "设置"),
@@ -44,15 +107,25 @@ impl Page {
 
     /// 是否渲染「保存并应用」页脚：仅含编辑语义的页面需要。
     pub(crate) fn shows_footer(self) -> bool {
-        matches!(self, Page::Main | Page::Settings)
+        matches!(
+            self,
+            Page::Main | Page::Rules | Page::CfPool | Page::Settings
+        )
     }
 }
 
 pub struct App {
     pub(crate) engine: EngineHandle,
+    /// 当前编辑中的配置（可能含未保存修改）。
     pub(crate) cfg: config::Config,
+    /// 最近一次成功落盘的配置：主题/系统代理等即时保存只改这一份的指定字段。
+    pub(crate) persisted_cfg: config::Config,
     pub(crate) cfg_path: std::path::PathBuf,
-    pub(crate) parse_error: Option<String>,
+    pub(crate) parse_error: Option<config::LoadError>,
+    /// 解析失败时是否已经确认覆盖；保存成功后清空。
+    pub(crate) confirm_overwrite: bool,
+    /// 本次启动已生成的配置备份路径（避免重复备份）。
+    pub(crate) parse_backup: Option<std::path::PathBuf>,
     pub(crate) dark: bool,
     pub(crate) show_add: bool,
     /// 当前页面：由侧边导航栏切换
@@ -60,16 +133,21 @@ pub struct App {
     pub(crate) new_name: String,
     pub(crate) new_addr: String,
     pub(crate) new_kind: config::UpstreamKind,
-    /// 排除名单的多行编辑缓冲：每行一条，保存时解析进 `cfg.general.bypass_hosts`。
-    pub(crate) bypass_text: String,
     pub(crate) new_top: bool,
     pub(crate) pending_action: Option<RowAction>,
     /// 上游行编辑状态：一次只展开一行（None=全部处于展示态）
     pub(crate) row_edit: Option<cards::RowEdit>,
+    /// 规则行编辑状态：一次只展开一行；排序/删除时关闭
+    pub(crate) rule_edit: Option<rules::RuleEdit>,
+    /// 新增规则草稿（常驻，打开添加卡时使用）
+    pub(crate) new_rule: rules::RuleEdit,
+    pub(crate) show_add_rule: bool,
     pub(crate) autostart: bool,
     /// 独立日志页：筛选条件（关键字 + 级别点亮），跨开合保留
     pub(crate) log_search: String,
     pub(crate) log_levels: logs::LevelFilter,
+    /// 日志页是否跟随最新一条；关闭后可自由上翻。
+    pub(crate) log_follow: bool,
     /// 统计页：全局每秒总速率样本（↑+↓ 字节/秒），容量 900 ≈ 最近 15 分钟
     pub(crate) rate_history: std::collections::VecDeque<stats::samples::Sample>,
     /// 采样节流：上次入样时刻
@@ -78,8 +156,16 @@ pub struct App {
     pub(crate) last_totals: (u64, u64),
     pub(crate) dirty: bool,
     pub(crate) msg: Option<(String, egui::Color32)>,
-    /// 消息过期时刻：超过后自动从状态卡消失
+    /// 消息过期时刻：超过后自动消失
     pub(crate) msg_until: Option<std::time::Instant>,
+    /// 启动期配置修正告警（完整列表，供详情窗口展示）
+    pub(crate) load_warnings: Vec<String>,
+    /// 是否展示配置修正详情窗口
+    pub(crate) show_warnings: bool,
+    /// 关闭确认：首次托盘提示或未保存修改
+    pub(crate) close_prompt: ClosePrompt,
+    /// 首次提示窗口里的「不再提示」复选框，确认后才写配置
+    pub(crate) close_hint_dont_show: bool,
     pub(crate) tray: Option<TrayHandle>,
     pub(crate) exiting: bool,
     /// 系统代理接管意图（持久化到 config，跨重启保持）
@@ -100,33 +186,44 @@ impl App {
     pub fn new(loaded: config::LoadedConfig) -> Self {
         let dark = loaded.config.general.theme != "light";
         let sysproxy_on = loaded.config.general.sysproxy;
-        let bypass_text = loaded.config.general.bypass_hosts.join("\n");
+        let warnings = loaded.warnings.clone();
+        let persisted_cfg = loaded.config.clone();
         let engine = EngineHandle::new(&loaded.config);
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         let mut app = App {
             engine,
             cfg: loaded.config,
+            persisted_cfg,
             cfg_path: loaded.path,
             parse_error: loaded.parse_error,
+            confirm_overwrite: false,
+            parse_backup: None,
             dark,
             show_add: false,
             page: Page::Main,
             new_name: String::new(),
             new_addr: String::new(),
             new_kind: config::UpstreamKind::Auto,
-            bypass_text,
             new_top: false,
             pending_action: None,
             row_edit: None,
+            rule_edit: None,
+            new_rule: rules::RuleEdit::blank(),
+            show_add_rule: false,
             autostart: crate::platform::autostart::is_enabled(),
             log_search: String::new(),
             log_levels: logs::LevelFilter::default(),
+            log_follow: true,
             rate_history: std::collections::VecDeque::new(),
             last_sample: None,
             last_totals: (0, 0),
             dirty: false,
             msg: None,
             msg_until: None,
+            load_warnings: warnings.clone(),
+            show_warnings: !warnings.is_empty(),
+            close_prompt: ClosePrompt::None,
+            close_hint_dont_show: false,
             tray: None,
             exiting: false,
             sysproxy_on,
@@ -149,6 +246,12 @@ impl App {
         }
         // 上一代替换残留（.old/.new）清理；版本变化则提示「已更新」
         crate::update::cleanup_stale();
+        if !warnings.is_empty() {
+            app.notify((
+                format!("配置已自动修正 {} 项，详情见弹窗", warnings.len()),
+                theme::ORANGE,
+            ));
+        }
         if let Some(prev) = crate::update::take_version_change() {
             app.notify((
                 format!("已更新到 v{}（原 v{prev}）", crate::update::CURRENT_VERSION),
@@ -172,32 +275,117 @@ impl App {
         self.msg_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
     }
 
-    pub(crate) fn save_and_apply(&mut self) {
-        // 排除名单缓冲先落回配置，与其余字段同批保存生效
-        self.cfg.general.bypass_hosts = config::parse_host_list(&self.bypass_text);
-        match config::save(&self.cfg_path, &self.cfg) {
-            Ok(()) => self.notify(("已保存 config.toml".into(), theme::GREEN)),
-            Err(e) => {
-                self.notify((format!("保存失败: {e:#}"), theme::RED));
-                return;
+    /// 保存配置；引擎运行中则重启以应用新配置。返回是否成功落盘。
+    pub(crate) fn save_and_apply(&mut self) -> bool {
+        if !self.dirty && self.parse_error.is_none() {
+            return true;
+        }
+        match self.save_config_inner() {
+            Ok(backup) => {
+                let backup_note = backup
+                    .map(|path| format!("（原文件备份到 {}）", path.display()))
+                    .unwrap_or_default();
+                if self.engine.is_running() {
+                    self.engine.stop();
+                    let cfg = self.cfg.clone();
+                    self.engine.start(cfg);
+                    self.notify((format!("已保存，正在重启引擎{backup_note}"), theme::GREEN));
+                } else {
+                    self.notify((format!("已保存 config.toml{backup_note}"), theme::GREEN));
+                }
+                true
+            }
+            Err(SaveFailure::NeedsConfirm) => false,
+            Err(SaveFailure::Message(e)) => {
+                self.notify((format!("保存失败: {e}"), theme::RED));
+                false
             }
         }
+    }
+
+    /// 只写配置、不重启引擎；用于关闭/退出前的「保存」。
+    /// 返回 true 表示已成功落盘；需要覆盖确认或失败时返回 false。
+    pub(crate) fn save_config(&mut self) -> bool {
+        match self.save_config_inner() {
+            Ok(backup) => {
+                let mut msg = "已保存 config.toml".to_string();
+                if let Some(path) = backup {
+                    msg.push_str(&format!("（原文件备份到 {}）", path.display()));
+                }
+                self.notify((msg, theme::GREEN));
+                true
+            }
+            Err(SaveFailure::NeedsConfirm) => false,
+            Err(SaveFailure::Message(e)) => {
+                self.notify((format!("保存失败: {e}"), theme::RED));
+                false
+            }
+        }
+    }
+
+    fn save_config_inner(&mut self) -> Result<Option<std::path::PathBuf>, SaveFailure> {
+        if self.parse_error.is_some() && !self.confirm_overwrite {
+            self.confirm_overwrite = true;
+            return Err(SaveFailure::NeedsConfirm);
+        }
+        let mut backup = None;
+        if self
+            .parse_error
+            .as_ref()
+            .is_some_and(|e| e.kind == config::LoadErrorKind::Parse)
+            && self.parse_backup.is_none()
+            && self.cfg_path.exists()
+        {
+            match config::backup_file(&self.cfg_path) {
+                Ok(path) => {
+                    self.parse_backup = Some(path.clone());
+                    backup = Some(path);
+                }
+                Err(e) => return Err(SaveFailure::Message(format!("备份原配置失败: {e:#}"))),
+            }
+        }
+        config::save(&self.cfg_path, &self.cfg)
+            .map_err(|e| SaveFailure::Message(format!("{e:#}")))?;
+        self.persisted_cfg = self.cfg.clone();
         self.dirty = false;
-        if self.engine.is_running() {
-            self.engine.stop();
-            let cfg = self.cfg.clone();
-            self.engine.start(cfg);
-            self.notify(("已保存并应用（引擎已重启）".into(), theme::GREEN));
+        self.parse_error = None;
+        self.confirm_overwrite = false;
+        self.parse_backup = None;
+        Ok(backup)
+    }
+
+    /// 即时保存单个配置字段：从已落盘基线克隆，避免把规则/上游草稿一起写盘。
+    /// 配置尚未修复时拒绝写盘，必须先经「保存并应用」完成覆盖确认与备份。
+    pub(crate) fn persist_incidental(&mut self, update: impl Fn(&mut config::Config)) -> bool {
+        if self.parse_error.is_some() {
+            self.dirty = true;
+            self.notify((
+                "配置尚未修复，请先使用「保存并应用」完成覆盖".into(),
+                theme::ORANGE,
+            ));
+            return false;
+        }
+        let snapshot = incidental_snapshot(&self.persisted_cfg, &update);
+        match config::save(&self.cfg_path, &snapshot) {
+            Ok(()) => {
+                update(&mut self.cfg);
+                self.persisted_cfg = snapshot;
+                true
+            }
+            Err(e) => {
+                self.dirty = true;
+                self.notify((format!("保存设置失败: {e:#}"), theme::RED));
+                false
+            }
         }
     }
 
     pub(crate) fn toggle_theme(&mut self, ctx: &egui::Context) {
         self.dark = !self.dark;
-        self.cfg.general.theme = if self.dark { "dark" } else { "light" }.into();
+        let theme_name = if self.dark { "dark" } else { "light" };
+        self.cfg.general.theme = theme_name.into();
         apply_theme(ctx, self.dark);
-        if let Err(e) = config::save(&self.cfg_path, &self.cfg) {
-            self.notify((format!("主题保存失败: {e:#}"), theme::RED));
-        }
+        self.persist_incidental(|c| c.general.theme = theme_name.into());
     }
 
     pub(crate) fn set_autostart(&mut self, enable: bool) {
@@ -238,6 +426,50 @@ impl App {
                 self.dirty = true;
             }
             _ => {}
+        }
+    }
+
+    /// 显示主窗口（托盘唤起或关闭确认需要用户操作时）。
+    pub(crate) fn show_window(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    pub(crate) fn hide_window(&mut self, ctx: &egui::Context) {
+        self.close_prompt = ClosePrompt::None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// 统一退出：恢复系统代理、停止引擎、关闭窗口。
+    pub(crate) fn exit_app(&mut self, ctx: &egui::Context) {
+        self.exiting = true;
+        self.close_prompt = ClosePrompt::None;
+        if let Err(e) = crate::platform::sysproxy::disable(&self.cfg.general.listen) {
+            eprintln!("退出恢复系统代理失败: {e:#}");
+        }
+        self.engine.stop();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// 关闭/退出请求：无托盘直接退出；有未保存修改先确认；首次关闭提示托盘驻留。
+    pub(crate) fn request_close(&mut self, ctx: &egui::Context, quit: bool) {
+        match close_action(
+            self.tray.is_some(),
+            self.dirty,
+            self.cfg.general.close_hint_shown,
+            quit,
+        ) {
+            CloseAction::Exit => self.exit_app(ctx),
+            CloseAction::Hide => self.hide_window(ctx),
+            CloseAction::PromptFirstHint => {
+                self.close_hint_dont_show = false;
+                self.close_prompt = ClosePrompt::FirstHint;
+                self.show_window(ctx);
+            }
+            CloseAction::PromptDirty { quit } => {
+                self.close_prompt = ClosePrompt::Dirty { quit };
+                self.show_window(ctx);
+            }
         }
     }
 }
@@ -289,20 +521,17 @@ impl eframe::App for App {
                     }
                 }
                 TrayMsg::Quit => {
-                    self.exiting = true;
-                    // 退出前恢复系统代理，避免留下指向死端口的代理
-                    if let Err(e) = crate::platform::sysproxy::disable(&self.cfg.general.listen) {
-                        eprintln!("退出恢复系统代理失败: {e:#}");
-                    }
-                    self.engine.stop();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.request_close(ctx, true);
                 }
             }
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+            self.save_and_apply();
         }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.exiting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.request_close(ctx, false);
         }
         // 过期提示自动清除，避免一条消息永远挂在状态卡上
         if let Some(until) = self.msg_until
@@ -351,18 +580,39 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                match self.page {
-                    Page::Main => self.main_view(ui, &snap),
-                    Page::Stats => self.stats_view(ui, &snap),
-                    Page::Logs => self.logs_view(ui, &snap),
-                    Page::Settings => self.settings_view(ui),
-                }
-                if self.page.shows_footer() {
-                    ui.add_space(6.0);
-                    self.footer(ui);
-                }
+                let avail = ui.available_width();
+                let avail_h = ui.available_height();
+                let spacing = ui.spacing().item_spacing.x;
+                let width = (avail - spacing).min(820.0);
+                let side = ((avail - width - spacing) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, avail_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            match self.page {
+                                Page::Main => self.main_view(ui, &snap),
+                                Page::Rules => self.rules_view(ui, &snap),
+                                Page::CfPool => self.cf_pool_view(ui, &snap),
+                                Page::Stats => self.stats_view(ui, &snap),
+                                Page::Logs => self.logs_view(ui, &snap),
+                                Page::Settings => self.settings_view(ui),
+                            }
+                            if self.page.shows_footer() {
+                                ui.add_space(6.0);
+                                self.footer(ui);
+                            }
+                        },
+                    );
+                });
             });
+
+        self.global_toast(&ctx);
+        self.warnings_window(&ctx);
+        self.overwrite_window(&ctx);
+        self.close_window(&ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
@@ -395,18 +645,18 @@ impl App {
             Ok(()) => {
                 self.sysproxy_on = on;
                 self.cfg.general.sysproxy = on;
-                if let Err(e) = config::save(&self.cfg_path, &self.cfg) {
-                    self.notify((format!("保存设置失败: {e:#}"), theme::RED));
-                }
+                let saved = self.persist_incidental(|c| c.general.sysproxy = on);
                 self.sysproxy_resync = true;
-                self.notify((
-                    if on {
-                        "系统代理已指向本网关".into()
-                    } else {
-                        "系统代理已恢复原状".into()
-                    },
-                    theme::GREEN,
-                ));
+                if saved {
+                    self.notify((
+                        if on {
+                            "系统代理已指向本网关".into()
+                        } else {
+                            "系统代理已恢复原状".into()
+                        },
+                        theme::GREEN,
+                    ));
+                }
             }
             Err(e) => {
                 self.notify((format!("系统代理设置失败: {e:#}"), theme::RED));
@@ -428,11 +678,13 @@ impl App {
                 if crate::platform::sysproxy::has_snapshot() {
                     self.sysproxy_on = false;
                     self.cfg.general.sysproxy = false;
-                    let _ = config::save(&self.cfg_path, &self.cfg);
-                    self.notify((
-                        "系统代理已被其他程序接管，已自动关闭系统代理开关".into(),
-                        theme::ORANGE,
-                    ));
+                    let saved = self.persist_incidental(|c| c.general.sysproxy = false);
+                    if saved {
+                        self.notify((
+                            "系统代理已被其他程序接管，已自动关闭系统代理开关".into(),
+                            theme::ORANGE,
+                        ));
+                    }
                 } else if let Err(e) = crate::platform::sysproxy::enable(&listen) {
                     self.notify((format!("开启系统代理失败: {e:#}"), theme::RED));
                 }
@@ -476,23 +728,77 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::Page;
+    use super::{CloseAction, Page, close_action, incidental_snapshot};
+    use crate::config::{Config, RouteAction, RouteRule};
 
     #[test]
     fn footer_shows_only_on_editing_pages() {
         assert!(Page::Main.shows_footer());
+        assert!(Page::Rules.shows_footer());
+        assert!(Page::CfPool.shows_footer());
         assert!(Page::Settings.shows_footer());
         assert!(!Page::Stats.shows_footer());
         assert!(!Page::Logs.shows_footer());
     }
 
     #[test]
-    fn nav_lists_four_pages_in_order() {
+    fn nav_lists_six_pages_in_order() {
         assert_eq!(
             Page::NAV.map(|(p, _)| p),
-            [Page::Main, Page::Stats, Page::Logs, Page::Settings]
+            [
+                Page::Main,
+                Page::Rules,
+                Page::CfPool,
+                Page::Stats,
+                Page::Logs,
+                Page::Settings
+            ]
         );
         assert_eq!(Page::NAV[0].1, "主页");
-        assert_eq!(Page::NAV[3].1, "设置");
+        assert_eq!(Page::NAV[1].1, "转发规则");
+        assert_eq!(Page::NAV[2].1, "CF 优选");
+        assert_eq!(Page::NAV[5].1, "设置");
+    }
+
+    #[test]
+    fn close_action_prefers_exit_without_tray() {
+        assert_eq!(close_action(false, false, false, false), CloseAction::Exit);
+        assert_eq!(
+            close_action(false, true, false, false),
+            CloseAction::PromptDirty { quit: true }
+        );
+    }
+
+    #[test]
+    fn close_action_prompts_once_and_respects_dirty() {
+        assert_eq!(
+            close_action(true, false, false, false),
+            CloseAction::PromptFirstHint
+        );
+        assert_eq!(close_action(true, false, true, false), CloseAction::Hide);
+        assert_eq!(close_action(true, false, true, true), CloseAction::Exit);
+        assert_eq!(
+            close_action(true, true, true, false),
+            CloseAction::PromptDirty { quit: false }
+        );
+        assert_eq!(
+            close_action(true, true, true, true),
+            CloseAction::PromptDirty { quit: true }
+        );
+    }
+
+    #[test]
+    fn incidental_snapshot_does_not_include_dirty_drafts() {
+        let persisted = Config::default();
+        let mut dirty_cfg = persisted.clone();
+        dirty_cfg.routes.push(RouteRule {
+            host: "draft.example".into(),
+            action: RouteAction::Direct,
+            ..RouteRule::default()
+        });
+        let snapshot = incidental_snapshot(&persisted, &|c| c.general.theme = "light".into());
+        assert_eq!(snapshot.general.theme, "light");
+        assert!(snapshot.routes.is_empty(), "即时保存不得带上规则草稿");
+        assert!(dirty_cfg.routes.len() == 1);
     }
 }
