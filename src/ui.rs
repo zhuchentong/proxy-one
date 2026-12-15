@@ -20,7 +20,7 @@ pub(crate) mod widgets;
 use eframe::egui;
 
 use crate::config;
-use crate::engine::EngineHandle;
+use crate::engine::{EngineHandle, Phase};
 use crate::platform::tray::{TrayHandle, TrayMsg};
 
 pub use theme::{apply_theme, install_fonts};
@@ -55,6 +55,27 @@ pub(crate) enum ClosePrompt {
 enum SaveFailure {
     NeedsConfirm,
     Message(String),
+}
+
+/// 需要二次确认的破坏性操作：删除/清空类操作先弹确认框，再真正执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmAction {
+    /// 删除指定索引的上游。
+    DeleteUpstream(usize),
+    /// 删除指定索引的转发规则。
+    DeleteRule(usize),
+    /// 清空内存日志。
+    ClearLogs,
+    /// 清零会话统计。
+    ResetStats,
+}
+
+/// 保存并应用后的等待状态：等引擎真正 Running 或 BindFailed 再给最终结果。
+pub(crate) struct ApplyWait {
+    /// 原配置备份提示（如有），随最终结果一起展示。
+    pub(crate) backup_note: String,
+    /// 开始重启的时刻，用于超时兜底。
+    pub(crate) started: std::time::Instant,
 }
 
 /// 关闭决策纯函数：托盘可用性 × 未保存修改 × 是否已提示 × 退出/隐藏。
@@ -137,6 +158,10 @@ pub struct App {
     pub(crate) new_kind: config::UpstreamKind,
     pub(crate) new_top: bool,
     pub(crate) pending_action: Option<RowAction>,
+    /// 待确认的破坏性操作（删除/清空/清零）。
+    pub(crate) confirm_action: Option<ConfirmAction>,
+    /// 保存并应用后等待引擎启动结果（None 表示无进行中的应用）。
+    pub(crate) apply_wait: Option<ApplyWait>,
     /// 上游行编辑状态：一次只展开一行（None=全部处于展示态）
     pub(crate) row_edit: Option<cards::RowEdit>,
     /// 规则行编辑状态：一次只展开一行；排序/删除时关闭
@@ -208,6 +233,8 @@ impl App {
             new_kind: config::UpstreamKind::Auto,
             new_top: false,
             pending_action: None,
+            confirm_action: None,
+            apply_wait: None,
             row_edit: None,
             rule_edit: None,
             new_rule: rules::RuleEdit::blank(),
@@ -277,6 +304,32 @@ impl App {
         self.msg_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
     }
 
+    /// 上游是否与已保存配置不同：按名称匹配，新增或字段变化都算待保存。
+    pub(crate) fn upstream_pending(&self, i: usize) -> bool {
+        let Some(u) = self.cfg.upstreams.get(i) else {
+            return false;
+        };
+        match self
+            .persisted_cfg
+            .upstreams
+            .iter()
+            .find(|p| p.name == u.name)
+        {
+            Some(p) => p != u,
+            None => true,
+        }
+    }
+
+    /// 规则是否与已保存配置不同：按位置比较，新增/编辑/重排都算待保存。
+    pub(crate) fn rule_pending(&self, i: usize) -> bool {
+        self.cfg.routes.get(i) != self.persisted_cfg.routes.get(i)
+    }
+
+    /// CF 池配置是否与已保存配置不同。
+    pub(crate) fn cf_pool_pending(&self) -> bool {
+        self.cfg.cf_pool != self.persisted_cfg.cf_pool
+    }
+
     /// 保存配置；引擎运行中则重启以应用新配置。返回是否成功落盘。
     pub(crate) fn save_and_apply(&mut self) -> bool {
         if !self.dirty && self.parse_error.is_none() {
@@ -291,9 +344,13 @@ impl App {
                     self.engine.stop();
                     let cfg = self.cfg.clone();
                     self.engine.start(cfg);
+                    self.apply_wait = Some(ApplyWait {
+                        backup_note: backup_note.clone(),
+                        started: std::time::Instant::now(),
+                    });
                     self.notify((
                         format!("已保存，正在重启引擎{backup_note}"),
-                        palette(self.dark).tone(theme::Tone::Success).fg,
+                        palette(self.dark).tone(theme::Tone::Accent).fg,
                     ));
                 } else {
                     self.notify((
@@ -431,9 +488,9 @@ impl App {
     fn apply_pending_row_action(&mut self) {
         match self.pending_action.take() {
             Some(RowAction::Del(i)) => {
-                self.cfg.upstreams.remove(i);
-                renumber_priorities(&mut self.cfg.upstreams);
-                self.dirty = true;
+                if i < self.cfg.upstreams.len() {
+                    self.confirm_action = Some(ConfirmAction::DeleteUpstream(i));
+                }
             }
             Some(RowAction::Up(i)) if i > 0 => {
                 self.cfg.upstreams.swap(i, i - 1);
@@ -587,9 +644,45 @@ impl eframe::App for App {
         }
         // 更新事件：Checked 只在手动检查时提示失败/无更新，自动检查保持静默
         self.drain_update_events();
+        // 保存并应用后等待引擎给出最终结果：Running 成功 / BindFailed 失败 / 超时兜底
+        if self.apply_wait.is_some() {
+            let snap_now = self.engine.snapshot();
+            let backup_note = self
+                .apply_wait
+                .as_ref()
+                .map(|w| w.backup_note.clone())
+                .unwrap_or_default();
+            let timed_out = self
+                .apply_wait
+                .as_ref()
+                .is_some_and(|w| w.started.elapsed().as_secs() >= 2);
+            let outcome: Option<(String, theme::Tone)> = match snap_now.phase {
+                Phase::Running => Some((
+                    format!("已应用，引擎已重启{backup_note}"),
+                    theme::Tone::Success,
+                )),
+                Phase::BindFailed => Some((
+                    format!(
+                        "配置已保存，但引擎启动失败：{}{backup_note}",
+                        snap_now.error.as_deref().unwrap_or("未知错误")
+                    ),
+                    theme::Tone::Danger,
+                )),
+                Phase::Stopped if timed_out => Some((
+                    format!("配置已保存，但引擎未能启动{backup_note}"),
+                    theme::Tone::Danger,
+                )),
+                _ => None,
+            };
+            if let Some((msg, tone)) = outcome {
+                self.apply_wait = None;
+                self.notify((msg, palette(self.dark).tone(tone).fg));
+            }
+        }
         // 检查/下载/上游测试/池刷新进行中提高重绘频率，让进度条与转圈动画流动
         let busy_snap = self.engine.snapshot();
-        let spinning = busy_snap.pool.busy
+        let spinning = self.apply_wait.is_some()
+            || busy_snap.pool.busy
             || busy_snap.upstreams.iter().any(|u| u.testing)
             || self.update_ui == UpdateUi::Checking
             || self.update_ui == UpdateUi::Downloading;
@@ -647,6 +740,7 @@ impl eframe::App for App {
         self.warnings_window(&ctx);
         self.overwrite_window(&ctx);
         self.close_window(&ctx);
+        self.confirm_window(&ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
@@ -753,6 +847,27 @@ impl App {
             .auto_shrink(false)
             .max_height(cards_h)
             .show(ui, |ui| {
+                if self.cfg.upstreams.is_empty() && !self.show_add {
+                    widgets::empty_state(
+                        ui,
+                        self.dark,
+                        "暂无上游",
+                        Some("未配置上游时，未命中规则的流量将直连；添加上游后可自动故障切换。"),
+                        |ui| {
+                            if widgets::styled_button_sm(
+                                ui,
+                                "添加上游",
+                                widgets::ButtonVariant::Primary,
+                                self.dark,
+                            )
+                            .clicked()
+                            {
+                                self.show_add = true;
+                            }
+                        },
+                    );
+                    ui.add_space(theme::SPACE_SM);
+                }
                 for i in 0..self.cfg.upstreams.len() {
                     self.upstream_card(ui, snap, i);
                     ui.add_space(theme::SPACE_SM);

@@ -10,7 +10,7 @@ use super::theme::{
     SZ_SMALL, Tone, palette,
 };
 use super::widgets::{ButtonVariant, modal_frame, styled_button, styled_button_sm};
-use super::{App, ClosePrompt};
+use super::{App, ClosePrompt, ConfirmAction, renumber_priorities};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DismissPolicy {
@@ -288,6 +288,123 @@ impl App {
     }
 
     /// 关闭确认：首次托盘提示 / 未保存修改。
+    /// 破坏性操作确认：删除上游/规则、清空日志、清零统计。
+    pub(crate) fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.confirm_action else {
+            return;
+        };
+        let dark = self.dark;
+        let p = palette(dark);
+        let (title, message, confirm_label): (String, String, &str) = match action {
+            ConfirmAction::DeleteUpstream(i) => {
+                let name = self
+                    .cfg
+                    .upstreams
+                    .get(i)
+                    .map(|u| u.name.clone())
+                    .unwrap_or_else(|| format!("#{}", i + 1));
+                (
+                    "删除上游".to_string(),
+                    format!(
+                        "将从上游列表移除「{name}」。保存并应用后生效，当前引擎配置不会立即变化。"
+                    ),
+                    "删除",
+                )
+            }
+            ConfirmAction::DeleteRule(i) => {
+                let host = self
+                    .cfg
+                    .routes
+                    .get(i)
+                    .map(|r| r.host.clone())
+                    .unwrap_or_else(|| format!("#{}", i + 1));
+                (
+                    "删除转发规则".to_string(),
+                    format!(
+                        "将删除转发规则 #{}（{host}）。保存并应用后生效，当前引擎配置不会立即变化。",
+                        i + 1
+                    ),
+                    "删除",
+                )
+            }
+            ConfirmAction::ClearLogs => (
+                "清空日志".to_string(),
+                "将清空内存中的全部日志；磁盘日志文件中的历史记录不受影响。".to_string(),
+                "清空",
+            ),
+            ConfirmAction::ResetStats => (
+                "清零统计".to_string(),
+                "将清空累计流量、速率、峰值与健康检查计数，且不可恢复。".to_string(),
+                "清零",
+            ),
+        };
+
+        let mut cancel = false;
+        let mut confirm = false;
+        let dismissed = show_modal(
+            ctx,
+            "confirm-modal",
+            dark,
+            DIALOG_SM,
+            DismissPolicy::ExplicitOnly,
+            |ui, just_opened| {
+                ui.label(egui::RichText::new(&title).size(SZ_SMALL).strong());
+                ui.add_space(SPACE_SM);
+                ui.add(egui::Label::new(egui::RichText::new(&message).size(SZ_SMALL)).wrap());
+                let (c, ok) = modal_actions(
+                    ui,
+                    dark,
+                    "取消",
+                    confirm_label,
+                    ButtonVariant::Danger,
+                    just_opened,
+                );
+                cancel = c;
+                confirm = ok;
+            },
+        );
+
+        if cancel || dismissed {
+            close_modal_focus(ctx, "confirm-modal");
+            self.confirm_action = None;
+            return;
+        }
+        if !confirm {
+            return;
+        }
+
+        close_modal_focus(ctx, "confirm-modal");
+        self.confirm_action = None;
+        match action {
+            ConfirmAction::DeleteUpstream(i) => {
+                if i < self.cfg.upstreams.len() {
+                    self.cfg.upstreams.remove(i);
+                    renumber_priorities(&mut self.cfg.upstreams);
+                    self.dirty = true;
+                    self.row_edit = None;
+                }
+            }
+            ConfirmAction::DeleteRule(i) => {
+                if i < self.cfg.routes.len() {
+                    self.cfg.routes.remove(i);
+                    self.dirty = true;
+                    self.rule_edit = None;
+                }
+            }
+            ConfirmAction::ClearLogs => {
+                self.engine.clear_logs();
+                self.notify(("日志已清空".into(), p.tone(Tone::Success).fg));
+            }
+            ConfirmAction::ResetStats => {
+                self.engine.reset_stats();
+                self.rate_history.clear();
+                self.last_sample = None;
+                self.last_totals = (0, 0);
+                self.notify(("统计已清零".into(), p.tone(Tone::Success).fg));
+            }
+        }
+    }
+
     pub(crate) fn close_window(&mut self, ctx: &egui::Context) {
         match self.close_prompt {
             ClosePrompt::None => {}

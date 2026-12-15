@@ -60,15 +60,18 @@ impl App {
 
         // 先算筛选结果：标题行的「复制」与筛选行的计数、日志体共用同一份
         let query = self.log_search.trim().to_lowercase();
-        let shown: Vec<_> = snap
+        let query_matched: Vec<_> = snap
             .logs
             .iter()
             .filter(|e| {
-                self.log_levels.allows(e.level)
-                    && (query.is_empty()
-                        || e.msg.to_lowercase().contains(&query)
-                        || e.time.contains(&query))
+                query.is_empty() || e.msg.to_lowercase().contains(&query) || e.time.contains(&query)
             })
+            .collect();
+        let counts = level_counts(&query_matched);
+        let shown: Vec<_> = query_matched
+            .iter()
+            .filter(|e| self.log_levels.allows(e.level))
+            .copied()
             .collect();
         let filtered = !query.is_empty() || !self.log_levels.all_on();
 
@@ -78,8 +81,7 @@ impl App {
                 .on_hover_text("清空内存中的全部日志")
                 .clicked()
             {
-                self.engine.clear_logs();
-                self.notify(("日志已清空".into(), p.tone(Tone::Success).fg));
+                self.confirm_action = Some(super::ConfirmAction::ClearLogs);
             }
             if styled_button_sm(ui, "复制", ButtonVariant::Secondary, self.dark)
                 .on_hover_text("复制当前筛选结果")
@@ -109,12 +111,27 @@ impl App {
             ui.add_space(SPACE_XS);
             let narrow = ui.available_width() < NARROW_BREAKPOINT;
             ui.horizontal_wrapped(|ui| {
-                level_toggle(ui, self.dark, "INFO", Tone::Info, &mut self.log_levels.info);
-                level_toggle(ui, self.dark, "OK", Tone::Success, &mut self.log_levels.ok);
+                level_toggle(
+                    ui,
+                    self.dark,
+                    "INFO",
+                    counts[0],
+                    Tone::Info,
+                    &mut self.log_levels.info,
+                );
+                level_toggle(
+                    ui,
+                    self.dark,
+                    "OK",
+                    counts[1],
+                    Tone::Success,
+                    &mut self.log_levels.ok,
+                );
                 level_toggle(
                     ui,
                     self.dark,
                     "WARN",
+                    counts[2],
                     Tone::Warning,
                     &mut self.log_levels.warn,
                 );
@@ -122,6 +139,7 @@ impl App {
                     ui,
                     self.dark,
                     "ERR",
+                    counts[3],
                     Tone::Danger,
                     &mut self.log_levels.error,
                 );
@@ -201,8 +219,30 @@ impl App {
     }
 }
 
+/// 统计当前关键字匹配结果中各日志级别的数量（忽略级别开关）。
+fn level_counts(entries: &[&crate::engine::LogEntry]) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for e in entries {
+        let i = match e.level {
+            LogLevel::Info => 0,
+            LogLevel::Ok => 1,
+            LogLevel::Warn => 2,
+            LogLevel::Error => 3,
+        };
+        counts[i] += 1;
+    }
+    counts
+}
+
 /// 级别筛选开关：点亮 = 该级别参与显示，配色与日志行一致。
-fn level_toggle(ui: &mut egui::Ui, dark: bool, label: &str, tone: Tone, on: &mut bool) {
+fn level_toggle(
+    ui: &mut egui::Ui,
+    dark: bool,
+    label: &str,
+    count: usize,
+    tone: Tone,
+    on: &mut bool,
+) {
     let p = palette(dark);
     let t = p.tone(tone);
     let (fill, stroke, text) = if *on {
@@ -211,11 +251,15 @@ fn level_toggle(ui: &mut egui::Ui, dark: bool, label: &str, tone: Tone, on: &mut
         (p.surface, egui::Stroke::new(1.0, p.border), p.text_muted)
     };
     let resp = ui.add(
-        egui::Button::new(egui::RichText::new(label).size(SZ_CAPTION).color(text))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(egui::CornerRadius::same(RADIUS_XS))
-            .min_size(egui::vec2(52.0, CTRL_SM)),
+        egui::Button::new(
+            egui::RichText::new(format!("{label} {count}"))
+                .size(SZ_CAPTION)
+                .color(text),
+        )
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(RADIUS_XS))
+        .min_size(egui::vec2(62.0, CTRL_SM)),
     );
     if resp.clicked() {
         *on = !*on;
@@ -225,6 +269,22 @@ fn level_toggle(ui: &mut egui::Ui, dark: bool, label: &str, tone: Tone, on: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_counts_summarizes_each_level() {
+        let mk = |level| crate::engine::LogEntry {
+            time: "12:00:00".into(),
+            level,
+            msg: "x".into(),
+        };
+        let info = mk(LogLevel::Info);
+        let ok = mk(LogLevel::Ok);
+        let warn = mk(LogLevel::Warn);
+        let err = mk(LogLevel::Error);
+        let entries = [&info, &ok, &warn, &warn, &err];
+        assert_eq!(level_counts(&entries), [1, 1, 2, 1]);
+        assert_eq!(level_counts(&[]), [0, 0, 0, 0]);
+    }
 
     #[test]
     fn level_filter_default_allows_everything() {

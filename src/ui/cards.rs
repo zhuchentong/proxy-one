@@ -155,6 +155,7 @@ impl App {
             CardVariant::Default
         };
         let editing = self.row_edit.as_ref().is_some_and(|e| e.idx == i);
+        let pending = self.upstream_pending(i);
 
         let mut begin = false;
         let mut confirm = false;
@@ -207,6 +208,9 @@ impl App {
                 ui.horizontal(|ui| {
                     badge(ui, &format!("P{pri}"), Tone::Accent, self.dark);
                     ui.label(egui::RichText::new(&name).strong().size(SZ_SECTION));
+                    if pending {
+                        badge(ui, "待保存", Tone::Warning, self.dark);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, "×", "删除（保存后生效）", Tone::Danger, self.dark)
                             .clicked()

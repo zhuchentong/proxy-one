@@ -181,11 +181,7 @@ impl App {
                     .on_hover_text("清空累计流量、速率、峰值与健康检查计数")
                     .clicked()
                 {
-                    self.engine.reset_stats();
-                    self.rate_history.clear();
-                    self.last_sample = None;
-                    self.last_totals = (0, 0);
-                    self.notify(("统计已清零".into(), p.tone(Tone::Success).fg));
+                    self.confirm_action = Some(super::ConfirmAction::ResetStats);
                 }
             },
         );

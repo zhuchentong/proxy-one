@@ -304,6 +304,9 @@ pub async fn connect_target(
 ) -> Result<(Route, PrefixedStream), ConnectError> {
     if let Some(ri) = match_rule(host, port, &ctx.cfg.routes) {
         let rule = ctx.cfg.routes[ri].clone();
+        if rule.action != RouteAction::Unknown {
+            ctx.state.record_rule_hit(ri);
+        }
         match rule.action {
             RouteAction::Direct => {
                 return dial_rule_direct(ctx, proto, host, port, ri).await;
@@ -332,7 +335,10 @@ pub async fn connect_target(
             RouteAction::Cf => {
                 if let Some(ip) = ctx.pool.pick(&rule) {
                     match dial_pinned(ctx, proto, host, port, ip, ri).await {
-                        Ok(s) => return Ok((Route::Pinned { rule: ri, ip }, s)),
+                        Ok(s) => {
+                            ctx.state.record_rule_ip(ri, ip);
+                            return Ok((Route::Pinned { rule: ri, ip }, s));
+                        }
                         Err(e) => {
                             ctx.log(
                                 LogLevel::Warn,

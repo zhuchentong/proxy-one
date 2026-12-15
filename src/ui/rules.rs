@@ -11,8 +11,8 @@ use super::theme::{
     SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_SECTION, SZ_SMALL, Tone, palette,
 };
 use super::widgets::{
-    ButtonVariant, CardVariant, badge, card, icon_button, page_header, page_scroll, section_header,
-    select_input, styled_button_sm, text_input, toggle_switch,
+    ButtonVariant, CardVariant, badge, card, empty_state, icon_button, page_header, page_scroll,
+    section_header, select_input, styled_button_sm, text_input, toggle_switch,
 };
 use crate::config::{self, RouteAction, RouteRule, RouteStrategy};
 use crate::engine::Snapshot;
@@ -35,7 +35,7 @@ impl App {
                 ui,
                 self.dark,
                 &title,
-                Some("自上而下 first-match，命中即停"),
+                Some("自上而下 first-match，命中即停；新规则默认置顶"),
                 |ui| {
                     if styled_button_sm(ui, "＋ 添加规则", ButtonVariant::Tertiary, self.dark)
                         .clicked()
@@ -48,6 +48,23 @@ impl App {
                 },
             );
             ui.add_space(SPACE_XS);
+            if self.cfg.routes.is_empty() && !self.show_add_rule {
+                empty_state(
+                    ui,
+                    self.dark,
+                    "暂无转发规则",
+                    Some("添加规则后按从上到下 first-match 匹配；未命中时走排除名单与上游链。"),
+                    |ui| {
+                        if styled_button_sm(ui, "添加第一条规则", ButtonVariant::Primary, self.dark)
+                            .clicked()
+                        {
+                            self.show_add_rule = true;
+                            self.new_rule = RuleEdit::blank();
+                        }
+                    },
+                );
+                ui.add_space(SPACE_SM);
+            }
             for i in 0..self.cfg.routes.len() {
                 self.rule_card(ui, snap, i);
                 ui.add_space(SPACE_SM);
@@ -66,6 +83,7 @@ impl App {
             return;
         };
         let editing = self.rule_edit.as_ref().is_some_and(|e| e.idx == Some(i));
+        let pending = self.rule_pending(i);
         let mut begin = false;
         let mut confirm = false;
         let mut cancel = false;
@@ -118,6 +136,9 @@ impl App {
                     .color(color);
                 ui.add(egui::Label::new(text).truncate())
                     .on_hover_text(&host);
+                if pending {
+                    badge(ui, "待保存", Tone::Warning, self.dark);
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, "×", "删除（保存后生效）", Tone::Danger, self.dark).clicked()
@@ -153,6 +174,17 @@ impl App {
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or_else(|| "—".into())
                 ));
+            }
+            if !pending && let Some(rt) = snap.rules.get(i) {
+                if rt.hits > 0 {
+                    detail.push_str(&format!(" · 命中 {}", rt.hits));
+                }
+                if let Some(ip) = &rt.last_ip {
+                    detail.push_str(&format!(" · 最近 IP {ip}"));
+                }
+                if let Some(used) = &rt.last_used {
+                    detail.push_str(&format!(" · 最近 {used}"));
+                }
             }
             ui.label(
                 egui::RichText::new(detail.clone())
@@ -213,7 +245,8 @@ impl App {
     fn submit_new_rule(&mut self) {
         match self.new_rule.to_rule(&self.cfg) {
             Ok(rule) => {
-                self.cfg.routes.push(rule);
+                self.cfg.routes.insert(0, rule);
+                self.rule_edit = None;
                 self.dirty = true;
                 self.show_add_rule = false;
                 self.new_rule = RuleEdit::blank();
@@ -231,7 +264,7 @@ impl App {
                 if let Some(i) = edit.idx.filter(|i| *i < self.cfg.routes.len()) {
                     self.cfg.routes[i] = rule;
                 } else {
-                    self.cfg.routes.push(rule);
+                    self.cfg.routes.insert(0, rule);
                 }
                 self.dirty = true;
             }
@@ -259,8 +292,7 @@ impl App {
     fn delete_rule(&mut self, i: usize) {
         self.rule_edit = None;
         if i < self.cfg.routes.len() {
-            self.cfg.routes.remove(i);
-            self.dirty = true;
+            self.confirm_action = Some(super::ConfirmAction::DeleteRule(i));
         }
     }
 
@@ -343,6 +375,9 @@ impl RuleEdit {
             RouteAction::Unknown => RouteAction::Proxy,
             a => a,
         };
+        if action == RouteAction::Cf && host.contains('*') {
+            return Err("CF 优选规则需要具体域名，不能使用通配符 *".into());
+        }
         let strategy = match self.strategy {
             Some(RouteStrategy::Unknown) => None,
             s => s,
@@ -676,6 +711,16 @@ mod tests {
         let r = e.to_rule(&cfg()).unwrap();
         assert!(r.candidates.is_empty());
         assert_eq!(r.strategy, None);
+    }
+
+    #[test]
+    fn to_rule_rejects_cf_wildcard() {
+        let mut e = RuleEdit::blank();
+        e.host = "*.example.com".into();
+        e.action = RouteAction::Cf;
+        assert!(e.to_rule(&cfg()).unwrap_err().contains("通配符"));
+        e.host = "example.com".into();
+        assert!(e.to_rule(&cfg()).is_ok());
     }
 
     #[test]

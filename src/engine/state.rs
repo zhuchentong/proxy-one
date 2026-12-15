@@ -125,6 +125,17 @@ pub struct UpstreamState {
     pub testing: bool,
 }
 
+/// 单条转发规则的运行态统计（引擎本次启动内有效，重启清零）。
+#[derive(Clone, Default)]
+pub struct RuleRuntime {
+    /// 命中该规则并进入路由分支的连接次数。
+    pub hits: u64,
+    /// 最近一次经 CF 优选拨号成功的 IP。
+    pub last_ip: Option<String>,
+    /// 最近一次命中时刻（HH:MM:SS）。
+    pub last_used: Option<String>,
+}
+
 /// 单个上游的累计流量计数器（无锁读写，按配置索引对齐）。
 #[derive(Default)]
 pub struct UpstreamStats {
@@ -159,6 +170,8 @@ pub struct Snapshot {
     pub logs: Vec<LogEntry>,
     /// CF 优选池状态（规则页展示）。
     pub pool: PoolStatus,
+    /// 各转发规则运行态统计（按配置索引对齐）。
+    pub rules: Vec<RuleRuntime>,
 }
 
 impl Snapshot {
@@ -188,6 +201,8 @@ pub struct StateStore {
     timeline: Mutex<Vec<VecDeque<CheckSample>>>,
     /// CF 优选池状态：由池任务定期写入，GUI 经快照读取
     pool: Mutex<PoolStatus>,
+    /// 各转发规则命中统计（按配置索引对齐）
+    rule_runtime: Mutex<Vec<RuleRuntime>>,
     /// 日志文件写入器；独立锁，文件 IO 不与快照锁互相放大竞争
     file: Mutex<FileLogger>,
 }
@@ -239,11 +254,13 @@ impl StateStore {
                 active: None,
                 logs: Vec::new(),
                 pool: PoolStatus::default(),
+                rules: Vec::new(),
             }),
             stats,
             testing,
             timeline,
             pool: Mutex::new(PoolStatus::default()),
+            rule_runtime: Mutex::new(vec![RuleRuntime::default(); cfg.routes.len()]),
             // 测试构建不落盘：cargo test 会构造 StateStore，避免污染用户真实日志
             file: Mutex::new(FileLogger::open(if cfg!(test) {
                 None
@@ -286,6 +303,23 @@ impl StateStore {
             if !ok {
                 s.checks_failed.fetch_add(1, Ordering::Relaxed);
             }
+        }
+    }
+
+    /// 记录一次规则命中（进入规则分支即计一次，包含后续回落）。
+    pub fn record_rule_hit(&self, idx: usize) {
+        let mut rules = self.rule_runtime.lock().unwrap();
+        if let Some(r) = rules.get_mut(idx) {
+            r.hits = r.hits.saturating_add(1);
+            r.last_used = Some(now_string());
+        }
+    }
+
+    /// 记录某条 CF 规则最近一次成功拨号的优选 IP。
+    pub fn record_rule_ip(&self, idx: usize, ip: std::net::IpAddr) {
+        let mut rules = self.rule_runtime.lock().unwrap();
+        if let Some(r) = rules.get_mut(idx) {
+            r.last_ip = Some(ip.to_string());
         }
     }
 
@@ -339,6 +373,12 @@ impl StateStore {
             s.bytes_down.store(0, Ordering::Relaxed);
             s.checks_total.store(0, Ordering::Relaxed);
             s.checks_failed.store(0, Ordering::Relaxed);
+        }
+        {
+            let mut rules = self.rule_runtime.lock().unwrap();
+            for r in rules.iter_mut() {
+                *r = RuleRuntime::default();
+            }
         }
         let mut snap = self.snap.lock().unwrap();
         for u in &mut snap.upstreams {
@@ -451,6 +491,7 @@ impl StateStore {
                 .unwrap_or(false);
         }
         snap.pool = self.pool.lock().unwrap().clone();
+        snap.rules = self.rule_runtime.lock().unwrap().clone();
         snap
     }
 
@@ -536,6 +577,29 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn rule_runtime_tracks_hits_ip_and_resets() {
+        let mut cfg = Config::default();
+        cfg.routes.push(crate::config::RouteRule {
+            host: "a.example.com".into(),
+            action: crate::config::RouteAction::Cf,
+            ..Default::default()
+        });
+        let store = StateStore::new(&cfg);
+        store.record_rule_hit(0);
+        store.record_rule_hit(0);
+        store.record_rule_ip(0, "104.18.33.45".parse().unwrap());
+        let r = &store.snapshot().rules[0];
+        assert_eq!(r.hits, 2);
+        assert_eq!(r.last_ip.as_deref(), Some("104.18.33.45"));
+        assert!(r.last_used.is_some());
+
+        store.reset_stats();
+        let r = &store.snapshot().rules[0];
+        assert_eq!(r.hits, 0);
+        assert!(r.last_ip.is_none());
+    }
 
     #[test]
     fn manual_testing_flag_survives_overlapping_tests() {

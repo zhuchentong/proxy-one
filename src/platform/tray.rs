@@ -459,6 +459,7 @@ mod tests {
             active: active.map(|s| s.to_string()),
             logs: Vec::new(),
             pool: Default::default(),
+            rules: Vec::new(),
         }
     }
 

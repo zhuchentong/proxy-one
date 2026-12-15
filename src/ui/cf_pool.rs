@@ -84,12 +84,12 @@ impl App {
         let p = palette(self.dark);
         let state = cf_rule_state(&self.cfg.routes);
         let running = self.engine.is_running();
-        let pending = running && self.cfg.cf_pool.enabled != snap.pool.enabled;
+        let pending = self.cf_pool_pending();
         let (label, tone) = match state {
             CfRuleState::NoRules => ("未配置", Tone::Neutral),
             CfRuleState::WildcardOnly => ("规则不支持池验证", Tone::Warning),
-            CfRuleState::Ready if !running => ("未运行", Tone::Neutral),
             CfRuleState::Ready if pending => ("待保存", Tone::Warning),
+            CfRuleState::Ready if !running => ("未运行", Tone::Neutral),
             CfRuleState::Ready if snap.pool.enabled => ("已启用", Tone::Success),
             CfRuleState::Ready => ("已停用", Tone::Neutral),
         };
@@ -146,11 +146,11 @@ impl App {
                     self.dirty = true;
                 }
                 let running = self.engine.is_running();
-                let pending = running && cfg_enabled != pool.enabled;
-                let (state, tone) = if !running {
-                    ("未运行", Tone::Neutral)
-                } else if pending {
+                let pending = self.cf_pool_pending();
+                let (state, tone) = if pending {
                     ("待保存", Tone::Warning)
+                } else if !running {
+                    ("未运行", Tone::Neutral)
                 } else if cfg_enabled {
                     ("运行中", Tone::Success)
                 } else {
@@ -282,6 +282,16 @@ impl App {
                     ));
                 }
                 if !timing.is_empty() {
+                    timing.push_str(" · ");
+                }
+                if pool.busy {
+                    timing.push_str("下次刷新：刷新中");
+                } else if let Some(secs) = pool.next_refresh_in_secs {
+                    timing.push_str(&format!("下次刷新 {}", fmt_countdown(secs)));
+                } else {
+                    timing.push_str("下次刷新待触发");
+                }
+                if !timing.is_empty() {
                     ui.label(
                         egui::RichText::new(timing)
                             .size(SZ_CAPTION)
@@ -303,8 +313,9 @@ impl App {
                     volume.push_str(" · ");
                 }
                 volume.push_str(&format!(
-                    "预算 {} MB",
-                    self.cfg.cf_pool.budget_mb_per_refresh
+                    "本轮预算 {} / {}",
+                    fmt_bytes(pool.budget_used),
+                    fmt_bytes(pool.budget_limit)
                 ));
                 ui.label(
                     egui::RichText::new(volume)
@@ -367,6 +378,25 @@ impl App {
                                     .color(p.text_muted),
                                 );
                             });
+                            if !h.top.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (rank, c) in h.top.iter().enumerate() {
+                                        let mut txt =
+                                            format!("#{} {} {} ms", rank + 1, c.ip, c.latency_ms);
+                                        if let Some(bps) = c.throughput_bps {
+                                            txt.push_str(&format!(
+                                                " · {}/s",
+                                                crate::util::fmt_bytes(bps)
+                                            ));
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(txt)
+                                                .size(SZ_CAPTION)
+                                                .color(p.text_muted),
+                                        );
+                                    }
+                                });
+                            }
                         }
                     });
                 } else {
@@ -386,9 +416,22 @@ impl App {
     }
 }
 
+/// 刷新倒计时人类可读格式。
+fn fmt_countdown(secs: u64) -> String {
+    if secs >= 86400 {
+        format!("{} 天 {} 小时", secs / 86400, (secs % 86400) / 3600)
+    } else if secs >= 3600 {
+        format!("{} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{} 分 {} 秒", secs / 60, secs % 60)
+    } else {
+        format!("{secs} 秒")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CfRuleState, cf_rule_state, refresh_block_reason};
+    use super::{CfRuleState, cf_rule_state, fmt_countdown, refresh_block_reason};
     use crate::config::{RouteAction, RouteRule};
 
     fn cf_rule(host: &str, enabled: bool) -> RouteRule {
@@ -398,6 +441,14 @@ mod tests {
             enabled,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn countdown_formats_days_hours_minutes() {
+        assert_eq!(fmt_countdown(59), "59 秒");
+        assert_eq!(fmt_countdown(125), "2 分 5 秒");
+        assert_eq!(fmt_countdown(3700), "1 小时 1 分");
+        assert_eq!(fmt_countdown(90061), "1 天 1 小时");
     }
 
     #[test]

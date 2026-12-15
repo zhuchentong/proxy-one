@@ -113,10 +113,24 @@ pub struct PoolStatus {
     pub total_candidates: usize,
     pub alive_candidates: usize,
     pub last_refresh: Option<String>,
+    /// 下一轮全量刷新倒计时（秒）；尚未完成过刷新时为 None。
+    pub next_refresh_in_secs: Option<u64>,
+    /// 当前/最近一轮刷新已用预算（字节）。
+    pub budget_used: u64,
+    /// 当前/最近一轮刷新预算上限（字节）。
+    pub budget_limit: u64,
     pub last_bytes: u64,
     pub last_elapsed_ms: u64,
     pub last_scanned: usize,
     pub last_error: Option<String>,
+}
+
+/// 展示用候选摘要：按池策略排序后的存活候选项。
+#[derive(Debug, Clone, Default)]
+pub struct CandidateView {
+    pub ip: String,
+    pub latency_ms: u64,
+    pub throughput_bps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,6 +141,8 @@ pub struct HostStatus {
     pub candidates: usize,
     pub alive: usize,
     pub best_ms: Option<u64>,
+    /// 按池默认策略排序的前几个存活候选。
+    pub top: Vec<CandidateView>,
 }
 
 #[derive(Debug, Default)]
@@ -221,26 +237,44 @@ impl PoolRuntime {
     /// 当前状态（每次调用实时聚合，UI 经 `StateStore` 每秒取一次）。
     pub fn status(&self) -> PoolStatus {
         let data = self.data.read().unwrap();
+        let strategy = self.pool_cfg.strategy;
         let mut hosts: Vec<HostStatus> = data
             .iter()
-            .map(|(k, e)| HostStatus {
-                host: k.host.clone(),
-                port: k.port,
-                path: k.path.clone(),
-                candidates: e.candidates.len(),
-                alive: e.candidates.iter().filter(|c| c.ok).count(),
-                best_ms: e
-                    .candidates
-                    .iter()
-                    .filter(|c| c.ok)
-                    .map(|c| c.latency_ms)
-                    .min(),
+            .map(|(k, e)| {
+                let mut alive_cands: Vec<Candidate> =
+                    e.candidates.iter().filter(|c| c.ok).cloned().collect();
+                rank(&mut alive_cands, strategy);
+                let top = alive_cands
+                    .into_iter()
+                    .take(3)
+                    .map(|c| CandidateView {
+                        ip: c.ip.to_string(),
+                        latency_ms: c.latency_ms,
+                        throughput_bps: c.throughput_bps,
+                    })
+                    .collect();
+                HostStatus {
+                    host: k.host.clone(),
+                    port: k.port,
+                    path: k.path.clone(),
+                    candidates: e.candidates.len(),
+                    alive: e.candidates.iter().filter(|c| c.ok).count(),
+                    best_ms: e
+                        .candidates
+                        .iter()
+                        .filter(|c| c.ok)
+                        .map(|c| c.latency_ms)
+                        .min(),
+                    top,
+                }
             })
             .collect();
         hosts.sort_by(|a, b| (&a.host, a.port, &a.path).cmp(&(&b.host, b.port, &b.path)));
         let total = hosts.iter().map(|h| h.candidates).sum();
         let alive = hosts.iter().map(|h| h.alive).sum();
         let job = self.job.lock().unwrap();
+        let now = unix_now();
+        let last_refresh_unix = *self.last_refresh_unix.lock().unwrap();
         PoolStatus {
             enabled: self.pool_cfg.enabled,
             busy: self.busy.load(Ordering::Relaxed),
@@ -248,7 +282,14 @@ impl PoolRuntime {
             hosts,
             total_candidates: total,
             alive_candidates: alive,
-            last_refresh: self.last_refresh_unix.lock().unwrap().and_then(fmt_unix),
+            last_refresh: last_refresh_unix.and_then(fmt_unix),
+            next_refresh_in_secs: last_refresh_unix.map(|t| {
+                self.pool_cfg
+                    .refresh_secs
+                    .saturating_sub(now.saturating_sub(t))
+            }),
+            budget_used: self.budget_used.load(Ordering::Relaxed),
+            budget_limit: self.budget_limit,
             last_bytes: job.last_bytes,
             last_elapsed_ms: job.last_elapsed_ms,
             last_scanned: job.last_scanned,
