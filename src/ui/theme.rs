@@ -1,63 +1,172 @@
-//! 主题：明暗两套配色、egui Visuals 定制与中文字体加载。
+//! 主题：明暗两套语义色板、字体/间距/圆角 token、egui Visuals 定制与中文字体加载。
+//!
+//! 除本文件与 `widgets.rs`（组件实现）外，页面代码不得直接书写颜色值、字号、
+//! 圆角或魔法间距——统一经 [`Palette`]、[`Tone`] 与下方 token 常量消费。
 
 use std::sync::Arc;
 
 use eframe::egui;
 
-pub(crate) const GREEN: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xc1, 0x7a);
-pub(crate) const YELLOW: egui::Color32 = egui::Color32::from_rgb(0xd8, 0xa0, 0x3a);
-pub(crate) const RED: egui::Color32 = egui::Color32::from_rgb(0xe0, 0x5d, 0x5d);
-pub(crate) const GRAY: egui::Color32 = egui::Color32::from_rgb(0x96, 0x96, 0x96);
-pub(crate) const ORANGE: egui::Color32 = egui::Color32::from_rgb(0xe0, 0x7b, 0x39);
+/// 语义色角色：页面只表达「这是什么语义」，具体色值由 [`Palette::tone`] 决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Info,
+}
+
+/// 单个语义角色的前景色、浅底色与描边色。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ToneColors {
+    pub fg: egui::Color32,
+    pub soft_bg: egui::Color32,
+    pub border: egui::Color32,
+}
 
 /// 字号刻度：全 UI 只使用这几档，保证节奏一致。
-pub(crate) const SZ_TITLE: f32 = 15.0;
-pub(crate) const SZ_SECTION: f32 = 12.5;
-pub(crate) const SZ_SMALL: f32 = 11.0;
-pub(crate) const SZ_TINY: f32 = 10.5;
+pub(crate) const SZ_CAPTION: f32 = 11.5;
+pub(crate) const SZ_SMALL: f32 = 12.0;
+pub(crate) const SZ_BODY: f32 = 13.0;
+pub(crate) const SZ_SECTION: f32 = 13.5;
+pub(crate) const SZ_TITLE: f32 = 16.0;
 /// 统计页大数字专用档。
-pub(crate) const SZ_NUM: f32 = 18.0;
+pub(crate) const SZ_NUM: f32 = 20.0;
 
-/// 控件统一圆角，与按钮（8）、图标钮（6）形成层级。
-pub(crate) const RADIUS_CTRL: u8 = 6;
+/// 间距刻度（px）。
+pub(crate) const SPACE_XXS: f32 = 2.0;
+pub(crate) const SPACE_XS: f32 = 4.0;
+pub(crate) const SPACE_SM: f32 = 6.0;
+pub(crate) const SPACE_MD: f32 = 8.0;
+pub(crate) const SPACE_LG: f32 = 12.0;
+pub(crate) const SPACE_XL: f32 = 16.0;
+pub(crate) const SPACE_XXL: f32 = 24.0;
 
+/// 圆角刻度（px）：控件内元素 → 输入/按钮 → 卡片 → 弹层。
+pub(crate) const RADIUS_XS: u8 = 6;
+pub(crate) const RADIUS_SM: u8 = 8;
+pub(crate) const RADIUS_MD: u8 = 10;
+pub(crate) const RADIUS_LG: u8 = 12;
+
+/// 控件高度刻度（px）：与图标钮同行用 Sm，表单/主操作默认用 Md。
+pub(crate) const CTRL_SM: f32 = 24.0;
+pub(crate) const CTRL_MD: f32 = 28.0;
+
+/// 卡片内边距（px）。
+pub(crate) const CARD_PADDING: i8 = 10;
+/// 弹层内边距（px）。
+pub(crate) const MODAL_PADDING: i8 = 16;
+/// 内容区最大宽度（px）。
+pub(crate) const CONTENT_MAX: f32 = 820.0;
+/// 页脚预算高度：按钮 Md 28 + 底部留白 8 + 富余 2。
+pub(crate) const FOOTER_H: f32 = 38.0;
+/// 弹层宽度档（px）。
+pub(crate) const DIALOG_SM: f32 = 440.0;
+pub(crate) const DIALOG_MD: f32 = 520.0;
+/// 响应式断点：低于此宽度表单改为纵向、头部动作换行。
+pub(crate) const NARROW_BREAKPOINT: f32 = 600.0;
+
+/// 明暗两套语义色板。
 pub(crate) struct Palette {
     pub bg: egui::Color32,
     /// 侧边导航栏底色：与内容区形成一档层次
     pub rail: egui::Color32,
-    pub card: egui::Color32,
-    pub card_stroke: egui::Color32,
+    pub surface: egui::Color32,
+    pub surface_raised: egui::Color32,
+    pub border: egui::Color32,
+    pub border_strong: egui::Color32,
     pub field: egui::Color32,
     pub text: egui::Color32,
-    pub weak: egui::Color32,
+    pub text_muted: egui::Color32,
+    pub accent: egui::Color32,
+    pub accent_fg: egui::Color32,
+    pub accent_soft: egui::Color32,
+    pub success: egui::Color32,
+    pub warning: egui::Color32,
+    pub danger: egui::Color32,
+    pub info: egui::Color32,
+    pub success_soft: egui::Color32,
+    pub warning_soft: egui::Color32,
+    pub danger_soft: egui::Color32,
+    pub info_soft: egui::Color32,
+    pub neutral_soft: egui::Color32,
     pub hover: egui::Color32,
-    pub chip: egui::Color32,
+    pub overlay: egui::Color32,
 }
 
+impl Palette {
+    pub(crate) fn tone(&self, tone: Tone) -> ToneColors {
+        let (fg, soft_bg) = match tone {
+            Tone::Neutral => (self.text_muted, self.neutral_soft),
+            Tone::Accent => (self.accent, self.accent_soft),
+            Tone::Success => (self.success, self.success_soft),
+            Tone::Warning => (self.warning, self.warning_soft),
+            Tone::Danger => (self.danger, self.danger_soft),
+            Tone::Info => (self.info, self.info_soft),
+        };
+        ToneColors {
+            fg,
+            soft_bg,
+            border: fg.gamma_multiply(0.55),
+        }
+    }
+}
+
+/// 明暗色板定义：所有裸色值只允许出现在本文件。
 pub(crate) fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             bg: egui::Color32::from_rgb(0x15, 0x16, 0x1a),
             rail: egui::Color32::from_rgb(0x10, 0x11, 0x14),
-            card: egui::Color32::from_rgb(0x1f, 0x21, 0x26),
-            card_stroke: egui::Color32::from_rgb(0x2c, 0x2f, 0x36),
+            surface: egui::Color32::from_rgb(0x1f, 0x21, 0x26),
+            surface_raised: egui::Color32::from_rgb(0x26, 0x29, 0x30),
+            border: egui::Color32::from_rgb(0x2c, 0x2f, 0x36),
+            border_strong: egui::Color32::from_rgb(0x3d, 0x42, 0x4c),
             field: egui::Color32::from_rgb(0x17, 0x18, 0x1d),
             text: egui::Color32::from_rgb(0xe8, 0xea, 0xed),
-            weak: egui::Color32::from_rgb(0x8f, 0x96, 0xa0),
+            text_muted: egui::Color32::from_rgb(0xa0, 0xa7, 0xb2),
+            accent: egui::Color32::from_rgb(0x4a, 0xde, 0x80),
+            accent_fg: egui::Color32::from_rgb(0x05, 0x2e, 0x16),
+            accent_soft: egui::Color32::from_rgb(0x14, 0x33, 0x22),
+            success: egui::Color32::from_rgb(0x4a, 0xde, 0x80),
+            warning: egui::Color32::from_rgb(0xfb, 0xbf, 0x24),
+            danger: egui::Color32::from_rgb(0xf8, 0x71, 0x71),
+            info: egui::Color32::from_rgb(0x60, 0xa5, 0xfa),
+            success_soft: egui::Color32::from_rgb(0x14, 0x33, 0x22),
+            warning_soft: egui::Color32::from_rgb(0x3a, 0x2c, 0x10),
+            danger_soft: egui::Color32::from_rgb(0x3a, 0x1b, 0x1b),
+            info_soft: egui::Color32::from_rgb(0x18, 0x2b, 0x44),
+            neutral_soft: egui::Color32::from_rgb(0x2a, 0x2d, 0x34),
             hover: egui::Color32::from_rgb(0x2a, 0x2d, 0x34),
-            chip: egui::Color32::from_rgb(0x27, 0x3a, 0x31),
+            overlay: egui::Color32::from_black_alpha(150),
         }
     } else {
         Palette {
             bg: egui::Color32::from_rgb(0xf2, 0xf4, 0xf7),
             rail: egui::Color32::from_rgb(0xe9, 0xed, 0xf2),
-            card: egui::Color32::WHITE,
-            card_stroke: egui::Color32::from_rgb(0xe2, 0xe6, 0xeb),
+            surface: egui::Color32::WHITE,
+            surface_raised: egui::Color32::from_rgb(0xf8, 0xfa, 0xfc),
+            border: egui::Color32::from_rgb(0xe2, 0xe6, 0xeb),
+            border_strong: egui::Color32::from_rgb(0xc5, 0xcc, 0xd6),
             field: egui::Color32::from_rgb(0xf6, 0xf7, 0xf9),
             text: egui::Color32::from_rgb(0x1b, 0x1f, 0x24),
-            weak: egui::Color32::from_rgb(0x6b, 0x72, 0x80),
-            hover: egui::Color32::from_rgb(0xec, 0xef, 0xf3),
-            chip: egui::Color32::from_rgb(0xdf, 0xf3, 0xe8),
+            text_muted: egui::Color32::from_rgb(0x5b, 0x64, 0x72),
+            accent: egui::Color32::from_rgb(0x15, 0x80, 0x3d),
+            accent_fg: egui::Color32::WHITE,
+            accent_soft: egui::Color32::from_rgb(0xdc, 0xfc, 0xe7),
+            success: egui::Color32::from_rgb(0x15, 0x80, 0x3d),
+            warning: egui::Color32::from_rgb(0xb4, 0x53, 0x09),
+            danger: egui::Color32::from_rgb(0xb9, 0x1c, 0x1c),
+            info: egui::Color32::from_rgb(0x1d, 0x4e, 0xd8),
+            success_soft: egui::Color32::from_rgb(0xdc, 0xfc, 0xe7),
+            warning_soft: egui::Color32::from_rgb(0xfe, 0xf3, 0xc7),
+            danger_soft: egui::Color32::from_rgb(0xfe, 0xe2, 0xe2),
+            info_soft: egui::Color32::from_rgb(0xdb, 0xea, 0xfe),
+            neutral_soft: egui::Color32::from_rgb(0xe8, 0xed, 0xf3),
+            hover: egui::Color32::from_rgb(0xec, 0xf0, 0xf5),
+            overlay: egui::Color32::from_black_alpha(90),
         }
     }
 }
@@ -95,30 +204,55 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
         egui::Visuals::light()
     };
     v.panel_fill = p.bg;
-    v.window_fill = p.bg;
+    v.window_fill = p.surface;
+    v.window_stroke = egui::Stroke::new(1.0, p.border);
     v.extreme_bg_color = p.field;
     v.text_edit_bg_color = Some(p.field);
     v.code_bg_color = p.field;
     v.override_text_color = Some(p.text);
-    v.widgets.noninteractive.bg_fill = p.card;
-    v.widgets.noninteractive.weak_bg_fill = p.card;
+    v.widgets.noninteractive.bg_fill = p.surface;
+    v.widgets.noninteractive.weak_bg_fill = p.surface;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.border);
     v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text);
     v.widgets.inactive.weak_bg_fill = p.hover;
     v.widgets.inactive.bg_fill = p.hover;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, p.border);
     v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.text);
     v.widgets.hovered.weak_bg_fill = p.hover;
-    v.widgets.hovered.bg_fill = p.hover;
+    v.widgets.hovered.bg_fill = p.surface_raised;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, p.border_strong);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, p.text);
     v.widgets.active.weak_bg_fill = p.hover;
-    v.widgets.active.bg_fill = p.hover;
-    v.selection.bg_fill = GREEN.gamma_multiply(0.35);
-    v.selection.stroke = egui::Stroke::new(1.0, GREEN);
+    v.widgets.active.bg_fill = p.surface_raised;
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, p.accent);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, p.text);
+    v.selection.bg_fill = p.accent_soft;
+    v.selection.stroke = egui::Stroke::new(1.0, p.accent);
     // 统一控件圆角与细滚动条
-    v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(RADIUS_CTRL);
-    v.widgets.inactive.corner_radius = egui::CornerRadius::same(RADIUS_CTRL);
-    v.widgets.hovered.corner_radius = egui::CornerRadius::same(RADIUS_CTRL);
-    v.widgets.active.corner_radius = egui::CornerRadius::same(RADIUS_CTRL);
+    v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(RADIUS_XS);
+    v.widgets.inactive.corner_radius = egui::CornerRadius::same(RADIUS_XS);
+    v.widgets.hovered.corner_radius = egui::CornerRadius::same(RADIUS_XS);
+    v.widgets.active.corner_radius = egui::CornerRadius::same(RADIUS_XS);
     ctx.set_visuals(v);
     ctx.all_styles_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(SZ_BODY));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(SZ_SMALL));
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::proportional(SZ_TITLE),
+        );
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+        style.spacing.item_spacing = egui::vec2(SPACE_MD, SPACE_SM);
+        style.spacing.button_padding = egui::vec2(SPACE_LG, SPACE_SM);
         style.spacing.scroll.bar_width = 6.0;
         style.spacing.scroll.bar_inner_margin = 4.0;
         style.spacing.scroll.bar_outer_margin = 2.0;
@@ -132,9 +266,6 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
 /// 2=SC），日式字形会让部分汉字显示异常（如「复」明显偏窄）。
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    // 跨平台探测链：Windows（雅黑/黑体/宋体）→ Linux（Noto CJK/文泉驿，Manjaro
-    // 装 noto-fonts-cjk 即命中）。不存在的路径读取失败自动跳过。
-    // egui 0.36 的 strong() 只影响颜色，全部文本共用同一字体栈。
     let candidates: [(&str, u32); 6] = [
         (r"C:\Windows\Fonts\msyh.ttc", 0),
         (r"C:\Windows\Fonts\simhei.ttf", 0),
@@ -164,4 +295,64 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(v: u8) -> f32 {
+        let c = v as f32 / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(c: egui::Color32) -> f32 {
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let (l1, l2) = (luminance(a), luminance(b));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn accent_and_tone_contrast_are_accessible() {
+        for dark in [true, false] {
+            let p = palette(dark);
+            assert!(
+                contrast(p.accent, p.accent_fg) >= 4.5,
+                "theme dark={dark} primary button contrast {}",
+                contrast(p.accent, p.accent_fg)
+            );
+            for tone in [
+                Tone::Neutral,
+                Tone::Accent,
+                Tone::Success,
+                Tone::Warning,
+                Tone::Danger,
+                Tone::Info,
+            ] {
+                let t = p.tone(tone);
+                assert!(
+                    contrast(t.fg, t.soft_bg) >= 4.5,
+                    "theme dark={dark} tone={tone:?} contrast {}",
+                    contrast(t.fg, t.soft_bg)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn palette_exposes_distinct_surfaces() {
+        for dark in [true, false] {
+            let p = palette(dark);
+            assert_ne!(p.bg, p.surface);
+            assert_ne!(p.surface, p.surface_raised);
+            assert_ne!(p.text, p.text_muted);
+        }
+    }
 }

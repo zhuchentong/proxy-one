@@ -7,10 +7,13 @@
 use eframe::egui;
 
 use super::App;
-use super::theme::{GREEN, SZ_NUM, SZ_SECTION, SZ_SMALL, SZ_TINY, SZ_TITLE, palette};
+use super::theme::{
+    NARROW_BREAKPOINT, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_NUM, SZ_SECTION,
+    SZ_SMALL, Tone, palette,
+};
 use super::widgets::{
-    ButtonVariant, card, chip, latency_color, phase_indicator, rate_bar, status_glyph,
-    styled_button_ex,
+    ButtonVariant, CardVariant, badge, card, latency_color, page_header, page_scroll,
+    phase_indicator, rate_bar, status_dot, status_glyph, styled_button_sm,
 };
 use crate::engine::{HealthStatus, Snapshot};
 use crate::util::fmt_bytes;
@@ -140,9 +143,9 @@ pub(crate) mod samples {
 /// 时间线格子配色：绿=全成功、红=全失败、黄=成败混合、弱底色=无数据。
 fn cell_color(kind: &crate::engine::CellKind, p: &super::theme::Palette) -> egui::Color32 {
     match kind {
-        crate::engine::CellKind::AllOk => super::theme::GREEN,
-        crate::engine::CellKind::AllFail => super::theme::RED,
-        crate::engine::CellKind::Mixed => super::theme::YELLOW,
+        crate::engine::CellKind::AllOk => p.tone(Tone::Success).fg,
+        crate::engine::CellKind::AllFail => p.tone(Tone::Danger).fg,
+        crate::engine::CellKind::Mixed => p.tone(Tone::Warning).fg,
         crate::engine::CellKind::Empty => p.field,
     }
 }
@@ -168,15 +171,13 @@ impl App {
             self.page = super::Page::Main;
         }
 
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("统计").strong().size(SZ_TITLE));
-            ui.label(
-                egui::RichText::new("自引擎本次启动起 · 速率与峰值按每秒采样")
-                    .size(SZ_SMALL)
-                    .color(p.weak),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if styled_button_ex(ui, "清零统计", ButtonVariant::Ghost, self.dark, 24.0)
+        page_header(
+            ui,
+            self.dark,
+            "统计",
+            Some("自引擎启动或上次清零起 · 速率与峰值按每秒采样"),
+            |ui| {
+                if styled_button_sm(ui, "清零统计", ButtonVariant::Tertiary, self.dark)
                     .on_hover_text("清空累计流量、速率、峰值与健康检查计数")
                     .clicked()
                 {
@@ -184,54 +185,55 @@ impl App {
                     self.rate_history.clear();
                     self.last_sample = None;
                     self.last_totals = (0, 0);
-                    self.notify(("统计已清零".into(), GREEN));
+                    self.notify(("统计已清零".into(), p.tone(Tone::Success).fg));
                 }
-            });
-        });
-        ui.add_space(6.0);
+            },
+        );
+        ui.add_space(SPACE_SM);
         self.error_banner(ui);
         let timeline = self.engine.timeline_snapshot();
-
-        // ScrollArea 不吃 footer 的空间：预留下方 6px 间距 + 页脚预算高度（App::FOOTER_H）
-        let scroll_h = Self::page_body_height(ui, 120.0);
-        egui::ScrollArea::vertical()
-            .id_salt("stats")
-            .auto_shrink(false)
-            .max_height(scroll_h)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.summary_card(ui, snap, &p);
-                ui.add_space(8.0);
-                self.heatmap_card(ui, &p);
-                ui.add_space(8.0);
-                for i in 0..self.cfg.upstreams.len() {
-                    let cells = timeline.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-                    self.upstream_stats_card(ui, snap, i, cells, &p);
-                    ui.add_space(8.0);
-                }
-                if self.cfg.upstreams.is_empty() {
-                    ui.label(
-                        egui::RichText::new("未配置上游，请求将全部直连")
-                            .size(SZ_SMALL)
-                            .color(p.weak),
-                    );
-                }
-            });
+        page_scroll(ui, "stats", false, 120.0, |ui| {
+            self.summary_card(ui, snap, &p);
+            ui.add_space(SPACE_MD);
+            self.heatmap_card(ui, &p);
+            ui.add_space(SPACE_MD);
+            for i in 0..self.cfg.upstreams.len() {
+                let cells = timeline.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                self.upstream_stats_card(ui, snap, i, cells, &p);
+                ui.add_space(SPACE_MD);
+            }
+            if self.cfg.upstreams.is_empty() {
+                ui.label(
+                    egui::RichText::new("未配置上游，请求将全部直连")
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
+                );
+            }
+        });
     }
 
     /// 汇总条卡：卡头运行状态与当前上游，下方 4 列大数字（对标仪表盘活跃度条）。
     fn summary_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &super::theme::Palette) {
         let (t_up, t_down, t_conns, r_up, r_down) = snap.traffic_totals();
-        card(ui, p.card, p.card_stroke, |ui| {
+        card(ui, p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (dot, label) = phase_indicator(snap.phase);
-                ui.label(egui::RichText::new("●").color(dot).size(15.0));
+                let (tone, label) = phase_indicator(snap.phase);
+                status_dot(ui, tone, self.dark);
                 ui.label(egui::RichText::new(label).strong().size(SZ_SECTION));
-                ui.label(egui::RichText::new("当前上游").size(SZ_SMALL).color(p.weak));
-                chip(ui, snap.active.as_deref().unwrap_or("—"), GREEN, p.chip);
+                ui.label(
+                    egui::RichText::new("当前上游")
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
+                );
+                badge(
+                    ui,
+                    snap.active.as_deref().unwrap_or("—"),
+                    Tone::Accent,
+                    self.dark,
+                );
             });
-            ui.add_space(6.0);
+            ui.add_space(SPACE_SM);
             big_stat_row(
                 ui,
                 p,
@@ -247,20 +249,66 @@ impl App {
 
     /// 流量活动热力图卡：每秒一格的全局总速率（↑+↓），最近 15 分钟。
     fn heatmap_card(&mut self, ui: &mut egui::Ui, p: &super::theme::Palette) {
-        card(ui, p.card, p.card_stroke, |ui| {
+        card(ui, p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("流量活动").strong().size(SZ_SECTION));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new("最近 15 分钟 · 每格 1 秒")
-                            .size(SZ_TINY)
-                            .color(p.weak),
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
                     );
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(SPACE_XS);
             self.heatmap(ui);
+            ui.add_space(SPACE_XS);
+            let scale = crate::ui::theme::heat_scale(self.dark);
+            let peak = self.rate_history.iter().map(|s| s.rate).max().unwrap_or(0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("低")
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                );
+                for color in scale {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 2.0, color);
+                }
+                ui.label(
+                    egui::RichText::new("高")
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = if peak > 0 {
+                        format!("峰值 {}/s", fmt_bytes(peak))
+                    } else {
+                        "峰值 —".to_string()
+                    };
+                    ui.label(
+                        egui::RichText::new(text)
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("15 分钟前")
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new("现在")
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
+                    );
+                });
+            });
         });
     }
 
@@ -362,12 +410,16 @@ impl App {
         let is_active = st
             .map(|u| Some(u.name.as_str()) == snap.active.as_deref())
             .unwrap_or(false);
-        let stroke = if is_active { GREEN } else { p.card_stroke };
-        card(ui, p.card, stroke, |ui| {
+        let variant = if is_active {
+            CardVariant::Active
+        } else {
+            CardVariant::Default
+        };
+        card(ui, p, variant, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 let pri = self.cfg.upstreams[i].priority;
-                chip(ui, &format!("P{pri}"), GREEN, p.chip);
+                badge(ui, &format!("P{pri}"), Tone::Accent, self.dark);
                 ui.label(
                     egui::RichText::new(self.cfg.upstreams[i].name.clone())
                         .strong()
@@ -376,7 +428,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match st.and_then(|u| u.latency_ms) {
                         Some(ms) => {
-                            let c = latency_color(ms);
+                            let c = latency_color(ms, self.dark);
                             ui.label(
                                 egui::RichText::new(format!("{ms} ms"))
                                     .size(SZ_SMALL)
@@ -384,20 +436,28 @@ impl App {
                             );
                         }
                         None => {
-                            ui.label(egui::RichText::new("— ms").size(SZ_SMALL).color(p.weak));
+                            ui.label(
+                                egui::RichText::new("— ms")
+                                    .size(SZ_SMALL)
+                                    .color(p.text_muted),
+                            );
                         }
                     }
-                    let (d, c) =
+                    let (d, tone) =
                         status_glyph(st.map(|u| u.status).unwrap_or(HealthStatus::Unknown));
-                    ui.label(egui::RichText::new(d).color(c).size(SZ_SECTION));
+                    ui.label(
+                        egui::RichText::new(d)
+                            .color(p.tone(tone).fg)
+                            .size(SZ_SECTION),
+                    );
                     ui.label(
                         egui::RichText::new(st.map(|u| u.status.label()).unwrap_or("未知"))
                             .size(SZ_SMALL)
-                            .color(p.weak),
+                            .color(p.text_muted),
                     );
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(SPACE_SM);
             if let Some(u) = st {
                 // 中部：3 列大数字
                 big_stat_row(
@@ -409,7 +469,7 @@ impl App {
                         (&u.conns.to_string(), "连接次数"),
                     ],
                 );
-                ui.add_space(4.0);
+                ui.add_space(SPACE_XS);
                 // 速率条：满量程取上/下行峰值之和（两峰值未必同时发生，
                 // 和值 ≥ 任意真实瞬间总速率，达不到满格属预期，偏保守）
                 let cur = u.rate_up + u.rate_down;
@@ -420,8 +480,12 @@ impl App {
                     0.0
                 };
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("速率").size(SZ_SMALL).color(p.weak));
-                    rate_bar(ui, frac, GREEN, p.field);
+                    ui.label(
+                        egui::RichText::new("速率")
+                            .size(SZ_SMALL)
+                            .color(p.text_muted),
+                    );
+                    rate_bar(ui, frac, p.accent, p.field);
                 });
                 let peak_at = u.peak_at.as_deref().unwrap_or("—");
                 ui.label(
@@ -432,23 +496,27 @@ impl App {
                         fmt_bytes(u.peak_up),
                         fmt_bytes(u.peak_down),
                     ))
-                    .size(SZ_TINY)
-                    .color(p.weak),
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
                 );
-                ui.add_space(2.0);
+                ui.add_space(SPACE_XXS);
                 // 健康时间线：最近 20 分钟逐格探测结果
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("健康").size(SZ_SMALL).color(p.weak));
+                    ui.label(
+                        egui::RichText::new("健康")
+                            .size(SZ_SMALL)
+                            .color(p.text_muted),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new("最近 20 分钟 · 每格 10 秒")
-                                .size(SZ_TINY)
-                                .color(p.weak),
+                                .size(SZ_CAPTION)
+                                .color(p.text_muted),
                         );
                     });
                 });
                 self.health_timeline(ui, cells, p);
-                ui.add_space(2.0);
+                ui.add_space(SPACE_XXS);
                 // 健康尾行
                 let mut health = match &u.last_check {
                     Some(t) => format!("上次检查 {t}"),
@@ -460,12 +528,16 @@ impl App {
                         u.checks_total, u.checks_failed
                     ));
                 }
-                ui.label(egui::RichText::new(health).size(SZ_SMALL).color(p.weak));
+                ui.label(
+                    egui::RichText::new(health)
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
+                );
             } else {
                 ui.label(
                     egui::RichText::new("引擎尚未运行，暂无数据")
                         .size(SZ_SMALL)
-                        .color(p.weak),
+                        .color(p.text_muted),
                 );
             }
         });
@@ -477,6 +549,20 @@ impl App {
 /// 行内 `item_spacing` 归零、列宽按「可用宽 − 分隔线」精确计算：
 /// egui 默认元素间距（8px/项）与分隔线固有宽度不占公式，否则整行溢出卡片。
 fn big_stat_row(ui: &mut egui::Ui, p: &super::theme::Palette, cols: &[(&str, &str)]) {
+    if ui.available_width() < NARROW_BREAKPOINT && cols.len() > 2 {
+        for chunk in cols.chunks(2) {
+            big_stat_line(ui, p, chunk);
+            ui.add_space(SPACE_XS);
+        }
+    } else {
+        big_stat_line(ui, p, cols);
+    }
+}
+
+fn big_stat_line(ui: &mut egui::Ui, p: &super::theme::Palette, cols: &[(&str, &str)]) {
+    if cols.is_empty() {
+        return;
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let n = cols.len();
@@ -486,7 +572,7 @@ fn big_stat_row(ui: &mut egui::Ui, p: &super::theme::Palette, cols: &[(&str, &st
             if i > 0 {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(sep_w, 30.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 0.0, p.card_stroke);
+                ui.painter().rect_filled(rect, 0.0, p.border);
             }
             big_stat_col(ui, p, value, label, w);
         }
@@ -506,7 +592,11 @@ fn big_stat_col(
         egui::Layout::top_down(egui::Align::Center),
         |ui| {
             ui.label(egui::RichText::new(value).strong().size(SZ_NUM));
-            ui.label(egui::RichText::new(label).size(SZ_TINY).color(p.weak));
+            ui.label(
+                egui::RichText::new(label)
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
         },
     );
 }
@@ -569,7 +659,7 @@ mod tests {
     mod timeline_ui {
         use crate::engine::{CellKind, CheckSample, TimelineCell};
         use crate::ui::stats::{cell_color, samples::hover_lines};
-        use crate::ui::theme::{GREEN, RED, YELLOW, palette};
+        use crate::ui::theme::{Tone, palette};
         use std::time::Instant;
 
         fn s(stamp: &str, ms: Option<u64>) -> CheckSample {
@@ -596,9 +686,9 @@ mod tests {
         #[test]
         fn cell_colors_follow_kind() {
             let p = palette(true);
-            assert_eq!(cell_color(&CellKind::AllOk, &p), GREEN);
-            assert_eq!(cell_color(&CellKind::AllFail, &p), RED);
-            assert_eq!(cell_color(&CellKind::Mixed, &p), YELLOW);
+            assert_eq!(cell_color(&CellKind::AllOk, &p), p.tone(Tone::Success).fg);
+            assert_eq!(cell_color(&CellKind::AllFail, &p), p.tone(Tone::Danger).fg);
+            assert_eq!(cell_color(&CellKind::Mixed, &p), p.tone(Tone::Warning).fg);
             assert_eq!(cell_color(&CellKind::Empty, &p), p.field);
         }
     }

@@ -11,6 +11,8 @@ mod nav;
 mod rules;
 mod settings;
 mod stats;
+#[cfg(test)]
+mod style_guard_tests;
 mod theme;
 mod update_flow;
 pub(crate) mod widgets;
@@ -249,13 +251,13 @@ impl App {
         if !warnings.is_empty() {
             app.notify((
                 format!("配置已自动修正 {} 项，详情见弹窗", warnings.len()),
-                theme::ORANGE,
+                palette(dark).tone(theme::Tone::Warning).fg,
             ));
         }
         if let Some(prev) = crate::update::take_version_change() {
             app.notify((
                 format!("已更新到 v{}（原 v{prev}）", crate::update::CURRENT_VERSION),
-                theme::GREEN,
+                palette(dark).tone(theme::Tone::Success).fg,
             ));
         }
         // 每 24h 至多一次的启动静默检查
@@ -289,15 +291,24 @@ impl App {
                     self.engine.stop();
                     let cfg = self.cfg.clone();
                     self.engine.start(cfg);
-                    self.notify((format!("已保存，正在重启引擎{backup_note}"), theme::GREEN));
+                    self.notify((
+                        format!("已保存，正在重启引擎{backup_note}"),
+                        palette(self.dark).tone(theme::Tone::Success).fg,
+                    ));
                 } else {
-                    self.notify((format!("已保存 config.toml{backup_note}"), theme::GREEN));
+                    self.notify((
+                        format!("已保存 config.toml{backup_note}"),
+                        palette(self.dark).tone(theme::Tone::Success).fg,
+                    ));
                 }
                 true
             }
             Err(SaveFailure::NeedsConfirm) => false,
             Err(SaveFailure::Message(e)) => {
-                self.notify((format!("保存失败: {e}"), theme::RED));
+                self.notify((
+                    format!("保存失败: {e}"),
+                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
                 false
             }
         }
@@ -312,12 +323,15 @@ impl App {
                 if let Some(path) = backup {
                     msg.push_str(&format!("（原文件备份到 {}）", path.display()));
                 }
-                self.notify((msg, theme::GREEN));
+                self.notify((msg, palette(self.dark).tone(theme::Tone::Success).fg));
                 true
             }
             Err(SaveFailure::NeedsConfirm) => false,
             Err(SaveFailure::Message(e)) => {
-                self.notify((format!("保存失败: {e}"), theme::RED));
+                self.notify((
+                    format!("保存失败: {e}"),
+                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
                 false
             }
         }
@@ -361,7 +375,7 @@ impl App {
             self.dirty = true;
             self.notify((
                 "配置尚未修复，请先使用「保存并应用」完成覆盖".into(),
-                theme::ORANGE,
+                palette(self.dark).tone(theme::Tone::Warning).fg,
             ));
             return false;
         }
@@ -374,7 +388,10 @@ impl App {
             }
             Err(e) => {
                 self.dirty = true;
-                self.notify((format!("保存设置失败: {e:#}"), theme::RED));
+                self.notify((
+                    format!("保存设置失败: {e:#}"),
+                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
                 false
             }
         }
@@ -398,12 +415,15 @@ impl App {
                     } else {
                         "已关闭开机启动".into()
                     },
-                    theme::GREEN,
+                    palette(self.dark).tone(theme::Tone::Success).fg,
                 ));
             }
             Err(e) => {
                 self.autostart = crate::platform::autostart::is_enabled();
-                self.notify((format!("开机启动设置失败: {e:#}"), theme::RED));
+                self.notify((
+                    format!("开机启动设置失败: {e:#}"),
+                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
             }
         }
     }
@@ -510,14 +530,23 @@ impl eframe::App for App {
                 TrayMsg::TestAll => {
                     if self.engine.is_running() {
                         self.engine.test_all();
-                        self.notify(("已从托盘触发全部上游测试".into(), theme::GREEN));
+                        self.notify((
+                            "已从托盘触发全部上游测试".into(),
+                            palette(self.dark).tone(theme::Tone::Success).fg,
+                        ));
                     } else {
-                        self.notify(("引擎未运行，无法测试上游".into(), theme::ORANGE));
+                        self.notify((
+                            "引擎未运行，无法测试上游".into(),
+                            palette(self.dark).tone(theme::Tone::Warning).fg,
+                        ));
                     }
                 }
                 TrayMsg::OpenConfig => {
                     if let Err(e) = crate::platform::desktop::edit_text_file(&self.cfg_path) {
-                        self.notify((format!("打开配置文件失败: {e}"), theme::RED));
+                        self.notify((
+                            format!("打开配置文件失败: {e}"),
+                            palette(self.dark).tone(theme::Tone::Danger).fg,
+                        ));
                     }
                 }
                 TrayMsg::Quit => {
@@ -558,9 +587,14 @@ impl eframe::App for App {
         }
         // 更新事件：Checked 只在手动检查时提示失败/无更新，自动检查保持静默
         self.drain_update_events();
-        // 检查/下载进行中提高重绘频率，让进度条与转圈动画流动
-        if self.update_ui == UpdateUi::Checking || self.update_ui == UpdateUi::Downloading {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        // 检查/下载/上游测试/池刷新进行中提高重绘频率，让进度条与转圈动画流动
+        let busy_snap = self.engine.snapshot();
+        let spinning = busy_snap.pool.busy
+            || busy_snap.upstreams.iter().any(|u| u.testing)
+            || self.update_ui == UpdateUi::Checking
+            || self.update_ui == UpdateUi::Downloading;
+        if spinning {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
@@ -583,7 +617,7 @@ impl eframe::App for App {
                 let avail = ui.available_width();
                 let avail_h = ui.available_height();
                 let spacing = ui.spacing().item_spacing.x;
-                let width = (avail - spacing).min(820.0);
+                let width = (avail - spacing).min(theme::CONTENT_MAX);
                 let side = ((avail - width - spacing) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
                     ui.add_space(side);
@@ -601,7 +635,7 @@ impl eframe::App for App {
                                 Page::Settings => self.settings_view(ui),
                             }
                             if self.page.shows_footer() {
-                                ui.add_space(6.0);
+                                ui.add_space(theme::SPACE_SM);
                                 self.footer(ui);
                             }
                         },
@@ -621,18 +655,15 @@ impl eframe::App for App {
 impl App {
     /// 页脚预算高度：按钮 26 + footer 自带底部留白 8 + 富余 2。
     /// main_view 与 settings_view 共用，保证按钮与窗口下边缘保持呼吸空间。
-    pub(crate) const FOOTER_H: f32 = 36.0;
-
-    /// 独立页内容区高度预算：扣除「与页脚之间 6px 间距 + 页脚预算」，
-    /// min 为保底值；settings/stats（120）与 logs（60）共用同一规则。
-    pub(crate) fn page_body_height(ui: &egui::Ui, min: f32) -> f32 {
-        (ui.available_height() - Self::FOOTER_H - 6.0).max(min)
-    }
+    pub(crate) const FOOTER_H: f32 = theme::FOOTER_H;
 
     /// 系统代理开关：仅引擎运行时可开启；意图持久化到 config。
     fn set_sysproxy(&mut self, on: bool) {
         if on && !self.engine.is_running() {
-            self.notify(("引擎未运行，无法接管系统代理".into(), theme::ORANGE));
+            self.notify((
+                "引擎未运行，无法接管系统代理".into(),
+                palette(self.dark).tone(theme::Tone::Warning).fg,
+            ));
             return;
         }
         let listen = self.cfg.general.listen.clone();
@@ -654,12 +685,15 @@ impl App {
                         } else {
                             "系统代理已恢复原状".into()
                         },
-                        theme::GREEN,
+                        palette(self.dark).tone(theme::Tone::Success).fg,
                     ));
                 }
             }
             Err(e) => {
-                self.notify((format!("系统代理设置失败: {e:#}"), theme::RED));
+                self.notify((
+                    format!("系统代理设置失败: {e:#}"),
+                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
             }
         }
     }
@@ -682,16 +716,22 @@ impl App {
                     if saved {
                         self.notify((
                             "系统代理已被其他程序接管，已自动关闭系统代理开关".into(),
-                            theme::ORANGE,
+                            palette(self.dark).tone(theme::Tone::Warning).fg,
                         ));
                     }
                 } else if let Err(e) = crate::platform::sysproxy::enable(&listen) {
-                    self.notify((format!("开启系统代理失败: {e:#}"), theme::RED));
+                    self.notify((
+                        format!("开启系统代理失败: {e:#}"),
+                        palette(self.dark).tone(theme::Tone::Danger).fg,
+                    ));
                 }
             }
             (false, true) => {
                 if let Err(e) = crate::platform::sysproxy::disable(&listen) {
-                    self.notify((format!("恢复系统代理失败: {e:#}"), theme::RED));
+                    self.notify((
+                        format!("恢复系统代理失败: {e:#}"),
+                        palette(self.dark).tone(theme::Tone::Danger).fg,
+                    ));
                 }
             }
             _ => {}
@@ -702,12 +742,12 @@ impl App {
     fn main_view(&mut self, ui: &mut egui::Ui, snap: &crate::engine::Snapshot) {
         self.status_card(ui, snap);
         self.error_banner(ui);
-        ui.add_space(8.0);
+        ui.add_space(theme::SPACE_MD);
         self.section_row(ui, snap);
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
 
         // 上游列表占满剩余高度：预算仅预留页脚（App::FOOTER_H）与其上 6px 间距
-        let cards_h = (ui.available_height() - Self::FOOTER_H - 6.0).max(80.0);
+        let cards_h = (ui.available_height() - Self::FOOTER_H - theme::SPACE_SM).max(80.0);
         egui::ScrollArea::vertical()
             .id_salt("cards")
             .auto_shrink(false)
@@ -715,11 +755,11 @@ impl App {
             .show(ui, |ui| {
                 for i in 0..self.cfg.upstreams.len() {
                     self.upstream_card(ui, snap, i);
-                    ui.add_space(6.0);
+                    ui.add_space(theme::SPACE_SM);
                 }
                 if self.show_add {
                     self.add_card(ui);
-                    ui.add_space(6.0);
+                    ui.add_space(theme::SPACE_SM);
                 }
             });
         self.apply_pending_row_action();

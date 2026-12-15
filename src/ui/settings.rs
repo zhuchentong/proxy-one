@@ -1,94 +1,79 @@
 //! 独立设置页：通用、健康检查与「关于与更新」三张卡片。
 //!
-//! 自 cards.rs 拆出——设置页是独立的整屏视图，与主界面卡片互不纠缠；
-//! 由主界面 ⚙ 进入并覆盖整个内容区，「← 返回」或 Esc 回到主界面。
+//! 已移除旧「排除名单」编辑入口：直连目标统一在转发规则页配置，
+//! 旧 `bypass_hosts` 仍由配置加载层自动迁移为 direct 规则。
 
 use std::sync::atomic::Ordering;
 
 use eframe::egui;
 
 use super::App;
-use super::theme::{GREEN, ORANGE, SZ_SECTION, SZ_SMALL, SZ_TINY, SZ_TITLE, palette};
+use super::theme::{SPACE_MD, SPACE_SM, SPACE_XS, SZ_CAPTION, SZ_SMALL, Tone, palette};
 use super::update_flow::UpdateUi;
-use super::widgets::{ButtonVariant, card, styled_button, styled_button_ex, switch_row};
+use super::widgets::{
+    ButtonVariant, CardVariant, card, form_row, number_input, page_header, page_scroll,
+    section_header, styled_button, styled_button_sm, switch_row, text_input,
+};
 use crate::util::fmt_bytes;
 
 impl App {
-    /// 比旧的内联设置卡片空间宽裕，字段不再拥挤溢出。
     pub(crate) fn settings_view(&mut self, ui: &mut egui::Ui) {
         let p = palette(self.dark);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.page = super::Page::Main;
         }
 
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("设置").strong().size(SZ_TITLE));
-        });
-        ui.add_space(6.0);
+        page_header(ui, self.dark, "设置", None, |_| {});
+        ui.add_space(SPACE_SM);
         self.error_banner(ui);
-
-        // ScrollArea 不吃 footer 的空间：预留下方 6px 间距 + 页脚预算高度（App::FOOTER_H）
-        let scroll_h = Self::page_body_height(ui, 120.0);
-        egui::ScrollArea::vertical()
-            .id_salt("settings")
-            .auto_shrink(false)
-            .max_height(scroll_h)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.general_card(ui, &p);
-                ui.add_space(8.0);
-                self.health_card(ui, &p);
-                ui.add_space(8.0);
-                self.about_card(ui, &p);
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(
-                        "上游按优先级取第一个存活者；转发规则优先于上游链；修改后需「保存并应用」重启引擎生效",
-                    )
-                    .size(SZ_TINY)
-                    .color(p.weak),
-                );
-            });
+        page_scroll(ui, "settings", true, 120.0, |ui| {
+            self.general_card(ui, &p);
+            ui.add_space(SPACE_MD);
+            self.health_card(ui, &p);
+            ui.add_space(SPACE_MD);
+            self.about_card(ui, &p);
+            ui.add_space(SPACE_MD);
+            ui.label(
+                egui::RichText::new(
+                    "上游按优先级取第一个存活者；转发规则优先于上游链；修改后需「保存并应用」重启引擎生效",
+                )
+                .size(SZ_CAPTION)
+                .color(p.text_muted),
+            );
+        });
     }
 
-    /// 通用卡：监听、主题、转发日志、系统代理、开机启动、自动更新与快捷入口。
     fn general_card(&mut self, ui: &mut egui::Ui, p: &super::theme::Palette) {
-        card(ui, p.card, p.card_stroke, |ui| {
+        card(ui, p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("通用").strong().size(SZ_SECTION));
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("监听地址").size(SZ_SMALL).color(p.weak));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.cfg.general.listen)
-                            .desired_width(ui.available_width())
-                            .font(egui::TextStyle::Monospace),
-                    )
-                    .changed()
+            section_header(ui, self.dark, "通用", None, |_| {});
+            ui.add_space(SPACE_SM);
+            form_row(ui, "监听地址", |ui| {
+                let w = (ui.available_width() - 8.0).max(120.0);
+                if text_input(ui, &mut self.cfg.general.listen, w, "127.0.0.1:8888", true).changed()
                 {
                     self.dirty = true;
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(SPACE_SM);
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("直连目标请在「转发规则」中配置")
                         .size(SZ_SMALL)
-                        .color(p.weak),
+                        .color(p.text_muted),
                 );
-                if styled_button_ex(ui, "前往转发规则", ButtonVariant::Ghost, self.dark, 24.0)
+                if styled_button_sm(ui, "前往转发规则", ButtonVariant::Secondary, self.dark)
                     .clicked()
                 {
                     self.page = super::Page::Rules;
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(SPACE_SM);
             let mut on = self.dark;
             if switch_row(ui, self.dark, "深色主题", "浅色 / 深色即时切换", &mut on) {
                 self.toggle_theme(ui.ctx());
             }
-            ui.add_space(4.0);
+            ui.add_space(SPACE_XS);
             let mut fwd = self.cfg.general.forward_log;
             if switch_row(
                 ui,
@@ -100,7 +85,7 @@ impl App {
                 self.cfg.general.forward_log = fwd;
                 self.dirty = true;
             }
-            ui.add_space(4.0);
+            ui.add_space(SPACE_XS);
             let mut on = self.sysproxy_on;
             if switch_row(
                 ui,
@@ -111,19 +96,18 @@ impl App {
             ) {
                 self.set_sysproxy(on);
             }
-            ui.add_space(4.0);
+            ui.add_space(SPACE_XS);
             let mut on = self.autostart;
-            let autostart_toggled = switch_row(
+            if switch_row(
                 ui,
                 self.dark,
                 "开机启动",
                 "登录时自动启动并隐藏到托盘",
                 &mut on,
-            );
-            if autostart_toggled {
+            ) {
                 self.set_autostart(!self.autostart);
             }
-            ui.add_space(4.0);
+            ui.add_space(SPACE_XS);
             let mut auto_upd = self.cfg.update.auto_check;
             if switch_row(
                 ui,
@@ -135,9 +119,9 @@ impl App {
                 self.cfg.update.auto_check = auto_upd;
                 self.dirty = true;
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if styled_button_ex(ui, "打开日志目录", ButtonVariant::Ghost, self.dark, 24.0)
+            ui.add_space(SPACE_SM);
+            ui.horizontal_wrapped(|ui| {
+                if styled_button_sm(ui, "打开日志目录", ButtonVariant::Secondary, self.dark)
                     .clicked()
                 {
                     match crate::config::logs_dir() {
@@ -146,178 +130,126 @@ impl App {
                             let _ = crate::platform::desktop::open_path(&d);
                         }
                         None => {
-                            self.notify(("日志目录不可用".into(), ORANGE));
+                            self.notify(("日志目录不可用".into(), p.tone(Tone::Warning).fg));
                         }
                     }
                 }
-                if styled_button_ex(
-                    ui,
-                    "打开配置所在目录",
-                    ButtonVariant::Ghost,
-                    self.dark,
-                    24.0,
-                )
-                .clicked()
+                if styled_button_sm(ui, "打开配置所在目录", ButtonVariant::Secondary, self.dark)
+                    .clicked()
                 {
                     if self.cfg_path.parent().is_some() {
-                        // explorer 恒返回非零码，只 spawn 不查结果
                         let _ = crate::platform::desktop::reveal_path(&self.cfg_path);
                     } else {
-                        self.notify(("配置路径不可用".into(), ORANGE));
+                        self.notify(("配置路径不可用".into(), p.tone(Tone::Warning).fg));
                     }
                 }
             });
         });
     }
 
-    /// 健康检查卡：间隔、超时、滞后阈值与测试 URL。
     fn health_card(&mut self, ui: &mut egui::Ui, p: &super::theme::Palette) {
-        card(ui, p.card, p.card_stroke, |ui| {
+        card(ui, p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("健康检查").strong().size(SZ_SECTION));
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("检查间隔").size(SZ_SMALL).color(p.weak));
-                if ui
-                    .add_sized(
-                        [64.0, 22.0],
-                        egui::DragValue::new(&mut self.cfg.health.interval_secs)
-                            .range(1..=3600)
-                            .suffix("s"),
-                    )
-                    .changed()
-                {
-                    self.dirty = true;
-                }
-                ui.label(egui::RichText::new("超时").size(SZ_SMALL).color(p.weak));
-                if ui
-                    .add_sized(
-                        [64.0, 22.0],
-                        egui::DragValue::new(&mut self.cfg.health.timeout_secs)
-                            .range(1..=60)
-                            .suffix("s"),
-                    )
+            section_header(ui, self.dark, "健康检查", None, |_| {});
+            ui.add_space(SPACE_SM);
+            form_row(ui, "检查间隔", |ui| {
+                if number_input(ui, &mut self.cfg.health.interval_secs, 72.0, 1..=3600, "s")
                     .changed()
                 {
                     self.dirty = true;
                 }
             });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("连续失败→下线")
-                        .size(SZ_SMALL)
-                        .color(p.weak),
-                );
-                if ui
-                    .add_sized(
-                        [36.0, 22.0],
-                        egui::DragValue::new(&mut self.cfg.health.fail_threshold).range(1..=10),
-                    )
-                    .changed()
+            ui.add_space(SPACE_XS);
+            form_row(ui, "超时", |ui| {
+                if number_input(ui, &mut self.cfg.health.timeout_secs, 72.0, 1..=60, "s").changed()
                 {
                     self.dirty = true;
                 }
-                ui.label(
-                    egui::RichText::new("连续成功→恢复")
-                        .size(SZ_SMALL)
-                        .color(p.weak),
-                );
-                if ui
-                    .add_sized(
-                        [36.0, 22.0],
-                        egui::DragValue::new(&mut self.cfg.health.success_threshold).range(1..=10),
-                    )
+            });
+            ui.add_space(SPACE_XS);
+            form_row(ui, "连续失败→下线", |ui| {
+                if number_input(ui, &mut self.cfg.health.fail_threshold, 48.0, 1..=10, "").changed()
+                {
+                    self.dirty = true;
+                }
+            });
+            ui.add_space(SPACE_XS);
+            form_row(ui, "连续成功→恢复", |ui| {
+                if number_input(ui, &mut self.cfg.health.success_threshold, 48.0, 1..=10, "")
                     .changed()
                 {
                     self.dirty = true;
                 }
             });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("测试 URL").size(SZ_SMALL).color(p.weak));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.cfg.health.test_url)
-                            .desired_width(ui.available_width())
-                            .font(egui::TextStyle::Monospace),
-                    )
-                    .changed()
-                {
+            ui.add_space(SPACE_XS);
+            form_row(ui, "测试 URL", |ui| {
+                let w = (ui.available_width() - 8.0).max(120.0);
+                if text_input(ui, &mut self.cfg.health.test_url, w, "", true).changed() {
                     self.dirty = true;
                 }
             });
         });
     }
 
-    /// 关于与更新卡：版本号、检查/下载/应用更新的状态机呈现。
     fn about_card(&mut self, ui: &mut egui::Ui, p: &super::theme::Palette) {
-        card(ui, p.card, p.card_stroke, |ui| {
+        card(ui, p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("关于与更新").strong().size(SZ_SECTION));
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("当前版本 v{}", crate::update::CURRENT_VERSION))
-                        .size(SZ_SMALL)
-                        .color(p.weak),
-                );
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| match self.update_ui {
-                        UpdateUi::Idle => {
-                            if self.update_pending.is_some() {
-                                if styled_button(
-                                    ui,
-                                    "下载并更新",
-                                    ButtonVariant::Primary,
-                                    self.dark,
-                                )
+            section_header(ui, self.dark, "关于与更新", None, |ui| {
+                match self.update_ui {
+                    UpdateUi::Idle => {
+                        if self.update_pending.is_some() {
+                            if styled_button(ui, "下载并更新", ButtonVariant::Primary, self.dark)
                                 .clicked()
-                                {
-                                    self.start_download();
-                                }
-                            } else if styled_button_ex(
-                                ui,
-                                "检查更新",
-                                ButtonVariant::Ghost,
-                                self.dark,
-                                24.0,
-                            )
-                            .clicked()
                             {
-                                self.check_updates(true);
+                                self.start_download();
                             }
+                        } else if styled_button_sm(
+                            ui,
+                            "检查更新",
+                            ButtonVariant::Secondary,
+                            self.dark,
+                        )
+                        .clicked()
+                        {
+                            self.check_updates(true);
                         }
-                        UpdateUi::Checking => {
-                            ui.add(egui::Spinner::new().size(13.0).color(p.text));
-                            ui.label(egui::RichText::new("检查中").size(SZ_SMALL).color(p.weak));
-                        }
-                        UpdateUi::Downloading => {
-                            ui.label(egui::RichText::new("下载中").size(SZ_SMALL).color(p.weak));
-                        }
-                        UpdateUi::Ready => {
-                            if styled_button(
-                                ui,
-                                "重启并完成更新",
-                                ButtonVariant::Primary,
-                                self.dark,
-                            )
+                    }
+                    UpdateUi::Checking => {
+                        ui.add(egui::Spinner::new().color(p.text));
+                        ui.label(
+                            egui::RichText::new("检查中")
+                                .size(SZ_SMALL)
+                                .color(p.text_muted),
+                        );
+                    }
+                    UpdateUi::Downloading => {
+                        ui.label(
+                            egui::RichText::new("下载中")
+                                .size(SZ_SMALL)
+                                .color(p.text_muted),
+                        );
+                    }
+                    UpdateUi::Ready => {
+                        if styled_button(ui, "重启并完成更新", ButtonVariant::Primary, self.dark)
                             .clicked()
-                            {
-                                let ctx = ui.ctx().clone();
-                                self.finish_update(&ctx);
-                            }
+                        {
+                            let ctx = ui.ctx().clone();
+                            self.finish_update(&ctx);
                         }
-                    },
-                );
+                    }
+                }
             });
-            // 状态行：下载进度 / 就绪提示 / 新版本提示
+            ui.add_space(SPACE_XS);
+            ui.label(
+                egui::RichText::new(format!("当前版本 v{}", crate::update::CURRENT_VERSION))
+                    .size(SZ_SMALL)
+                    .color(p.text_muted),
+            );
             match self.update_ui {
                 UpdateUi::Downloading => {
                     let dl = self.update_progress.downloaded.load(Ordering::Relaxed);
                     let total = self.update_progress.total.load(Ordering::Relaxed);
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_XS);
                     if total > 0 {
                         ui.add(
                             egui::ProgressBar::new((dl as f32 / total as f32).clamp(0.0, 1.0))
@@ -330,14 +262,14 @@ impl App {
                                 fmt_bytes(dl),
                                 fmt_bytes(total)
                             ))
-                            .size(SZ_TINY)
-                            .color(p.weak),
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
                         );
                     } else {
                         ui.label(
                             egui::RichText::new("准备下载…")
                                 .size(SZ_SMALL)
-                                .color(p.weak),
+                                .color(p.text_muted),
                         );
                     }
                 }
@@ -347,11 +279,11 @@ impl App {
                         .as_ref()
                         .map(|r| r.tag.clone())
                         .unwrap_or_default();
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_XS);
                     ui.label(
                         egui::RichText::new(format!("v{tag} 已就绪，点击「重启并完成更新」生效"))
                             .size(SZ_SMALL)
-                            .color(GREEN),
+                            .color(p.tone(Tone::Success).fg),
                     );
                 }
                 UpdateUi::Idle if self.update_pending.is_some() => {
@@ -360,11 +292,11 @@ impl App {
                         .as_ref()
                         .map(|r| r.tag.clone())
                         .unwrap_or_default();
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_XS);
                     ui.label(
                         egui::RichText::new(format!("发现新版本 v{tag}"))
                             .size(SZ_SMALL)
-                            .color(GREEN),
+                            .color(p.tone(Tone::Success).fg),
                     );
                 }
                 _ => {}

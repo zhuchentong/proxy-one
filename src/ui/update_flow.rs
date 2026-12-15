@@ -54,7 +54,10 @@ impl App {
             });
         if let Err(e) = spawned {
             self.update_ui = UpdateUi::Idle;
-            self.notify((format!("无法启动检查线程: {e}"), theme::RED));
+            self.notify((
+                format!("无法启动检查线程: {e}"),
+                theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+            ));
         }
     }
 
@@ -82,7 +85,10 @@ impl App {
             });
         if let Err(e) = spawned {
             self.update_ui = UpdateUi::Idle;
-            self.notify((format!("无法启动下载线程: {e}"), theme::RED));
+            self.notify((
+                format!("无法启动下载线程: {e}"),
+                theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+            ));
         }
     }
 
@@ -97,7 +103,10 @@ impl App {
             // 替换失败：把引擎拉起来保住网关
             let cfg = self.cfg.clone();
             self.engine.start(cfg);
-            self.notify((format!("应用更新失败: {e:#}"), theme::RED));
+            self.notify((
+                format!("应用更新失败: {e:#}"),
+                theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+            ));
             return;
         }
         self.exiting = true;
@@ -114,7 +123,10 @@ impl App {
                     self.update_ui = UpdateUi::Idle;
                     let tag = rel.tag.clone();
                     self.update_pending = Some(rel);
-                    self.notify((format!("发现新版本 {tag}，可在设置页更新"), theme::GREEN));
+                    self.notify((
+                        format!("发现新版本 {tag}，可在设置页更新"),
+                        theme::palette(self.dark).tone(theme::Tone::Success).fg,
+                    ));
                 }
                 crate::update::Msg::Checked(Ok(None)) => {
                     self.update_ui = UpdateUi::Idle;
@@ -122,23 +134,32 @@ impl App {
                     if manual {
                         self.notify((
                             format!("已是最新版本 v{}", crate::update::CURRENT_VERSION),
-                            theme::GREEN,
+                            theme::palette(self.dark).tone(theme::Tone::Success).fg,
                         ));
                     }
                 }
                 crate::update::Msg::Checked(Err(e)) => {
                     self.update_ui = UpdateUi::Idle;
                     if manual {
-                        self.notify((format!("检查更新失败: {e:#}"), theme::ORANGE));
+                        self.notify((
+                            format!("检查更新失败: {e:#}"),
+                            theme::palette(self.dark).tone(theme::Tone::Warning).fg,
+                        ));
                     }
                 }
                 crate::update::Msg::Ready(Ok(tag)) => {
                     self.update_ui = UpdateUi::Ready;
-                    self.notify((format!("v{tag} 已下载就绪，重启后生效"), theme::GREEN));
+                    self.notify((
+                        format!("v{tag} 已下载就绪，重启后生效"),
+                        theme::palette(self.dark).tone(theme::Tone::Success).fg,
+                    ));
                 }
                 crate::update::Msg::Ready(Err(e)) => {
                     self.update_ui = UpdateUi::Idle;
-                    self.notify((format!("下载更新失败: {e:#}"), theme::RED));
+                    self.notify((
+                        format!("下载更新失败: {e:#}"),
+                        theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+                    ));
                 }
             }
         }

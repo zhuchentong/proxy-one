@@ -7,8 +7,13 @@
 use eframe::egui;
 
 use super::App;
-use super::theme::{GRAY, GREEN, RED, SZ_SMALL, SZ_TINY, SZ_TITLE, YELLOW, palette};
-use super::widgets::{ButtonVariant, card, log_line, styled_button_ex};
+use super::theme::{
+    CTRL_SM, NARROW_BREAKPOINT, RADIUS_XS, SPACE_SM, SPACE_XS, SZ_CAPTION, Tone, palette,
+};
+use super::widgets::{
+    ButtonVariant, CardVariant, card, empty_state, log_line, page_header, styled_button_sm,
+    text_input,
+};
 use crate::engine::{LogLevel, Snapshot};
 
 /// 级别筛选：四档独立开关，默认全部点亮。
@@ -67,94 +72,112 @@ impl App {
             .collect();
         let filtered = !query.is_empty() || !self.log_levels.all_on();
 
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("日志").strong().size(SZ_TITLE));
-            ui.label(
-                egui::RichText::new(format!(
-                    "内存保留最近 {} 条 · 完整历史见日志文件",
-                    snap.logs.len()
-                ))
-                .size(SZ_SMALL)
-                .color(p.weak),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if styled_button_ex(ui, "清空", ButtonVariant::Ghost, self.dark, 24.0)
-                    .on_hover_text("清空内存中的全部日志")
-                    .clicked()
-                {
-                    self.engine.clear_logs();
-                    self.notify(("日志已清空".into(), GREEN));
-                }
-                if styled_button_ex(ui, "复制", ButtonVariant::Ghost, self.dark, 24.0)
-                    .on_hover_text("复制当前筛选结果")
-                    .clicked()
-                {
-                    let text = shown
-                        .iter()
-                        .map(|e| e.line())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ui.ctx().copy_text(text);
-                    self.notify((format!("已复制 {} 条日志到剪贴板", shown.len()), GREEN));
-                }
-            });
+        let subtitle = format!("内存保留最近 {} 条 · 完整历史见日志文件", snap.logs.len());
+        page_header(ui, self.dark, "日志", Some(&subtitle), |ui| {
+            if styled_button_sm(ui, "清空", ButtonVariant::Secondary, self.dark)
+                .on_hover_text("清空内存中的全部日志")
+                .clicked()
+            {
+                self.engine.clear_logs();
+                self.notify(("日志已清空".into(), p.tone(Tone::Success).fg));
+            }
+            if styled_button_sm(ui, "复制", ButtonVariant::Secondary, self.dark)
+                .on_hover_text("复制当前筛选结果")
+                .clicked()
+            {
+                let text = shown
+                    .iter()
+                    .map(|e| e.line())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.ctx().copy_text(text);
+                self.notify((
+                    format!("已复制 {} 条日志到剪贴板", shown.len()),
+                    p.tone(Tone::Success).fg,
+                ));
+            }
         });
-        ui.add_space(6.0);
+        ui.add_space(SPACE_SM);
 
         // 筛选卡：关键字 + 级别开关 + 命中计数
-        card(ui, p.card, p.card_stroke, |ui| {
+        card(ui, &p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.log_search)
-                        .hint_text("按关键字过滤消息内容…")
-                        .id_salt("log-search")
-                        .desired_width(ui.available_width())
-                        .font(egui::TextStyle::Monospace),
-                );
+                let w = ui.available_width();
+                text_input(ui, &mut self.log_search, w, "按关键字过滤消息内容…", true);
             });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                level_toggle(ui, self.dark, "INFO", GRAY, &mut self.log_levels.info);
-                level_toggle(ui, self.dark, "OK", GREEN, &mut self.log_levels.ok);
-                level_toggle(ui, self.dark, "WARN", YELLOW, &mut self.log_levels.warn);
-                level_toggle(ui, self.dark, "ERR", RED, &mut self.log_levels.error);
-                ui.add_space(6.0);
+            ui.add_space(SPACE_XS);
+            let narrow = ui.available_width() < NARROW_BREAKPOINT;
+            ui.horizontal_wrapped(|ui| {
+                level_toggle(ui, self.dark, "INFO", Tone::Info, &mut self.log_levels.info);
+                level_toggle(ui, self.dark, "OK", Tone::Success, &mut self.log_levels.ok);
+                level_toggle(
+                    ui,
+                    self.dark,
+                    "WARN",
+                    Tone::Warning,
+                    &mut self.log_levels.warn,
+                );
+                level_toggle(
+                    ui,
+                    self.dark,
+                    "ERR",
+                    Tone::Danger,
+                    &mut self.log_levels.error,
+                );
+                ui.add_space(SPACE_SM);
                 let mut follow = self.log_follow;
                 if ui.checkbox(&mut follow, "跟随最新").changed() {
                     self.log_follow = follow;
                 }
                 if !self.log_follow
-                    && styled_button_ex(ui, "跳到最新", ButtonVariant::Ghost, self.dark, 22.0)
+                    && styled_button_sm(ui, "跳到最新", ButtonVariant::Secondary, self.dark)
                         .clicked()
                 {
                     self.log_follow = true;
                 }
                 if filtered
-                    && styled_button_ex(ui, "重置", ButtonVariant::Ghost, self.dark, 22.0)
+                    && styled_button_sm(ui, "重置", ButtonVariant::Secondary, self.dark)
                         .on_hover_text("恢复显示全部级别并清除关键字")
                         .clicked()
                 {
                     self.log_search.clear();
                     self.log_levels = LevelFilter::default();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "显示 {} / {} 条",
-                            shown.len(),
-                            snap.logs.len()
-                        ))
-                        .size(SZ_TINY)
-                        .color(p.weak),
-                    );
-                });
+                if !narrow {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "显示 {} / {} 条",
+                                shown.len(),
+                                snap.logs.len()
+                            ))
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
+                        );
+                    });
+                }
             });
+            if narrow {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "显示 {} / {} 条",
+                                shown.len(),
+                                snap.logs.len()
+                            ))
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
+                        );
+                    });
+                });
+            }
         });
-        ui.add_space(6.0);
+        ui.add_space(SPACE_SM);
 
         // 日志体：填满页脚之上的全部余量（预算规则与设置页一致）
-        let body_h = Self::page_body_height(ui, 60.0);
+        let body_h = ui.available_height().max(60.0);
         egui::ScrollArea::vertical()
             .id_salt("logs-page")
             .stick_to_bottom(self.log_follow)
@@ -163,49 +186,36 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 if shown.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(28.0);
-                        ui.label(
-                            egui::RichText::new("没有匹配的日志")
-                                .size(SZ_SMALL)
-                                .color(p.weak),
-                        );
-                        ui.label(
-                            egui::RichText::new("试试调整关键字或点亮更多级别")
-                                .size(SZ_TINY)
-                                .color(p.weak),
-                        );
-                    });
+                    empty_state(
+                        ui,
+                        self.dark,
+                        "没有匹配的日志",
+                        Some("试试调整关键字或点亮更多级别"),
+                        |_| {},
+                    );
                 }
                 for e in &shown {
-                    log_line(ui, e);
+                    log_line(ui, e, self.dark);
                 }
             });
     }
 }
 
 /// 级别筛选开关：点亮 = 该级别参与显示，配色与日志行一致。
-fn level_toggle(ui: &mut egui::Ui, dark: bool, label: &str, color: egui::Color32, on: &mut bool) {
+fn level_toggle(ui: &mut egui::Ui, dark: bool, label: &str, tone: Tone, on: &mut bool) {
     let p = palette(dark);
+    let t = p.tone(tone);
     let (fill, stroke, text) = if *on {
-        (
-            color.gamma_multiply(0.2),
-            egui::Stroke::new(1.0, color.gamma_multiply(0.6)),
-            p.text,
-        )
+        (t.soft_bg, egui::Stroke::new(1.0, t.border), t.fg)
     } else {
-        (
-            egui::Color32::TRANSPARENT,
-            egui::Stroke::new(1.0, p.card_stroke),
-            p.weak,
-        )
+        (p.surface, egui::Stroke::new(1.0, p.border), p.text_muted)
     };
     let resp = ui.add(
-        egui::Button::new(egui::RichText::new(label).size(10.5).strong().color(text))
+        egui::Button::new(egui::RichText::new(label).size(SZ_CAPTION).color(text))
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(egui::CornerRadius::same(6))
-            .min_size(egui::vec2(44.0, 22.0)),
+            .corner_radius(egui::CornerRadius::same(RADIUS_XS))
+            .min_size(egui::vec2(52.0, CTRL_SM)),
     );
     if resp.clicked() {
         *on = !*on;

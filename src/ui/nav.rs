@@ -6,37 +6,38 @@
 
 use eframe::egui;
 
-use super::theme::{GREEN, palette};
+use super::theme::{RADIUS_SM, SPACE_LG, palette};
 use super::{App, Page};
 
 /// 52px 窄条侧栏：品牌点 + 导航 + 底部主题切换。
 pub(crate) fn side_panel(app: &mut App, ui: &mut egui::Ui) {
+    let p = palette(app.dark);
     egui::Panel::left("nav")
         .exact_size(52.0)
         .resizable(false)
-        .frame(egui::Frame::new().fill(palette(app.dark).rail))
+        .frame(egui::Frame::new().fill(p.rail))
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                ui.add_space(12.0);
+                ui.add_space(SPACE_LG);
                 // 品牌圆点（logo）
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(36.0, 22.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 5.0, GREEN);
-                ui.add_space(14.0);
+                ui.painter().circle_filled(rect.center(), 5.0, p.accent);
+                ui.add_space(SPACE_LG);
                 for (page, tip) in Page::NAV {
-                    if nav_button(ui, app.page == page, tip, app.dark, page_icon(page)).clicked() {
+                    if nav_button(ui, app.page == page, tip, app.dark, page_icon(page)) {
                         app.page = page;
                     }
                 }
                 // 底部主题切换：bottom_up 布局吃掉剩余空间，把按钮推到底
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    ui.add_space(12.0);
+                    ui.add_space(SPACE_LG);
                     let tip = if app.dark {
                         "切换到浅色主题"
                     } else {
                         "切换到深色主题"
                     };
-                    if nav_button(ui, false, tip, app.dark, theme_icon()).clicked() {
+                    if nav_button(ui, false, tip, app.dark, theme_icon()) {
                         app.toggle_theme(ui.ctx());
                     }
                 });
@@ -61,36 +62,52 @@ fn theme_icon() -> egui::ImageSource<'static> {
     egui::include_image!("../../assets/icons/sun-moon.svg")
 }
 
-/// 方形导航钮：36×36 命中区域，选中/悬停有圆角底，图标按状态着色。
+/// 方形导航钮：36×36 命中区域，选中/悬停有圆角底，图标按状态着色；
+/// 支持焦点环与 Enter/Space 激活。
 fn nav_button(
     ui: &mut egui::Ui,
     selected: bool,
     tooltip: &str,
     dark: bool,
     icon: egui::ImageSource,
-) -> egui::Response {
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
     let p = palette(dark);
-    if selected || resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(8), p.hover);
+    let corner = egui::CornerRadius::same(RADIUS_SM);
+    if selected {
+        ui.painter().rect_filled(rect, corner, p.accent_soft);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, corner, p.hover);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            corner,
+            egui::Stroke::new(2.0, p.info),
+            egui::StrokeKind::Outside,
+        );
     }
     let color = if selected {
-        GREEN
+        p.accent
     } else if resp.hovered() {
         p.text
     } else {
-        p.weak
+        p.text_muted
     };
     let image = egui::Image::new(icon)
         .tint(color)
         .fit_to_exact_size(egui::vec2(18.0, 18.0));
     ui.put(rect, image);
-    if tooltip.is_empty() {
-        resp
-    } else {
-        resp.on_hover_text(tooltip)
+    let key = resp.has_focus()
+        && ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        });
+    let clicked = resp.clicked() || key;
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip);
     }
+    clicked
 }
 
 #[cfg(test)]

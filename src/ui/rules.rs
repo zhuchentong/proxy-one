@@ -7,71 +7,56 @@
 use eframe::egui;
 
 use super::App;
-use super::cards::row_icon_button;
-use super::theme::{GRAY, GREEN, ORANGE, RED, SZ_SECTION, SZ_SMALL, SZ_TINY, SZ_TITLE, palette};
-use super::widgets::{ButtonVariant, card, chip, styled_button_ex, toggle_switch};
+use super::theme::{
+    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_SECTION, SZ_SMALL, Tone, palette,
+};
+use super::widgets::{
+    ButtonVariant, CardVariant, badge, card, icon_button, page_header, page_scroll, section_header,
+    select_input, styled_button_sm, text_input, toggle_switch,
+};
 use crate::config::{self, RouteAction, RouteRule, RouteStrategy};
 use crate::engine::Snapshot;
 
 impl App {
     /// 转发规则页：池状态 + 规则列表 + 新增草稿。
     pub(crate) fn rules_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let p = palette(self.dark);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("转发规则").strong().size(SZ_TITLE));
-        });
-        ui.add_space(6.0);
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.page = super::Page::Main;
+        }
+        page_header(ui, self.dark, "转发规则", None, |_| {});
+        ui.add_space(SPACE_SM);
         self.error_banner(ui);
 
-        let scroll_h = Self::page_body_height(ui, 160.0);
-        egui::ScrollArea::vertical()
-            .id_salt("rules")
-            .auto_shrink(false)
-            .max_height(scroll_h)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.cf_summary(ui, snap);
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("规则 · {}", self.cfg.routes.len()))
-                            .strong()
-                            .size(SZ_SECTION),
-                    );
-                    ui.label(
-                        egui::RichText::new("自上而下 first-match，命中即停")
-                            .size(SZ_TINY)
-                            .color(p.weak),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if styled_button_ex(
-                            ui,
-                            "＋ 添加规则",
-                            ButtonVariant::Ghost,
-                            self.dark,
-                            24.0,
-                        )
+        page_scroll(ui, "rules", true, 160.0, |ui| {
+            self.cf_summary(ui, snap);
+            ui.add_space(SPACE_MD);
+            let title = format!("规则 · {}", self.cfg.routes.len());
+            section_header(
+                ui,
+                self.dark,
+                &title,
+                Some("自上而下 first-match，命中即停"),
+                |ui| {
+                    if styled_button_sm(ui, "＋ 添加规则", ButtonVariant::Tertiary, self.dark)
                         .clicked()
-                        {
-                            self.show_add_rule = !self.show_add_rule;
-                            if self.show_add_rule {
-                                self.new_rule = RuleEdit::blank();
-                            }
+                    {
+                        self.show_add_rule = !self.show_add_rule;
+                        if self.show_add_rule {
+                            self.new_rule = RuleEdit::blank();
                         }
-                    });
-                });
-                ui.add_space(4.0);
-
-                for i in 0..self.cfg.routes.len() {
-                    self.rule_card(ui, snap, i);
-                    ui.add_space(6.0);
-                }
-                if self.show_add_rule {
-                    self.add_rule_card(ui);
-                    ui.add_space(6.0);
-                }
-            });
+                    }
+                },
+            );
+            ui.add_space(SPACE_XS);
+            for i in 0..self.cfg.routes.len() {
+                self.rule_card(ui, snap, i);
+                ui.add_space(SPACE_SM);
+            }
+            if self.show_add_rule {
+                self.add_rule_card(ui);
+                ui.add_space(SPACE_SM);
+            }
+        });
     }
 
     /// 单条规则：展示态带状态回显与行操作；编辑态展开草稿表单。
@@ -89,7 +74,7 @@ impl App {
         let mut delete = false;
         let mut toggled = false;
 
-        card(ui, p.card, p.card_stroke, |ui| {
+        card(ui, &p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
             if editing {
                 let upstreams: Vec<String> =
@@ -98,10 +83,10 @@ impl App {
                     return;
                 };
                 ui.horizontal(|ui| {
-                    chip(ui, &format!("#{}", i + 1), GREEN, p.chip);
+                    badge(ui, &format!("#{}", i + 1), Tone::Accent, self.dark);
                     ui.label(egui::RichText::new("编辑规则").strong().size(SZ_SECTION));
                 });
-                ui.add_space(4.0);
+                ui.add_space(SPACE_XS);
                 match rule_form(ui, self.dark, edit, &upstreams) {
                     FormResult::Confirm => confirm = true,
                     FormResult::Cancel => cancel = true,
@@ -111,8 +96,13 @@ impl App {
             }
 
             ui.horizontal(|ui| {
-                chip(ui, &format!("#{}", i + 1), GRAY, p.chip);
-                chip(ui, rule.action.label(), action_color(rule.action), p.chip);
+                badge(ui, &format!("#{}", i + 1), Tone::Neutral, self.dark);
+                badge(
+                    ui,
+                    rule.action.label(),
+                    action_color(rule.action),
+                    self.dark,
+                );
                 let mut host = rule.host.clone();
                 if let Some(port) = rule.port {
                     host.push_str(&format!(":{port}"));
@@ -121,7 +111,7 @@ impl App {
                 if !rule.enabled {
                     shown.push_str("（已停用）");
                 }
-                let color = if rule.enabled { p.text } else { p.weak };
+                let color = if rule.enabled { p.text } else { p.text_muted };
                 let text = egui::RichText::new(shown)
                     .strong()
                     .size(SZ_SECTION)
@@ -130,16 +120,17 @@ impl App {
                     .on_hover_text(&host);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if row_icon_button(ui, "×", "删除（保存后生效）", p.weak).clicked() {
+                    if icon_button(ui, "×", "删除（保存后生效）", Tone::Danger, self.dark).clicked()
+                    {
                         delete = true;
                     }
-                    if row_icon_button(ui, "↓", "下移", p.weak).clicked() {
+                    if icon_button(ui, "↓", "下移", Tone::Neutral, self.dark).clicked() {
                         move_down = true;
                     }
-                    if row_icon_button(ui, "↑", "上移", p.weak).clicked() {
+                    if icon_button(ui, "↑", "上移", Tone::Neutral, self.dark).clicked() {
                         move_up = true;
                     }
-                    if row_icon_button(ui, "✎", "编辑规则", p.weak).clicked() {
+                    if icon_button(ui, "改", "编辑规则", Tone::Neutral, self.dark).clicked() {
                         begin = true;
                     }
                     let mut on = rule.enabled;
@@ -149,7 +140,7 @@ impl App {
                 });
             });
 
-            ui.add_space(2.0);
+            ui.add_space(SPACE_XXS);
             let mut detail = rule_detail(&rule, self.cfg.cf_pool.strategy);
             if rule.action == RouteAction::Cf
                 && let Some(h) = pool_host_status(snap, &rule)
@@ -166,7 +157,7 @@ impl App {
             ui.label(
                 egui::RichText::new(detail.clone())
                     .size(SZ_SMALL)
-                    .color(p.weak),
+                    .color(p.text_muted),
             )
             .on_hover_text(detail);
         });
@@ -200,10 +191,10 @@ impl App {
         let upstreams: Vec<String> = self.cfg.upstreams.iter().map(|u| u.name.clone()).collect();
         let mut submit = false;
         let mut cancel = false;
-        card(ui, p.card, p.card_stroke, |ui| {
+        card(ui, &p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(egui::RichText::new("添加规则").strong().size(SZ_SECTION));
-            ui.add_space(3.0);
+            ui.add_space(SPACE_XS);
             match rule_form(ui, self.dark, &mut self.new_rule, &upstreams) {
                 FormResult::Confirm => submit = true,
                 FormResult::Cancel => cancel = true,
@@ -418,33 +409,35 @@ fn rule_form(
     let p = palette(dark);
     let mut result = FormResult::Idle;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("host").size(SZ_SMALL).color(p.weak));
-        ui.add(
-            egui::TextEdit::singleline(&mut edit.host)
-                .desired_width(150.0)
-                .font(egui::TextStyle::Monospace),
+        ui.label(
+            egui::RichText::new("host")
+                .size(SZ_SMALL)
+                .color(p.text_muted),
         );
-        ui.label(egui::RichText::new("端口").size(SZ_SMALL).color(p.weak));
-        ui.add(
-            egui::TextEdit::singleline(&mut edit.port)
-                .desired_width(44.0)
-                .hint_text("任意")
-                .font(egui::TextStyle::Monospace),
+        text_input(ui, &mut edit.host, 150.0, "", true);
+        ui.label(
+            egui::RichText::new("端口")
+                .size(SZ_SMALL)
+                .color(p.text_muted),
         );
-        egui::ComboBox::from_id_salt(format!("rule-action-{:?}", edit.idx))
-            .selected_text(edit.action.label())
-            .width(80.0)
-            .show_ui(ui, |ui| {
+        text_input(ui, &mut edit.port, 44.0, "任意", true);
+        select_input(
+            ui,
+            format!("rule-action-{:?}", edit.idx),
+            edit.action.label(),
+            80.0,
+            |ui| {
                 for a in [RouteAction::Proxy, RouteAction::Direct, RouteAction::Cf] {
                     ui.selectable_value(&mut edit.action, a, a.label());
                 }
-            });
+            },
+        );
         let mut enabled = edit.enabled;
         if ui.checkbox(&mut enabled, "启用").changed() {
             edit.enabled = enabled;
         }
     });
-    ui.add_space(3.0);
+    ui.add_space(SPACE_XS);
     if matches!(edit.action, RouteAction::Proxy | RouteAction::Cf) {
         egui::CollapsingHeader::new("更多选项")
             .id_salt(format!("rule-advanced-{:?}", edit.idx))
@@ -456,15 +449,22 @@ fn rule_form(
             .show(ui, |ui| match edit.action {
                 RouteAction::Proxy => {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("上游").size(SZ_SMALL).color(p.weak));
-                        egui::ComboBox::from_id_salt(format!("rule-upstream-{:?}", edit.idx))
-                            .selected_text(if edit.upstream.trim().is_empty() {
-                                "（优先级链）".to_string()
-                            } else {
-                                edit.upstream.clone()
-                            })
-                            .width(120.0)
-                            .show_ui(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("上游")
+                                .size(SZ_SMALL)
+                                .color(p.text_muted),
+                        );
+                        let upstream_text = if edit.upstream.trim().is_empty() {
+                            "（优先级链）".to_string()
+                        } else {
+                            edit.upstream.clone()
+                        };
+                        select_input(
+                            ui,
+                            format!("rule-upstream-{:?}", edit.idx),
+                            &upstream_text,
+                            120.0,
+                            |ui| {
                                 ui.selectable_value(
                                     &mut edit.upstream,
                                     String::new(),
@@ -473,50 +473,64 @@ fn rule_form(
                                 for name in upstreams {
                                     ui.selectable_value(&mut edit.upstream, name.clone(), name);
                                 }
-                            });
+                            },
+                        );
                         ui.label(
                             egui::RichText::new("指定上游不可用时按优先级链回退")
-                                .size(SZ_TINY)
-                                .color(p.weak),
+                                .size(SZ_CAPTION)
+                                .color(p.text_muted),
                         );
                     });
                 }
                 RouteAction::Cf => {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("策略").size(SZ_SMALL).color(p.weak));
-                        egui::ComboBox::from_id_salt(format!("rule-strategy-{:?}", edit.idx))
-                            .selected_text(
-                                edit.strategy
-                                    .map(RouteStrategy::label)
-                                    .unwrap_or("继承全局"),
-                            )
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("策略")
+                                .size(SZ_SMALL)
+                                .color(p.text_muted),
+                        );
+                        let strategy_text = edit
+                            .strategy
+                            .map(RouteStrategy::label)
+                            .unwrap_or("继承全局");
+                        select_input(
+                            ui,
+                            format!("rule-strategy-{:?}", edit.idx),
+                            strategy_text,
+                            96.0,
+                            |ui| {
                                 ui.selectable_value(&mut edit.strategy, None, "继承全局");
                                 for s in [RouteStrategy::Latency, RouteStrategy::Throughput] {
                                     ui.selectable_value(&mut edit.strategy, Some(s), s.label());
                                 }
-                            });
-                        ui.label(egui::RichText::new("路径").size(SZ_SMALL).color(p.weak));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut edit.test_path)
-                                .desired_width(120.0)
-                                .font(egui::TextStyle::Monospace),
+                            },
                         );
+                        ui.label(
+                            egui::RichText::new("路径")
+                                .size(SZ_SMALL)
+                                .color(p.text_muted),
+                        );
+                        text_input(ui, &mut edit.test_path, 120.0, "", true);
                     });
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("候选").size(SZ_SMALL).color(p.weak));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut edit.candidates)
-                                .desired_width(ui.available_width() - 90.0)
-                                .hint_text("手写 IP，逗号分隔；优先于池")
-                                .font(egui::TextStyle::Monospace),
+                        ui.label(
+                            egui::RichText::new("候选")
+                                .size(SZ_SMALL)
+                                .color(p.text_muted),
+                        );
+                        let avail = (ui.available_width() - 90.0).max(80.0);
+                        text_input(
+                            ui,
+                            &mut edit.candidates,
+                            avail,
+                            "手写 IP，逗号分隔；优先于池",
+                            true,
                         );
                     });
                     ui.label(
                         egui::RichText::new("留空即自动优选；路径用于校验目标站点真实可达")
-                            .size(SZ_TINY)
-                            .color(p.weak),
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
                     );
                 }
                 RouteAction::Direct | RouteAction::Unknown => {}
@@ -524,31 +538,31 @@ fn rule_form(
     } else {
         ui.label(
             egui::RichText::new("系统 DNS 直连（不依赖上游与优选池）")
-                .size(SZ_TINY)
-                .color(p.weak),
+                .size(SZ_CAPTION)
+                .color(p.text_muted),
         );
     }
     if let Some(err) = &edit.error {
-        ui.label(egui::RichText::new(err).size(SZ_SMALL).color(RED));
+        ui.label(egui::RichText::new(err).size(SZ_SMALL).color(p.danger));
     }
-    ui.add_space(3.0);
+    ui.add_space(SPACE_XS);
     ui.horizontal(|ui| {
-        if styled_button_ex(ui, "确认", ButtonVariant::Primary, dark, 22.0).clicked() {
+        if styled_button_sm(ui, "确认", ButtonVariant::Primary, dark).clicked() {
             result = FormResult::Confirm;
         }
-        if styled_button_ex(ui, "取消", ButtonVariant::Ghost, dark, 22.0).clicked() {
+        if styled_button_sm(ui, "取消", ButtonVariant::Tertiary, dark).clicked() {
             result = FormResult::Cancel;
         }
     });
     result
 }
 
-fn action_color(action: RouteAction) -> egui::Color32 {
+fn action_color(action: RouteAction) -> Tone {
     match action {
-        RouteAction::Proxy => GREEN,
-        RouteAction::Direct => GRAY,
-        RouteAction::Cf => ORANGE,
-        RouteAction::Unknown => GRAY,
+        RouteAction::Proxy => Tone::Accent,
+        RouteAction::Direct => Tone::Neutral,
+        RouteAction::Cf => Tone::Warning,
+        RouteAction::Unknown => Tone::Neutral,
     }
 }
 
