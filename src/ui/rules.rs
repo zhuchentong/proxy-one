@@ -589,6 +589,14 @@ fn rule_form(
                             .size(SZ_CAPTION)
                             .color(p.text_muted),
                     );
+                    ui.label(
+                        egui::RichText::new(
+                            "域名需托管在 Cloudflare 且开启橙云代理（用于 SNI 证书校验），\
+                             否则池内验证会全部失败",
+                        )
+                        .size(SZ_CAPTION)
+                        .color(p.tone(Tone::Warning).fg),
+                    );
                 }
                 RouteAction::Direct | RouteAction::Unknown => {}
             });

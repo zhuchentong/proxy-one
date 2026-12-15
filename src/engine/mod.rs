@@ -24,6 +24,7 @@ mod stream;
 mod upstream;
 mod url;
 
+pub use cf::HostStatus;
 pub use handle::EngineHandle;
 pub use state::{
     CellKind, CheckSample, HealthStatus, LogEntry, LogLevel, Phase, Snapshot, TimelineCell,

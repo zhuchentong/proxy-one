@@ -317,9 +317,12 @@ pub struct CfPool {
     /// 全局默认排序策略；规则可用 `strategy` 单独覆盖。
     #[serde(default, skip_serializing_if = "is_latency")]
     pub strategy: RouteStrategy,
-    /// 采集来源：`seed` / `dns` / `range`。
+    /// 采集来源：`cleanip` / `seed` / `dns` / `range`。
     #[serde(default = "d_sources")]
     pub sources: Vec<String>,
+    /// cleanip 列表接口覆盖（仅 https）；空/非法回退内置地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanip_url: Option<String>,
     #[serde(default = "d_refresh")]
     pub refresh_secs: u64,
     #[serde(default = "d_revalidate")]
@@ -359,6 +362,7 @@ impl Default for CfPool {
             enabled: true,
             strategy: RouteStrategy::Latency,
             sources: d_sources(),
+            cleanip_url: None,
             refresh_secs: d_refresh(),
             revalidate_secs: d_revalidate(),
             health_secs: d_health(),
@@ -379,7 +383,7 @@ impl Default for CfPool {
 }
 
 fn d_sources() -> Vec<String> {
-    ["seed", "dns", "range"]
+    ["cleanip", "seed", "dns", "range"]
         .into_iter()
         .map(str::to_string)
         .collect()
@@ -397,10 +401,10 @@ fn d_scan_sample() -> u32 {
     1500
 }
 fn d_scan_concurrency() -> u32 {
-    32
+    64
 }
 fn d_probe_concurrency() -> u32 {
-    6
+    8
 }
 fn d_dial_timeout_ms() -> u64 {
     1500
@@ -415,10 +419,10 @@ fn d_max_candidates() -> usize {
     12
 }
 fn d_throughput_bytes() -> u64 {
-    256 * 1024
+    128 * 1024
 }
 fn d_throughput_top_n() -> usize {
-    24
+    8
 }
 fn d_rotate_candidates() -> usize {
     3
@@ -552,11 +556,17 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
     p.refresh_secs = p.refresh_secs.max(60);
     p.revalidate_secs = p.revalidate_secs.max(60);
     p.health_secs = p.health_secs.max(30);
-    let known = ["seed", "dns", "range"];
+    let known = ["cleanip", "seed", "dns", "range"];
     p.sources.retain(|s| known.contains(&s.as_str()));
     if p.sources.is_empty() {
         p.sources = d_sources();
     }
+    // 覆盖地址仅接受 https，去掉首尾空白后为空/非法一律回退内置地址
+    p.cleanip_url = p
+        .cleanip_url
+        .take()
+        .map(|u| u.trim().to_string())
+        .filter(|u| u.starts_with("https://") && u.len() > "https://".len());
     warnings
 }
 
@@ -1073,7 +1083,24 @@ use_pool = false
         assert_eq!(cfg.cf_pool.sources, ["seed"]);
         cfg.cf_pool.sources.clear();
         sanitize(&mut cfg);
-        assert_eq!(cfg.cf_pool.sources, ["seed", "dns", "range"]);
+        assert_eq!(cfg.cf_pool.sources, ["cleanip", "seed", "dns", "range"]);
+    }
+
+    #[test]
+    fn sanitize_cleans_cleanip_url_and_keeps_cleanip_source() {
+        let mut cfg = Config::default();
+        cfg.cf_pool.sources = vec!["cleanip".into(), "bogus".into()];
+        cfg.cf_pool.cleanip_url = Some(" http://insecure.example/x ".into());
+        sanitize(&mut cfg);
+        assert_eq!(cfg.cf_pool.sources, ["cleanip"]);
+        assert_eq!(cfg.cf_pool.cleanip_url, None);
+
+        cfg.cf_pool.cleanip_url = Some(" https://mirror.example/list.txt ".into());
+        sanitize(&mut cfg);
+        assert_eq!(
+            cfg.cf_pool.cleanip_url.as_deref(),
+            Some("https://mirror.example/list.txt")
+        );
     }
 
     #[test]

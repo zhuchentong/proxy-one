@@ -4,15 +4,16 @@
 //! 属于配置编辑，需经页脚「保存并应用」重启引擎后生效。
 
 use eframe::egui;
+use egui_extras::{Column, TableBuilder};
 
 use super::App;
-use super::theme::{SPACE_SM, SPACE_XS, SZ_CAPTION, SZ_SECTION, SZ_SMALL, Tone, palette};
+use super::theme::{Palette, SPACE_SM, SPACE_XS, SZ_CAPTION, SZ_SECTION, SZ_SMALL, Tone, palette};
 use super::widgets::{
-    ButtonVariant, CardVariant, badge, card, page_header, page_scroll, select_input,
+    ButtonVariant, CardVariant, badge, card, latency_color, page_header, page_scroll, select_input,
     styled_button_sm, toggle_switch,
 };
 use crate::config::{RouteAction, RouteRule, RouteStrategy};
-use crate::engine::Snapshot;
+use crate::engine::{HostStatus, Snapshot};
 use crate::util::fmt_bytes;
 
 /// CF 规则形态：无规则 / 只有通配规则 / 存在可验证规则。
@@ -62,6 +63,15 @@ fn refresh_block_reason(
     }
 }
 
+/// 三类任务的时间行：`上次 … · 下次 …`；尚未执行过显示占位。
+fn timing_line(label: &str, last: &Option<String>, next: Option<u64>) -> String {
+    match (last, next) {
+        (Some(t), Some(secs)) => format!("{label}：上次 {t} · 下次 {}", fmt_countdown(secs)),
+        (Some(t), None) => format!("{label}：上次 {t}"),
+        _ => format!("{label}：尚未执行"),
+    }
+}
+
 impl App {
     /// CF 优选池独立页。
     pub(crate) fn cf_pool_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -75,7 +85,11 @@ impl App {
         ui.add_space(SPACE_SM);
         self.error_banner(ui);
         page_scroll(ui, "cf-pool", true, 160.0, |ui| {
-            self.cf_pool_card(ui, snap);
+            self.cf_pool_status_card(ui, snap);
+            ui.add_space(SPACE_SM);
+            self.cf_pool_params_card(ui, snap);
+            ui.add_space(SPACE_SM);
+            self.cf_hosts_section(ui, snap);
         });
     }
 
@@ -86,6 +100,7 @@ impl App {
         let running = self.engine.is_running();
         let pending = self.cf_pool_pending();
         let (label, tone) = match state {
+            CfRuleState::NoRules if snap.pool.generic_mode && running => ("通用池", Tone::Info),
             CfRuleState::NoRules => ("未配置", Tone::Neutral),
             CfRuleState::WildcardOnly => ("规则不支持池验证", Tone::Warning),
             CfRuleState::Ready if pending => ("待保存", Tone::Warning),
@@ -93,16 +108,23 @@ impl App {
             CfRuleState::Ready if snap.pool.enabled => ("已启用", Tone::Success),
             CfRuleState::Ready => ("已停用", Tone::Neutral),
         };
+        let show_stats = state == CfRuleState::Ready
+            || (state == CfRuleState::NoRules && snap.pool.generic_mode);
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("CF 优选池").strong().size(SZ_SECTION));
             badge(ui, label, tone, self.dark);
-            if state == CfRuleState::Ready {
+            if show_stats {
                 ui.label(
                     egui::RichText::new(format!(
-                        "host {} · 存活 {}",
+                        "host {} · 存活 {}{}",
                         snap.pool.hosts.len(),
-                        snap.pool.alive_candidates
+                        snap.pool.alive_candidates,
+                        if state == CfRuleState::NoRules {
+                            "（含通用池）"
+                        } else {
+                            ""
+                        }
                     ))
                     .size(SZ_CAPTION)
                     .color(p.text_muted),
@@ -124,15 +146,15 @@ impl App {
         });
     }
 
-    /// 池状态卡：配置与运行态分离展示，节点池统计默认展开。
-    fn cf_pool_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+    /// 池状态卡：开关、徽章、刷新入口、摘要与引导（运行参数与候选各自独立卡片）。
+    fn cf_pool_status_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let p = palette(self.dark);
         let pool = &snap.pool;
         let rule_state = cf_rule_state(&self.cfg.routes);
         let best_ms = pool.hosts.iter().filter_map(|h| h.best_ms).min();
         let alive_pct = (pool.total_candidates > 0)
             .then(|| pool.alive_candidates as f64 * 100.0 / pool.total_candidates as f64);
-        let mut strategy_changed = None;
+        let progress_text = pool.progress.summary();
 
         card(ui, &p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
@@ -157,6 +179,9 @@ impl App {
                     ("已停用", Tone::Neutral)
                 };
                 badge(ui, state, tone, self.dark);
+                if pool.generic_mode {
+                    badge(ui, "通用池", Tone::Info, self.dark);
+                }
                 if pool.busy {
                     ui.add(egui::Spinner::new().color(p.text));
                     let stage = if pool.stage.is_empty() {
@@ -185,6 +210,13 @@ impl App {
                     }
                 });
             });
+            if pool.busy && !progress_text.is_empty() {
+                ui.label(
+                    egui::RichText::new(&progress_text)
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                );
+            }
             ui.add_space(SPACE_XS);
 
             let mut line = format!(
@@ -202,13 +234,14 @@ impl App {
                 line.push_str(" · 最快 —");
             }
             match rule_state {
-                CfRuleState::NoRules => line.push_str(" · 尚未配置 CF 规则"),
+                CfRuleState::NoRules if !cfg_enabled => line.push_str(" · 已停用"),
+                CfRuleState::NoRules => line.push_str(" · 通用池（内置 cloudflare.com）"),
                 CfRuleState::WildcardOnly => line.push_str(" · 通配规则不参与池验证"),
                 CfRuleState::Ready if !cfg_enabled => line.push_str(" · 已停用"),
                 CfRuleState::Ready => {}
             }
             ui.label(egui::RichText::new(line).size(SZ_SMALL).color(p.text_muted));
-            if let Some(err) = &pool.last_error {
+            if let Some(err) = pool.last_error() {
                 ui.label(egui::RichText::new(err).size(SZ_CAPTION).color(p.danger));
             }
             if let Some(reason) =
@@ -220,14 +253,37 @@ impl App {
                         .color(p.tone(Tone::Warning).fg),
                 );
             }
+            if !pool.failure_reasons.is_empty() {
+                let detail = pool
+                    .failure_reasons
+                    .iter()
+                    .map(|(reason, n)| format!("{reason} ×{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                ui.label(
+                    egui::RichText::new(format!("失败原因：{detail}"))
+                        .size(SZ_CAPTION)
+                        .color(p.tone(Tone::Warning).fg),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "请确认 cf 规则域名托管在 Cloudflare 且开启橙云代理（用于 SNI 证书校验）",
+                    )
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+                );
+            }
 
             match rule_state {
                 CfRuleState::NoRules => {
                     ui.add_space(SPACE_XS);
                     ui.label(
-                        egui::RichText::new("尚未配置 CF 优选规则")
-                            .size(SZ_SMALL)
-                            .color(p.text_muted),
+                        egui::RichText::new(
+                            "未配置 cf 规则，当前为通用池：内置 cloudflare.com 验证边缘 IP；\
+                             配置规则后自动为该域名验证专属候选",
+                        )
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
                     );
                     if styled_button_sm(ui, "前往转发规则", ButtonVariant::Tertiary, self.dark)
                         .clicked()
@@ -258,155 +314,95 @@ impl App {
                 }
                 CfRuleState::Ready => {}
             }
+        });
+    }
 
-            egui::CollapsingHeader::new(
-                egui::RichText::new("节点池")
-                    .strong()
-                    .size(SZ_SMALL)
-                    .color(p.text),
-            )
-            .id_salt("cf-pool-details")
-            .default_open(true)
-            .show(ui, |ui| {
-                let mut timing = String::new();
-                if let Some(t) = &pool.last_refresh {
-                    timing.push_str(&format!("上次刷新 {t}"));
-                }
-                if pool.last_elapsed_ms > 0 {
-                    if !timing.is_empty() {
-                        timing.push_str(" · ");
-                    }
-                    timing.push_str(&format!(
-                        "耗时 {:.1}s",
-                        pool.last_elapsed_ms as f64 / 1000.0
-                    ));
-                }
-                if !timing.is_empty() {
-                    timing.push_str(" · ");
-                }
+    /// 运行参数卡：三类任务时间线、扫描统计与预算、默认策略。
+    fn cf_pool_params_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let p = palette(self.dark);
+        let pool = &snap.pool;
+        let mut strategy_changed = None;
+
+        card(ui, &p, CardVariant::Default, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new("节点池").strong().size(SZ_SECTION));
+            ui.add_space(SPACE_XS);
+
+            // 三类任务时间分开显示：刷新/复验/健康检查互不覆盖
+            for text in [
                 if pool.busy {
-                    timing.push_str("下次刷新：刷新中");
-                } else if let Some(secs) = pool.next_refresh_in_secs {
-                    timing.push_str(&format!("下次刷新 {}", fmt_countdown(secs)));
+                    timing_line("全量刷新", &pool.last_refresh, None)
                 } else {
-                    timing.push_str("下次刷新待触发");
-                }
-                if !timing.is_empty() {
-                    ui.label(
-                        egui::RichText::new(timing)
-                            .size(SZ_CAPTION)
-                            .color(p.text_muted),
-                    );
-                }
+                    timing_line("全量刷新", &pool.last_refresh, pool.next_refresh_in_secs)
+                },
+                timing_line("复验", &pool.last_revalidate, pool.next_revalidate_in_secs),
+                timing_line("健康检查", &pool.last_health, pool.next_health_in_secs),
+            ] {
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                );
+            }
 
-                let mut volume = String::new();
-                if pool.last_scanned > 0 {
-                    volume.push_str(&format!("扫描 {}", pool.last_scanned));
-                }
-                if pool.last_bytes > 0 {
-                    if !volume.is_empty() {
-                        volume.push_str(" · ");
-                    }
-                    volume.push_str(&format!("上次流量 {}", fmt_bytes(pool.last_bytes)));
-                }
+            let stats = &pool.refresh;
+            let mut volume = String::new();
+            if stats.scanned > 0 {
+                volume.push_str(&format!("扫描 {}", stats.scanned));
+            }
+            if stats.bytes > 0 {
                 if !volume.is_empty() {
                     volume.push_str(" · ");
                 }
-                volume.push_str(&format!(
-                    "本轮预算 {} / {}",
-                    fmt_bytes(pool.budget_used),
-                    fmt_bytes(pool.budget_limit)
-                ));
+                volume.push_str(&format!("流量 {}", fmt_bytes(stats.bytes)));
+            }
+            if stats.elapsed_ms > 0 {
+                if !volume.is_empty() {
+                    volume.push_str(" · ");
+                }
+                volume.push_str(&format!("耗时 {:.1}s", stats.elapsed_ms as f64 / 1000.0));
+            }
+            if !volume.is_empty() {
+                volume.push_str(" · ");
+            }
+            volume.push_str(&format!(
+                "本轮预算 {} / {}",
+                fmt_bytes(pool.budget_used),
+                fmt_bytes(pool.budget_limit)
+            ));
+            ui.label(
+                egui::RichText::new(volume)
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
+            ui.add_space(SPACE_XS);
+
+            let mut strategy = self.cfg.cf_pool.strategy;
+            ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(volume)
-                        .size(SZ_CAPTION)
+                    egui::RichText::new("默认策略")
+                        .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
-
-                let mut strategy = self.cfg.cf_pool.strategy;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("默认策略")
-                            .size(SZ_SMALL)
-                            .color(p.text_muted),
-                    );
-                    select_input(ui, "pool-default-strategy", strategy.label(), 96.0, |ui| {
-                        for s in [RouteStrategy::Latency, RouteStrategy::Throughput] {
-                            ui.selectable_value(&mut strategy, s, s.label());
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new("规则未单独指定时生效")
-                            .size(SZ_CAPTION)
-                            .color(p.text_muted),
-                    );
+                select_input(ui, "pool-default-strategy", strategy.label(), 96.0, |ui| {
+                    for s in [RouteStrategy::Latency, RouteStrategy::Throughput] {
+                        ui.selectable_value(&mut strategy, s, s.label());
+                    }
                 });
                 ui.label(
-                    egui::RichText::new("修改后需保存并重启引擎")
+                    egui::RichText::new("规则未单独指定时生效")
                         .size(SZ_CAPTION)
                         .color(p.text_muted),
                 );
-                if strategy != self.cfg.cf_pool.strategy {
-                    strategy_changed = Some(strategy);
-                }
-
-                if !pool.hosts.is_empty() {
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new("各 host 候选")
-                            .size(SZ_SMALL)
-                            .color(p.text),
-                    )
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for h in &pool.hosts {
-                            let best = h
-                                .best_ms
-                                .map(|ms| format!("{ms} ms"))
-                                .unwrap_or_else(|| "—".into());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("{}:{}{}", h.host, h.port, h.path))
-                                        .size(SZ_SMALL)
-                                        .color(p.text),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "存活 {}/{} · 最快 {best}",
-                                        h.alive, h.candidates
-                                    ))
-                                    .size(SZ_CAPTION)
-                                    .color(p.text_muted),
-                                );
-                            });
-                            if !h.top.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    for (rank, c) in h.top.iter().enumerate() {
-                                        let mut txt =
-                                            format!("#{} {} {} ms", rank + 1, c.ip, c.latency_ms);
-                                        if let Some(bps) = c.throughput_bps {
-                                            txt.push_str(&format!(
-                                                " · {}/s",
-                                                crate::util::fmt_bytes(bps)
-                                            ));
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(txt)
-                                                .size(SZ_CAPTION)
-                                                .color(p.text_muted),
-                                        );
-                                    }
-                                });
-                            }
-                        }
-                    });
-                } else {
-                    ui.label(
-                        egui::RichText::new("暂无 host 候选数据")
-                            .size(SZ_CAPTION)
-                            .color(p.text_muted),
-                    );
-                }
             });
+            ui.label(
+                egui::RichText::new("修改后需保存并重启引擎")
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
+            if strategy != self.cfg.cf_pool.strategy {
+                strategy_changed = Some(strategy);
+            }
         });
 
         if let Some(strategy) = strategy_changed {
@@ -414,6 +410,162 @@ impl App {
             self.dirty = true;
         }
     }
+
+    /// 各 host 候选：每个 host 独立顶层卡片（卡头 + 候选表格）。
+    fn cf_hosts_section(&self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let p = palette(self.dark);
+        let pool = &snap.pool;
+        if pool.hosts.is_empty() {
+            ui.label(
+                egui::RichText::new("暂无 host 候选数据")
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
+            return;
+        }
+        for h in &pool.hosts {
+            host_candidate_card(ui, &p, self.dark, h);
+            ui.add_space(SPACE_SM);
+        }
+    }
+}
+
+/// 表格单元格统一文案样式（字号走主题令牌）。
+fn cell_text(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32, size: f32) {
+    ui.label(egui::RichText::new(text.into()).size(size).color(color));
+}
+
+/// 单个 host 的候选卡片：卡头统计 + 候选表格（纯展示，固定列宽保证整齐）。
+fn host_candidate_card(ui: &mut egui::Ui, p: &Palette, dark: bool, h: &HostStatus) {
+    // 与外层卡同底色 + 自身边框分组；表格斑马纹用 surface_raised 形成行区分
+    card(ui, p, CardVariant::Default, |ui| {
+        ui.set_min_width(ui.available_width());
+        let best = h
+            .best_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "—".into());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{}:{}{}", h.host, h.port, h.path))
+                    .strong()
+                    .size(SZ_SMALL)
+                    .color(p.text),
+            );
+            if h.generic {
+                badge(ui, "通用", Tone::Info, dark);
+            }
+            ui.label(
+                egui::RichText::new(format!("存活 {}/{}", h.alive, h.candidates))
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
+            let color = h
+                .best_ms
+                .map(|ms| latency_color(ms, dark))
+                .unwrap_or(p.text_muted);
+            ui.label(
+                egui::RichText::new(format!("最快 {best}"))
+                    .size(SZ_CAPTION)
+                    .color(color),
+            );
+        });
+        ui.add_space(SPACE_XS);
+
+        if h.ranked.is_empty() {
+            ui.label(
+                egui::RichText::new("暂无存活候选，可点击「立即刷新」重试")
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
+            return;
+        }
+
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + SPACE_XS * 2.0;
+        // 窄窗（480 最小宽度）收窄固定列，保证 IP 列不被截断
+        let table_w = ui.available_width();
+        let (rank_w, delay_w, tput_w, checked_w) = if table_w >= 420.0 {
+            (30.0, 68.0, 88.0, 96.0)
+        } else {
+            (26.0, 58.0, 72.0, 84.0)
+        };
+        TableBuilder::new(ui)
+            .id_salt(format!("cf-host-{}-{}{}", h.host, h.port, h.path))
+            .striped(true)
+            .vscroll(false)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::exact(rank_w))
+            .column(Column::remainder())
+            .column(Column::exact(delay_w))
+            .column(Column::exact(tput_w))
+            .column(Column::exact(checked_w))
+            .header(row_h, |mut header| {
+                header.col(|ui| {
+                    cell_text(ui, "#", p.text_muted, SZ_CAPTION);
+                });
+                header.col(|ui| {
+                    cell_text(ui, "IP", p.text_muted, SZ_CAPTION);
+                });
+                for name in ["延迟", "吞吐", "验证"] {
+                    header.col(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            cell_text(ui, name, p.text_muted, SZ_CAPTION)
+                        });
+                    });
+                }
+            })
+            .body(|mut body| {
+                for (rank, c) in h.ranked.iter().enumerate() {
+                    body.row(row_h, |mut row| {
+                        row.col(|ui| {
+                            cell_text(ui, format!("#{}", rank + 1), p.text_muted, SZ_CAPTION);
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                egui::RichText::new(&c.ip)
+                                    .monospace()
+                                    .size(SZ_CAPTION)
+                                    .color(p.text),
+                            );
+                        });
+                        row.col(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{} ms", c.latency_ms))
+                                            .size(SZ_SMALL)
+                                            .color(latency_color(c.latency_ms, dark)),
+                                    );
+                                },
+                            );
+                        });
+                        row.col(|ui| {
+                            let text = c
+                                .throughput_bps
+                                .map(|bps| format!("{}/s", fmt_bytes(bps)))
+                                .unwrap_or_else(|| "—".into());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(text)
+                                            .size(SZ_SMALL)
+                                            .color(p.text_muted),
+                                    );
+                                },
+                            );
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                egui::RichText::new(c.checked.as_deref().unwrap_or("—"))
+                                    .size(SZ_CAPTION)
+                                    .color(p.text_muted),
+                            );
+                        });
+                    });
+                }
+            });
+    });
 }
 
 /// 刷新倒计时人类可读格式。
@@ -431,7 +583,7 @@ fn fmt_countdown(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CfRuleState, cf_rule_state, fmt_countdown, refresh_block_reason};
+    use super::{CfRuleState, cf_rule_state, fmt_countdown, refresh_block_reason, timing_line};
     use crate::config::{RouteAction, RouteRule};
 
     fn cf_rule(host: &str, enabled: bool) -> RouteRule {
@@ -449,6 +601,19 @@ mod tests {
         assert_eq!(fmt_countdown(125), "2 分 5 秒");
         assert_eq!(fmt_countdown(3700), "1 小时 1 分");
         assert_eq!(fmt_countdown(90061), "1 天 1 小时");
+    }
+
+    #[test]
+    fn timing_line_covers_pending_states() {
+        assert_eq!(timing_line("复验", &None, None), "复验：尚未执行");
+        assert_eq!(
+            timing_line("复验", &Some("12-15 09:26".into()), None),
+            "复验：上次 12-15 09:26"
+        );
+        assert_eq!(
+            timing_line("复验", &Some("12-15 09:26".into()), Some(120)),
+            "复验：上次 12-15 09:26 · 下次 2 分 0 秒"
+        );
     }
 
     #[test]

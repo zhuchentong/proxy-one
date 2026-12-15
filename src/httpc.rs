@@ -32,10 +32,21 @@ fn parse_https_url(url: &str) -> Result<(String, String)> {
 }
 
 /// 经网关建立 CONNECT 隧道（下载请求走自身端口，与验证探针同款握手）
-fn connect_via_gateway(gateway: &str, host: &str) -> Result<TcpStream> {
-    let mut s = TcpStream::connect(gateway).with_context(|| format!("连接网关 {gateway} 失败"))?;
-    s.set_read_timeout(Some(RW_TIMEOUT))?;
-    s.set_write_timeout(Some(RW_TIMEOUT))?;
+fn connect_via_gateway(
+    gateway: &str,
+    host: &str,
+    connect_timeout: Duration,
+    rw_timeout: Duration,
+) -> Result<TcpStream> {
+    let addr = gateway
+        .to_socket_addrs()
+        .with_context(|| format!("解析网关地址 {gateway} 失败"))?
+        .next()
+        .ok_or_else(|| anyhow!("网关地址为空：{gateway}"))?;
+    let mut s = TcpStream::connect_timeout(&addr, connect_timeout)
+        .with_context(|| format!("连接网关 {gateway} 失败"))?;
+    s.set_read_timeout(Some(rw_timeout))?;
+    s.set_write_timeout(Some(rw_timeout))?;
     let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
     s.write_all(req.as_bytes())?;
     let mut head = Vec::new();
@@ -66,16 +77,20 @@ fn connect_via_gateway(gateway: &str, host: &str) -> Result<TcpStream> {
     }
 }
 
-fn connect_direct(host: &str) -> Result<TcpStream> {
+fn connect_direct(
+    host: &str,
+    connect_timeout: Duration,
+    rw_timeout: Duration,
+) -> Result<TcpStream> {
     let addr = (host, 443u16)
         .to_socket_addrs()
         .with_context(|| format!("DNS 解析失败：{host}"))?
         .next()
         .ok_or_else(|| anyhow!("DNS 解析为空：{host}"))?;
-    let s = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+    let s = TcpStream::connect_timeout(&addr, connect_timeout)
         .with_context(|| format!("连接 {host} 失败"))?;
-    s.set_read_timeout(Some(RW_TIMEOUT))?;
-    s.set_write_timeout(Some(RW_TIMEOUT))?;
+    s.set_read_timeout(Some(rw_timeout))?;
+    s.set_write_timeout(Some(rw_timeout))?;
     Ok(s)
 }
 
@@ -89,12 +104,31 @@ pub(crate) fn get_follow(
     extra_headers: &str,
     progress: Option<&AtomicU64>,
 ) -> Result<Response> {
+    get_follow_timeout(
+        gateway,
+        url,
+        extra_headers,
+        progress,
+        CONNECT_TIMEOUT,
+        RW_TIMEOUT,
+    )
+}
+
+/// 同 [`get_follow`]，但连接/读写超时由调用方指定（采集类短超时请求用）。
+pub(crate) fn get_follow_timeout(
+    gateway: Option<&str>,
+    url: &str,
+    extra_headers: &str,
+    progress: Option<&AtomicU64>,
+    connect_timeout: Duration,
+    rw_timeout: Duration,
+) -> Result<Response> {
     let mut url = url.to_string();
     for _ in 0..3 {
         let (host, path) = parse_https_url(&url)?;
         let tcp = match gateway {
-            Some(g) => connect_via_gateway(g, &host)?,
-            None => connect_direct(&host)?,
+            Some(g) => connect_via_gateway(g, &host, connect_timeout, rw_timeout)?,
+            None => connect_direct(&host, connect_timeout, rw_timeout)?,
         };
         let conn = native_tls::TlsConnector::builder()
             .build()

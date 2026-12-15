@@ -213,6 +213,8 @@ pub struct App {
     /// 窗口尺寸状态：变化防抖 1s 后落盘到 window.json
     pub(crate) win_state: window_state::WindowState,
     pub(crate) win_dirty_at: Option<std::time::Instant>,
+    /// CF 池已完成任务的序号基线：跨页提示刷新结果
+    pub(crate) pool_job_seen: u64,
 }
 
 impl App {
@@ -274,6 +276,7 @@ impl App {
             update_manual: false,
             win_state: window_state::load(),
             win_dirty_at: None,
+            pool_job_seen: 0,
         };
         // 上次异常退出可能留下指向自己的系统代理：先恢复，再由同步逻辑按意图重开
         crate::platform::sysproxy::restore_pending(&app.cfg.general.listen);
@@ -741,6 +744,25 @@ impl eframe::App for App {
         }
         // 检查/下载/上游测试/池刷新进行中提高重绘频率，让进度条与转圈动画流动
         let busy_snap = self.engine.snapshot();
+        // CF 池任务完成提示：走全局状态卡，停留其他页面也能看到
+        // （引擎重启后序号回落，自动重置基线）
+        if busy_snap.pool.job_seq < self.pool_job_seen {
+            self.pool_job_seen = 0;
+        }
+        if busy_snap.pool.job_seq > self.pool_job_seen {
+            self.pool_job_seen = busy_snap.pool.job_seq;
+            // 只有摘要与当前序号配对时才提示：健康检查等静默任务不弹旧结果
+            if busy_snap.pool.last_done_seq == busy_snap.pool.job_seq
+                && let Some(msg) = busy_snap.pool.last_done.clone()
+            {
+                let tone = if busy_snap.pool.last_error().is_some() {
+                    theme::Tone::Warning
+                } else {
+                    theme::Tone::Success
+                };
+                self.notify((msg, palette(self.dark).tone(tone).fg));
+            }
+        }
         let spinning = self.apply_wait.is_some()
             || busy_snap.pool.busy
             || busy_snap.upstreams.iter().any(|u| u.testing)

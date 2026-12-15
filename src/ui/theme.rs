@@ -209,6 +209,8 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     v.extreme_bg_color = p.field;
     v.text_edit_bg_color = Some(p.field);
     v.code_bg_color = p.field;
+    // 表格斑马纹（TableBuilder striped）与外层卡片一致的浅底
+    v.faint_bg_color = p.surface_raised;
     v.override_text_color = Some(p.text);
     v.widgets.noninteractive.bg_fill = p.surface;
     v.widgets.noninteractive.weak_bg_fill = p.surface;
