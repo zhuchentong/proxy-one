@@ -16,6 +16,7 @@ mod style_guard_tests;
 mod theme;
 mod update_flow;
 pub(crate) mod widgets;
+pub(crate) mod window_state;
 
 use eframe::egui;
 
@@ -155,6 +156,8 @@ pub struct App {
     pub(crate) page: Page,
     pub(crate) new_name: String,
     pub(crate) new_addr: String,
+    pub(crate) new_user: String,
+    pub(crate) new_pass: String,
     pub(crate) new_kind: config::UpstreamKind,
     pub(crate) new_top: bool,
     pub(crate) pending_action: Option<RowAction>,
@@ -207,6 +210,9 @@ pub struct App {
     pub(crate) update_ui: UpdateUi,
     pub(crate) update_pending: Option<crate::update::Release>,
     pub(crate) update_manual: bool,
+    /// 窗口尺寸状态：变化防抖 1s 后落盘到 window.json
+    pub(crate) win_state: window_state::WindowState,
+    pub(crate) win_dirty_at: Option<std::time::Instant>,
 }
 
 impl App {
@@ -230,6 +236,8 @@ impl App {
             page: Page::Main,
             new_name: String::new(),
             new_addr: String::new(),
+            new_user: String::new(),
+            new_pass: String::new(),
             new_kind: config::UpstreamKind::Auto,
             new_top: false,
             pending_action: None,
@@ -264,6 +272,8 @@ impl App {
             update_ui: UpdateUi::Idle,
             update_pending: None,
             update_manual: false,
+            win_state: window_state::load(),
+            win_dirty_at: None,
         };
         // 上次异常退出可能留下指向自己的系统代理：先恢复，再由同步逻辑按意图重开
         crate::platform::sysproxy::restore_pending(&app.cfg.general.listen);
@@ -334,6 +344,14 @@ impl App {
     pub(crate) fn save_and_apply(&mut self) -> bool {
         if !self.dirty && self.parse_error.is_none() {
             return true;
+        }
+        // 前置防线：监听地址无效直接中止（引擎 bind 失败另有 ApplyWait 报错兜底）
+        if let Err(msg) = crate::util::validate_listen(&self.cfg.general.listen) {
+            self.notify((
+                format!("保存中止：{msg}，请在设置页修正监听地址"),
+                palette(self.dark).tone(theme::Tone::Danger).fg,
+            ));
+            return false;
         }
         match self.save_config_inner() {
             Ok(backup) => {
@@ -521,11 +539,51 @@ impl App {
     pub(crate) fn exit_app(&mut self, ctx: &egui::Context) {
         self.exiting = true;
         self.close_prompt = ClosePrompt::None;
+        window_state::save(&self.win_state);
         if let Err(e) = crate::platform::sysproxy::disable(&self.cfg.general.listen) {
             eprintln!("退出恢复系统代理失败: {e:#}");
         }
         self.engine.stop();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// 窗口尺寸跟踪：变化时记录草稿并刷新时间戳；稳定 1s 后落盘。
+    /// 最大化时只记标志（保留常规尺寸，还原窗口后尺寸仍正确）。
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let (rect, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.maximized.unwrap_or(false))
+        });
+        let Some(rect) = rect else {
+            return;
+        };
+        let w = rect.width().round();
+        let h = rect.height().round();
+        if w < 100.0 || h < 100.0 {
+            return;
+        }
+        let changed = if maximized {
+            !self.win_state.maximized
+        } else {
+            self.win_state.maximized
+                || (self.win_state.w - w).abs() > 0.5
+                || (self.win_state.h - h).abs() > 0.5
+        };
+        if changed {
+            if !maximized {
+                self.win_state.w = w;
+                self.win_state.h = h;
+            }
+            self.win_state.maximized = maximized;
+            self.win_dirty_at = Some(std::time::Instant::now());
+            return;
+        }
+        if let Some(t) = self.win_dirty_at
+            && t.elapsed().as_millis() >= 1000
+        {
+            window_state::save(&self.win_state);
+            self.win_dirty_at = None;
+        }
     }
 
     /// 关闭/退出请求：无托盘直接退出；有未保存修改先确认；首次关闭提示托盘驻留。
@@ -626,6 +684,8 @@ impl eframe::App for App {
             self.msg = None;
             self.msg_until = None;
         }
+        // 窗口尺寸跟踪：变化防抖 1s 后落盘（logic 在窗口隐藏时也会被调用）
+        self.track_window(ctx);
         // 托盘信息放在 logic() 刷新：窗口隐藏到托盘时依然每秒同步
         if let Some(tray) = &mut self.tray {
             let snap = self.engine.snapshot();

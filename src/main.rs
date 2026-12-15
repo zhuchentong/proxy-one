@@ -21,6 +21,14 @@ fn main() -> eframe::Result<()> {
         // 自动更新交接：等旧进程退出并释放监听端口后再绑定
         std::thread::sleep(std::time::Duration::from_millis(1200));
     }
+    // 单实例锁：--updated 交接时旧进程可能尚未完全退出，最多重试 4s
+    let _instance = match acquire_instance(updated) {
+        Some(guard) => guard,
+        None => {
+            eprintln!("[ERROR] proxyone 已在运行（单实例锁被占用），本次启动退出");
+            return Ok(());
+        }
+    };
     let loaded = config::load_or_create();
     let dark = loaded.config.general.theme != "light";
 
@@ -29,6 +37,20 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     run_gui(loaded, dark, minimized)
+}
+
+/// 获取单实例锁；`patient` 为 true 时旧进程尚未退出就轮询等待（更新交接）。
+fn acquire_instance(patient: bool) -> Option<platform::instance::InstanceGuard> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        match platform::instance::acquire("proxyone") {
+            Ok(guard) => return Some(guard),
+            Err(()) if patient && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(()) => return None,
+        }
+    }
 }
 
 /// 无界面常驻模式：Ctrl+C 优雅退出。
@@ -51,9 +73,11 @@ fn run_headless(loaded: LoadedConfig) {
 
 /// 桌面模式：加载中文字体与主题后进入 GUI。
 fn run_gui(loaded: LoadedConfig, dark: bool, minimized: bool) -> eframe::Result<()> {
+    let win = ui::window_state::load();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 700.0])
+            .with_inner_size([win.w, win.h])
+            .with_maximized(win.maximized)
             .with_min_inner_size([480.0, 560.0])
             .with_icon(eframe::egui::IconData {
                 width: 32,

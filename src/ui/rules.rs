@@ -91,6 +91,7 @@ impl App {
         let mut move_down = false;
         let mut delete = false;
         let mut toggled = false;
+        let mut test = false;
 
         card(ui, &p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
@@ -154,6 +155,21 @@ impl App {
                     if icon_button(ui, "改", "编辑规则", Tone::Neutral, self.dark).clicked() {
                         begin = true;
                     }
+                    // 单条测试仅在引擎运行时可用：按该规则的实际出站路径建连
+                    let (can_test, dark) = (self.engine.is_running(), self.dark);
+                    ui.add_enabled_ui(can_test, |ui| {
+                        if icon_button(
+                            ui,
+                            "测",
+                            "测试连通性：按规则出站路径建连，结果写日志并回显本卡片",
+                            Tone::Neutral,
+                            dark,
+                        )
+                        .clicked()
+                        {
+                            test = true;
+                        }
+                    });
                     let mut on = rule.enabled;
                     if toggle_switch(ui, &mut on, self.dark).changed() {
                         toggled = true;
@@ -185,6 +201,9 @@ impl App {
                 if let Some(used) = &rt.last_used {
                     detail.push_str(&format!(" · 最近 {used}"));
                 }
+                if let Some(t) = &rt.last_test {
+                    detail.push_str(&format!(" · 测试 {t}"));
+                }
             }
             ui.label(
                 egui::RichText::new(detail.clone())
@@ -214,6 +233,9 @@ impl App {
         }
         if toggled {
             self.toggle_rule(i);
+        }
+        if test {
+            self.engine.test_rule(i);
         }
     }
 

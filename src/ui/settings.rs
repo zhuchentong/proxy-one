@@ -54,6 +54,11 @@ impl App {
                 {
                     self.dirty = true;
                 }
+                ui.label(
+                    egui::RichText::new("格式 host:port；无效地址会在保存时被拦下")
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                );
             });
             ui.add_space(SPACE_SM);
             ui.horizontal(|ui| {

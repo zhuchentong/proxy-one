@@ -16,6 +16,7 @@ mod health;
 mod http;
 mod rates;
 mod router;
+mod ruletest;
 mod server;
 mod socks5;
 mod state;

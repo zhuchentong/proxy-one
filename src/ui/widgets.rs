@@ -623,6 +623,27 @@ pub(crate) fn text_input(
     )
 }
 
+/// 密码输入框：字符以 ● 遮蔽，其余样式与 [`text_input`] 一致。
+pub(crate) fn text_input_secret(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    width: f32,
+    hint: &str,
+) -> egui::Response {
+    let w = if width > 0.0 {
+        width
+    } else {
+        ui.available_width()
+    };
+    ui.add_sized(
+        [w, CTRL_MD],
+        egui::TextEdit::singleline(value)
+            .desired_width(w)
+            .hint_text(hint)
+            .password(true),
+    )
+}
+
 /// 数值输入框：统一高度。
 pub(crate) fn number_input<T: egui::emath::Numeric>(
     ui: &mut egui::Ui,

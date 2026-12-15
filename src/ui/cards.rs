@@ -5,11 +5,12 @@ use eframe::egui;
 use super::App;
 use super::stats::samples;
 use super::theme::{
-    SPACE_MD, SPACE_SM, SPACE_XS, SZ_CAPTION, SZ_NUM, SZ_SECTION, SZ_SMALL, Tone, palette,
+    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_NUM, SZ_SECTION, SZ_SMALL, Tone,
+    palette,
 };
 use super::widgets::{
     ButtonVariant, CardVariant, badge, banner, card, icon_button, latency_color, phase_indicator,
-    select_input, status_glyph, styled_button, styled_button_sm, text_input,
+    select_input, status_glyph, styled_button, styled_button_sm, text_input, text_input_secret,
 };
 use crate::config::{self, UpstreamConfig, UpstreamKind};
 use crate::engine::{HealthStatus, Phase, Snapshot};
@@ -124,6 +125,10 @@ impl App {
         super::widgets::section_header(ui, self.dark, &title, None, |ui| {
             if styled_button_sm(ui, "＋ 添加", ButtonVariant::Tertiary, self.dark).clicked() {
                 self.show_add = !self.show_add;
+                if self.show_add {
+                    self.new_user.clear();
+                    self.new_pass.clear();
+                }
             }
             if styled_button_sm(ui, "测试全部", ButtonVariant::Tertiary, self.dark)
                 .on_hover_text("并发测试所有上游连通性")
@@ -200,6 +205,32 @@ impl App {
                             },
                         );
                     });
+                });
+                ui.add_space(SPACE_XXS);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("凭据")
+                            .size(SZ_SMALL)
+                            .color(p.text_muted),
+                    );
+                    text_input(
+                        ui,
+                        edit.draft_mut().username.get_or_insert_default(),
+                        110.0,
+                        "用户名（可选）",
+                        false,
+                    );
+                    text_input_secret(
+                        ui,
+                        edit.draft_mut().password.get_or_insert_default(),
+                        110.0,
+                        "密码（可选）",
+                    );
+                    ui.label(
+                        egui::RichText::new("留空即不使用，保存后生效")
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
+                    );
                 });
             } else {
                 let pri = self.cfg.upstreams[i].priority;
@@ -359,6 +390,21 @@ impl App {
             ui.add_space(SPACE_XS);
             ui.horizontal(|ui| {
                 ui.label(
+                    egui::RichText::new("凭据")
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
+                );
+                text_input(ui, &mut self.new_user, 110.0, "用户名（可选）", false);
+                text_input_secret(ui, &mut self.new_pass, 110.0, "密码（可选）");
+                ui.label(
+                    egui::RichText::new("留空即不使用")
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                );
+            });
+            ui.add_space(SPACE_XS);
+            ui.horizontal(|ui| {
+                ui.label(
                     egui::RichText::new("类型")
                         .size(SZ_SMALL)
                         .color(p.text_muted),
@@ -446,7 +492,9 @@ impl App {
     /// 确认编辑：草稿写回配置并标记未保存；行号失效时静默丢弃。
     pub(crate) fn confirm_row_edit(&mut self) {
         if let Some(e) = self.row_edit.take() {
-            let (i, draft) = e.confirm();
+            let (i, mut draft) = e.confirm();
+            normalize_creds(&mut draft.username);
+            normalize_creds(&mut draft.password);
             if let Some(slot) = self.cfg.upstreams.get_mut(i) {
                 *slot = draft;
                 self.dirty = true;
@@ -474,19 +522,30 @@ impl App {
         } else {
             self.cfg.upstreams.len() as i32 + 1
         };
+        let mut username = Some(std::mem::take(&mut self.new_user));
+        let mut password = Some(std::mem::take(&mut self.new_pass));
+        normalize_creds(&mut username);
+        normalize_creds(&mut password);
         self.cfg.upstreams.push(config::UpstreamConfig {
             name,
             addr,
             kind: self.new_kind,
             priority,
-            username: None,
-            password: None,
+            username,
+            password,
         });
         crate::ui::renumber_priorities(&mut self.cfg.upstreams);
         self.new_name.clear();
         self.new_addr.clear();
         self.show_add = false;
         self.dirty = true;
+    }
+}
+
+/// 空凭据归一为 `None`：写盘干净，语义与引擎侧「空串视为未配置」一致。
+fn normalize_creds(v: &mut Option<String>) {
+    if v.as_deref().is_none_or(str::is_empty) {
+        *v = None;
     }
 }
 
@@ -566,7 +625,7 @@ pub(crate) enum RowAction {
 #[cfg(test)]
 mod tests {
     use super::super::theme::Tone;
-    use super::{RowEdit, row_accent};
+    use super::{RowEdit, normalize_creds, row_accent};
     use crate::config::UpstreamConfig;
     use crate::engine::HealthStatus;
 
@@ -604,5 +663,20 @@ mod tests {
         assert_eq!(row_accent(None, false), Tone::Neutral);
         assert_eq!(row_accent(Some(HealthStatus::Up), true), Tone::Warning);
         assert_eq!(row_accent(Some(HealthStatus::Down), true), Tone::Warning);
+    }
+
+    #[test]
+    fn normalize_creds_turns_empty_into_none_and_keeps_values() {
+        let mut none: Option<String> = None;
+        normalize_creds(&mut none);
+        assert_eq!(none, None);
+
+        let mut empty = Some(String::new());
+        normalize_creds(&mut empty);
+        assert_eq!(empty, None);
+
+        let mut value = Some("user".into());
+        normalize_creds(&mut value);
+        assert_eq!(value.as_deref(), Some("user"));
     }
 }

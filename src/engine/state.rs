@@ -134,6 +134,8 @@ pub struct RuleRuntime {
     pub last_ip: Option<String>,
     /// 最近一次命中时刻（HH:MM:SS）。
     pub last_used: Option<String>,
+    /// 最近一次手动测试结果（✅/❌ 前缀 + 摘要）。
+    pub last_test: Option<String>,
 }
 
 /// 单个上游的累计流量计数器（无锁读写，按配置索引对齐）。
@@ -320,6 +322,14 @@ impl StateStore {
         let mut rules = self.rule_runtime.lock().unwrap();
         if let Some(r) = rules.get_mut(idx) {
             r.last_ip = Some(ip.to_string());
+        }
+    }
+
+    /// 记录单条规则的手动测试结果（✅/❌ 摘要，卡片回显）。
+    pub fn record_rule_test(&self, idx: usize, desc: String) {
+        let mut rules = self.rule_runtime.lock().unwrap();
+        if let Some(r) = rules.get_mut(idx) {
+            r.last_test = Some(desc);
         }
     }
 

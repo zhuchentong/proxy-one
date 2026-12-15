@@ -2969,6 +2969,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
+ "libc",
  "native-tls",
  "serde",
  "serde_json",

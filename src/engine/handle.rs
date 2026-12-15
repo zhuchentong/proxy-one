@@ -22,6 +22,7 @@ pub struct EngineHandle {
     worker: Option<Worker>,
     test_tx: Option<mpsc::UnboundedSender<()>>,
     pool_tx: Option<mpsc::UnboundedSender<()>>,
+    rule_test_tx: Option<mpsc::UnboundedSender<usize>>,
 }
 
 impl EngineHandle {
@@ -31,6 +32,7 @@ impl EngineHandle {
             worker: None,
             test_tx: None,
             pool_tx: None,
+            rule_test_tx: None,
         }
     }
 
@@ -45,6 +47,13 @@ impl EngineHandle {
     pub fn test_all(&self) {
         if let Some(tx) = &self.test_tx {
             let _ = tx.send(());
+        }
+    }
+
+    /// 触发单条转发规则的连通性测试（引擎运行中才有效）。
+    pub fn test_rule(&self, idx: usize) {
+        if let Some(tx) = &self.rule_test_tx {
+            let _ = tx.send(idx);
         }
     }
 
@@ -101,6 +110,7 @@ impl EngineHandle {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (test_tx, test_rx) = mpsc::unbounded_channel();
         let (pool_tx, pool_rx) = mpsc::unbounded_channel();
+        let (rule_test_tx, rule_test_rx) = mpsc::unbounded_channel();
         let spawn_result = std::thread::Builder::new()
             .name("proxyone-engine".into())
             .spawn(move || {
@@ -115,7 +125,14 @@ impl EngineHandle {
                         return;
                     }
                 };
-                rt.block_on(engine_main(cfg, state, test_rx, pool_rx, stop_rx));
+                rt.block_on(engine_main(
+                    cfg,
+                    state,
+                    test_rx,
+                    pool_rx,
+                    rule_test_rx,
+                    stop_rx,
+                ));
                 rt.shutdown_timeout(Duration::from_secs(1));
                 let _ = done_tx.send(());
             });
@@ -124,6 +141,7 @@ impl EngineHandle {
                 self.worker = Some(Worker { stop_tx, done_rx });
                 self.test_tx = Some(test_tx);
                 self.pool_tx = Some(pool_tx);
+                self.rule_test_tx = Some(rule_test_tx);
             }
             Err(e) => {
                 self.state
@@ -136,6 +154,7 @@ impl EngineHandle {
     pub fn stop(&mut self) {
         self.test_tx = None;
         self.pool_tx = None;
+        self.rule_test_tx = None;
         if let Some(w) = self.worker.take() {
             let _ = w.stop_tx.send(true);
             let _ = w.done_rx.recv_timeout(Duration::from_secs(8));
@@ -148,6 +167,7 @@ async fn engine_main(
     state: Arc<StateStore>,
     test_rx: mpsc::UnboundedReceiver<()>,
     pool_rx: mpsc::UnboundedReceiver<()>,
+    rule_test_rx: mpsc::UnboundedReceiver<usize>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     state.set_phase(Phase::Starting, &cfg.general.listen, None);
@@ -194,6 +214,11 @@ async fn engine_main(
     ));
     let rates = tokio::spawn(super::rates::run(ctx.clone(), stop_rx.clone()));
     let cf = tokio::spawn(super::cf::run(ctx.pool.clone(), stop_rx.clone(), pool_rx));
+    let rule_test = tokio::spawn(super::ruletest::run(
+        ctx.clone(),
+        rule_test_rx,
+        stop_rx.clone(),
+    ));
     let _ = health_tx.send(()); // 启动即做一轮健康检查
 
     let _ = stop_rx.changed().await;
@@ -203,6 +228,7 @@ async fn engine_main(
     hlth.abort();
     rates.abort();
     cf.abort();
+    rule_test.abort();
     tokio::time::sleep(Duration::from_millis(150)).await;
     state.log(LogLevel::Info, "引擎已停止");
     state.set_phase(Phase::Stopped, &addr, None);

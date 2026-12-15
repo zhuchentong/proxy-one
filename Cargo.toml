@@ -21,8 +21,16 @@ toml = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinInet"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinInet",
+    "Win32_System_Threading",
+] }
 tray-icon = "0.25"
+
+# Linux 单实例锁（flock）。
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
 
 # Linux 需要 x11/wayland 窗口后端（winit 默认无后端时报 platform not supported）。
 # 渲染器实测必须用 wgpu：glow 在部分 NVIDIA/Windows 组合下整屏空白（2026-09 实测回退）。

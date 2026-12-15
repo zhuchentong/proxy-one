@@ -21,6 +21,13 @@ pub mod sysproxy;
 #[path = "sysproxy_linux.rs"]
 pub mod sysproxy;
 
+#[cfg(windows)]
+#[path = "instance_windows.rs"]
+pub mod instance;
+#[cfg(not(windows))]
+#[path = "instance_linux.rs"]
+pub mod instance;
+
 pub mod desktop;
 pub mod dirs;
 pub mod tray;
