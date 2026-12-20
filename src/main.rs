@@ -66,7 +66,17 @@ fn run_headless(loaded: LoadedConfig) {
     engine.start(cfg);
     let rt = tokio::runtime::Runtime::new().expect("创建 tokio runtime 失败");
     rt.block_on(async {
-        let _ = tokio::signal::ctrl_c().await;
+        // Ctrl+C 与 SIGTERM 等价退出（systemd/kill 默认发 TERM，此前只听 SIGINT
+        // 会导致 kill <pid> 时 TUN 路由走不到清理路径）
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = async {
+                let mut sig =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("SIGTERM handler");
+                sig.recv().await;
+            } => {},
+        }
     });
     engine.stop();
 }

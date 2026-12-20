@@ -24,22 +24,27 @@ pub struct TunEmbedSpec {
     pub ipv6_enabled: bool,
 }
 
-/// 进程是否具备创建 TUN 设备所需能力（`cap_net_admin`）。
+/// 进程是否具备创建 TUN 设备 / 打标出站所需能力（`cap_net_admin`）。
 ///
-/// 读取 `/proc/self/status` 的 CapEff 位 12；非 Linux 恒 false。
+/// 实测法：创建 UDP socket 尝试 `SO_MARK` setsockopt——`EPERM` 即缺能力。
+/// 比 CapEff 位解析可靠（直接验证内核行为）。
 pub fn has_cap_net_admin() -> bool {
     #[cfg(target_os = "linux")]
-    {
-        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
             return false;
-        };
-        for line in status.lines() {
-            if let Some(hex) = line.strip_prefix("CapEff:") {
-                let mask: u64 = hex.trim().parse().unwrap_or(0);
-                return mask & (1 << 12) != 0;
-            }
         }
-        false
+        let mark: libc::c_uint = 666;
+        let rc = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        );
+        libc::close(fd);
+        rc == 0
     }
     #[cfg(not(target_os = "linux"))]
     false

@@ -16,6 +16,8 @@ pub struct TunRouteSpec {
     pub bypass_hosts: Vec<Ipv4Addr>,
     /// fwmark 规则优先级。
     pub prio: u32,
+    /// 网关所在 on-link 网段前缀长度（从 /proc/net/route 的 Mask 解析）。
+    pub onlink_prefix: u8,
 }
 
 impl TunRouteSpec {
@@ -25,10 +27,10 @@ impl TunRouteSpec {
     /// （P1 数据面仅 IPv4），IPv6、非法项与网段丢弃并记入告警。
     pub fn from_config(
         t: &crate::config::TunConfig,
-        default_route: Option<(Ipv4Addr, String)>,
+        default_route: Option<(Ipv4Addr, String, u8)>,
     ) -> (Option<Self>, Vec<String>) {
         let mut warnings = Vec::new();
-        let Some((gateway, dev)) = default_route else {
+        let Some((gateway, dev, onlink_prefix)) = default_route else {
             warnings.push("TUN 启用失败：未探测到 IPv4 默认路由".into());
             return (None, warnings);
         };
@@ -57,41 +59,68 @@ impl TunRouteSpec {
                 table: t.route_table,
                 bypass_hosts,
                 prio: RULE_PRIO,
+                onlink_prefix,
             }),
             warnings,
         )
     }
 }
 
-/// 从 `/proc/net/route` 文本提取 IPv4 默认路由 → (网关, 出口接口)。
-pub fn parse_proc_route(text: &str) -> Option<(Ipv4Addr, String)> {
+/// 从 `/proc/net/route` 文本提取 IPv4 默认路由与其出口的 on-link 前缀长度
+/// → (网关, 出口接口, 前缀长度)。
+///
+/// 默认路由行自身 Mask 恒为 0，前缀长度取**同接口**网段路由（Gateway=0）的
+/// Mask（如 192.168.10.0/23）；找不到网段行时回退 24。
+pub fn parse_proc_route(text: &str) -> Option<(Ipv4Addr, String, u8)> {
+    // 第一遍：找默认路由（gw + 出口接口）
+    let mut default_gw: Option<(Ipv4Addr, String)> = None;
     for line in text.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 {
+        if cols.len() < 8 || cols[1] != "00000000" || cols[2] == "00000000" {
             continue;
         }
-        if cols[1] != "00000000" || cols[2] == "00000000" {
-            continue;
+        match hex_to_ipv4(cols[2]) {
+            Some(gw) => default_gw = Some((gw, cols[0].to_string())),
+            None => continue,
         }
-        let gw = hex_to_ipv4(cols[2])?;
-        return Some((gw, cols[0].to_string()));
+        break;
     }
-    None
+    let dev = default_gw.as_ref().map(|(_, d)| d.clone())?;
+    // 第二遍：同接口的 on-link 网段行 → 前缀长度（默认回退 24）
+    let mut onlink_plen: u8 = 24;
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 || cols[0] != dev || cols[2] != "00000000" || cols[1] == "00000000" {
+            continue;
+        }
+        if let Some(m) = hex_to_ipv4(cols[7]) {
+            let plen = u32::from(m).count_ones() as u8;
+            if plen > 0 && plen < 32 {
+                onlink_plen = plen;
+                break;
+            }
+        }
+    }
+    let (gw, _) = default_gw.unwrap();
+    Some((gw, dev, onlink_plen))
 }
 
-/// `/proc/net/route` 的 32 位字段为 8 位十六进制，两两切分即 IP 字节。
+/// `/proc/net/route` 的 32 位字段为小端序 8 位十六进制（如网关
+/// `010AA8C0` = 192.168.10.1），两两切分后**反转字节序**即 IP 字节。
 fn hex_to_ipv4(hex: &str) -> Option<Ipv4Addr> {
     if hex.len() != 8 {
         return None;
     }
-    let b = (0..4)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
-        .collect::<Option<Vec<_>>>()?;
-    Some(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
+    let mut b = [0u8; 4];
+    for (i, item) in b.iter_mut().enumerate() {
+        *item = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    b.reverse();
+    Some(Ipv4Addr::from(b))
 }
 
 /// 本机 IPv4 默认路由探测（/proc/net/route，无权限要求）。
-pub fn detect_default() -> Option<(Ipv4Addr, String)> {
+pub fn detect_default() -> Option<(Ipv4Addr, String, u8)> {
     parse_proc_route(&std::fs::read_to_string("/proc/net/route").ok()?)
 }
 
@@ -104,18 +133,22 @@ mod tests {
     fn parse_proc_route_extracts_default() {
         let text = concat!(
             "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
-            "enp3s0\t00000000\tC0A80A01\t0003\t0\t0\t100\t00000000\t0\t0\t0\n",
-            "enp3s0\tC0A80A00\t00000000\t0001\t0\t0\t100\tFFF8FE00\t0\t0\t0\n",
-            "wg0\t0A420000\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+            "enp3s0\t00000000\t010AA8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n",
+            "enp3s0\t000AA8C0\t00000000\t0001\t0\t0\t100\t00FEFFFF\t0\t0\t0\n",
+            "wg0\t0000420A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
         );
-        let (gw, dev) = parse_proc_route(text).unwrap();
+        let (gw, dev, plen) = parse_proc_route(text).unwrap();
         assert_eq!(gw, Ipv4Addr::new(192, 168, 10, 1));
         assert_eq!(dev, "enp3s0");
+        assert_eq!(plen, 23); // FFFFFE00
     }
 
     #[test]
     fn parse_proc_route_none_without_default() {
-        let text = "Iface\tDestination\tGateway\tFlags\nwg0\t0A420000\t00000000\t0001\n";
+        let text = concat!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n",
+            "wg0\t0A420000\t00000000\t0001\t0\t0\t0\t00FFFFFF\n",
+        );
         assert!(parse_proc_route(text).is_none());
     }
 
@@ -130,10 +163,13 @@ mod tests {
             "10.0.0.0/8".into(),
             "39.107.90.188/32".into(),
         ];
-        let (spec, warnings) =
-            TunRouteSpec::from_config(&t, Some((Ipv4Addr::new(192, 168, 10, 1), "enp3s0".into())));
+        let (spec, warnings) = TunRouteSpec::from_config(
+            &t,
+            Some((Ipv4Addr::new(192, 168, 10, 1), "enp3s0".into(), 23)),
+        );
         let spec = spec.unwrap();
         assert_eq!(spec.gateway, Ipv4Addr::new(192, 168, 10, 1));
+        assert_eq!(spec.onlink_prefix, 23);
         assert_eq!(spec.dev, "enp3s0");
         assert_eq!(spec.bypass_hosts, vec![Ipv4Addr::new(39, 107, 90, 188)]);
         // IPv6 / 非法 / 网段各 1 条告警；重复地址去重不告警

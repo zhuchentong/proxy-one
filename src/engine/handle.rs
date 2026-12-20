@@ -310,8 +310,14 @@ async fn tun_setup(
     for w in warns {
         state.log(LogLevel::Warn, w);
     }
-    tun_routes::apply(&spec).await?;
+    // 顺序关键：① 打标 + fwmark 规则/旁路表（pre，不依赖设备）→ ② 启动数据面
+    // （创建 TUN 设备）→ ③ 拆分路由（post，设备就绪后安装）。pre 先行消除豁免
+    // 空窗：数据面一旦产生流量，本地打标流量立即走旁路表，无循环窗口。
     super::egress::set_egress_mark(t.fwmark);
+    if let Err(e) = tun_routes::pre_apply(&spec).await {
+        super::egress::set_egress_mark(0);
+        return Err(e);
+    }
     let logger: Arc<dyn Fn(&str) + Send + Sync> = {
         let s = state.clone();
         Arc::new(move |m: &str| s.log(LogLevel::Info, m.to_string()))
@@ -332,6 +338,13 @@ async fn tun_setup(
             return Err(e);
         }
     };
+    if let Err(e) = tun_routes::post_apply(&spec).await {
+        super::egress::set_egress_mark(0);
+        let _ = tun_embed::stop(handle, 0).await;
+        // post 可能已部分安装（如拆分路由），必须全量 revert
+        let _ = tun_routes::revert(&spec).await;
+        return Err(e);
+    }
     Ok((handle, spec))
 }
 
