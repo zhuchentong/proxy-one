@@ -38,6 +38,9 @@ pub mod tun_routes;
 #[path = "tun_routes_stub.rs"]
 pub mod tun_routes;
 
+/// tun2proxy 数据面嵌入（TUN 模式转发内核）。
+pub mod tun_embed;
+
 pub mod desktop;
 pub mod dirs;
 pub mod tray;

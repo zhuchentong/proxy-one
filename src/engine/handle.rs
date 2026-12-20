@@ -7,6 +7,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::Config;
+use crate::platform::tun_routes_spec as platform_tun_spec;
 
 use super::health;
 use super::server;
@@ -181,8 +182,7 @@ async fn engine_main(
             state.set_phase(Phase::BindFailed, &cfg.general.listen, Some(format!("{e}")));
             return;
         }
-    };
-    let addr = listener
+    };    let addr = listener
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| cfg.general.listen.clone());
@@ -221,9 +221,59 @@ async fn engine_main(
     ));
     let _ = health_tx.send(()); // 启动即做一轮健康检查
 
+    // ---- TUN 模式：数据面 + 路由 + 出站打标（失败降级为纯代理模式） ----
+    let mut tun: Option<(crate::platform::tun_embed::TunEmbedHandle, platform_tun_spec::TunRouteSpec)> =
+        None;
+    if cfg.tun.enabled {
+        if cfg.general.sysproxy {
+            state.log(
+                LogLevel::Warn,
+                "TUN 与系统代理（sysproxy）同时启用：TUN 已接管全机流量，建议关闭系统代理以避免链路叠加",
+            );
+        }
+        if !crate::platform::tun_embed::has_cap_net_admin() {
+            state.log(
+                LogLevel::Warn,
+                "缺少 cap_net_admin（setcap cap_net_admin+ep <可执行文件>），TUN 可能启动失败",
+            );
+        }
+        match tun_setup(&cfg, &state).await {
+            Ok(pair) => {
+                state.log(
+                    LogLevel::Ok,
+                    format!(
+                        "🌐 TUN 已启用：设备 {}，旁路 fwmark {} → 表 {}，fake-IP {}",
+                        pair.1.tun_name, pair.1.fwmark, pair.1.table, cfg.tun.fake_ip_pool
+                    ),
+                );
+                tun = Some(pair);
+            }
+            Err(e) => {
+                state.log(
+                    LogLevel::Error,
+                    format!("TUN 启用失败: {e}（入口继续提供代理服务）"),
+                );
+            }
+        }
+    }
+
     let _ = stop_rx.changed().await;
     state.log(LogLevel::Info, "收到停止命令，正在退出…");
     state.set_phase(Phase::Stopping, &addr, None);
+    // TUN teardown：cancel（含排水）→ 出站 mark 清零 → 路由逆序恢复。
+    // 顺序保证：cancel 后 mark 仍非零的窗口内，引擎直连流量打标走旁路表（安全）；
+    // mark 清零必须在路由 revert 之前完成，否则未打标流量会落进残留的拆分路由。
+    if let Some((h, spec)) = tun.take() {
+        if let Err(e) = crate::platform::tun_embed::stop(h, cfg.tun.drain_secs).await {
+            state.log(LogLevel::Warn, format!("TUN 数据面停止异常: {e}"));
+        }
+        super::egress::set_egress_mark(0);
+        if let Err(e) = crate::platform::tun_routes::revert(&spec).await {
+            state.log(LogLevel::Warn, format!("TUN 路由还原异常: {e}（可用 ip rule/route 手动核查）"));
+        } else {
+            state.log(LogLevel::Info, "TUN 已关闭：路由已还原，网络恢复直连");
+        }
+    }
     srv.abort();
     hlth.abort();
     rates.abort();
@@ -232,4 +282,70 @@ async fn engine_main(
     tokio::time::sleep(Duration::from_millis(150)).await;
     state.log(LogLevel::Info, "引擎已停止");
     state.set_phase(Phase::Stopped, &addr, None);
+}
+
+/// TUN 启用序列：探测默认路由 → 装路由 → 出站打标 → 启动数据面。
+///
+/// 任一步失败时回滚已完成步骤（打标清零 / 路由还原），保证不留下
+/// 「路由已拆分但数据面未启动」的半死状态。
+#[cfg(target_os = "linux")]
+async fn tun_setup(
+    cfg: &Config,
+    state: &Arc<StateStore>,
+) -> std::io::Result<(
+    crate::platform::tun_embed::TunEmbedHandle,
+    platform_tun_spec::TunRouteSpec,
+)> {
+    use crate::platform::{tun_embed, tun_routes};
+
+    let t = &cfg.tun;
+    let (spec_opt, warns) =
+        platform_tun_spec::TunRouteSpec::from_config(t, platform_tun_spec::detect_default());
+    let Some(spec) = spec_opt else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "未探测到 IPv4 默认路由",
+        ));
+    };
+    for w in warns {
+        state.log(LogLevel::Warn, w);
+    }
+    tun_routes::apply(&spec).await?;
+    super::egress::set_egress_mark(t.fwmark);
+    let logger: Arc<dyn Fn(&str) + Send + Sync> = {
+        let s = state.clone();
+        Arc::new(move |m: &str| s.log(LogLevel::Info, m.to_string()))
+    };
+    let embed_spec = tun_embed::TunEmbedSpec {
+        tun_name: spec.tun_name.clone(),
+        proxy_url: format!("socks5://{}", cfg.general.listen.trim_start_matches("http://")),
+        mtu: t.mtu,
+        fake_ip_pool: t.fake_ip_pool.clone(),
+        ipv6_enabled: t.ipv6_enabled,
+    };
+    let handle = match tun_embed::start(&embed_spec, logger).await {
+        Ok(h) => h,
+        Err(e) => {
+            // 数据面失败：回滚打标与路由，不留半死状态
+            super::egress::set_egress_mark(0);
+            let _ = tun_routes::revert(&spec).await;
+            return Err(e);
+        }
+    };
+    Ok((handle, spec))
+}
+
+/// 非 Linux 平台：TUN 数据面不存在，配置误开时给出明确告警。
+#[cfg(not(target_os = "linux"))]
+async fn tun_setup(
+    _cfg: &Config,
+    _state: &Arc<StateStore>,
+) -> std::io::Result<(
+    crate::platform::tun_embed::TunEmbedHandle,
+    platform_tun_spec::TunRouteSpec,
+)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "TUN 仅支持 Linux",
+    ))
 }
