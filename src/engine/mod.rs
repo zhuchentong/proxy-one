@@ -10,6 +10,7 @@
 
 mod b64;
 mod cf;
+mod egress;
 mod filelog;
 mod handle;
 mod health;

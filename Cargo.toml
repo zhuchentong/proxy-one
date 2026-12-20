@@ -9,6 +9,8 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# TunConfig 解析（fake_ip_pool/bypass_cidrs）；版本跟随 tproxy-config 传递依赖，避免双版本
+cidr = "0.3.2"
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts"] }
 egui_extras = { version = "0.36", features = ["svg"] }
 native-tls = "0.2"
@@ -40,7 +42,12 @@ libc = "0.2"
 # 菜单运行于 muda noop 后端：无 GTK 主循环，菜单项状态存于 muda 层。
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["x11", "wayland"] }
+futures = "0.3.34"
+log = "0.4.35"
+rtnetlink = "0.24.0"
+tproxy-config = "7.0.14"
 tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+tun2proxy = "0.8.8"
 
 # 体积优化：opt-level "z" + fat LTO 实测 13.6MB → 9.8MB（-28%）。
 # 刻意不用 panic = "abort"（可再省 ~0.7MB）：tokio 依赖 unwinding 把单条

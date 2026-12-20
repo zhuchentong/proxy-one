@@ -45,11 +45,13 @@ pub enum DialError {
 }
 
 /// 与上游建立 TCP 连接（带超时）。
+///
+/// TUN 激活时经 [`egress::connect_out`] 打标旁路 + 内部解析；否则直通 tokio。
 pub async fn connect_timeout(
     addr: &str,
     timeout: Duration,
 ) -> std::io::Result<tokio::net::TcpStream> {
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+    match tokio::time::timeout(timeout, super::egress::connect_out(addr, timeout)).await {
         Ok(r) => r,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,

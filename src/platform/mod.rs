@@ -28,6 +28,16 @@ pub mod instance;
 #[path = "instance_linux.rs"]
 pub mod instance;
 
+/// TUN 路由安装规格与默认路由探测（跨平台纯逻辑）。
+pub mod tun_routes_spec;
+/// TUN 路由管理：Linux rtnetlink 实现；其余平台 stub（TUN 数据面仅 Linux）。
+#[cfg(target_os = "linux")]
+#[path = "tun_routes_linux.rs"]
+pub mod tun_routes;
+#[cfg(not(target_os = "linux"))]
+#[path = "tun_routes_stub.rs"]
+pub mod tun_routes;
+
 pub mod desktop;
 pub mod dirs;
 pub mod tray;

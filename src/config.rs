@@ -431,6 +431,90 @@ fn d_budget_mb() -> u64 {
     15
 }
 
+/// TUN 模式配置（P1：仅 Linux）。
+///
+/// 设计约束（来自 tun-spike 验证结论）：
+/// - 默认关闭（`enabled = false`），开启需进程具备 `cap_net_admin`；
+/// - 与系统代理（sysproxy）互斥，接线层负责拒绝同时启用；
+/// - `route_table` 不得使用内核保留表 0/253/254/255；
+/// - `fwmark` 不得为 0（0 会把无标记流量也送进旁路表，形成路由黑洞）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunConfig {
+    /// TUN 总开关：默认关闭。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    /// TUN 设备名（Linux 接口名上限 15 字节，sanitize 收敛）。
+    #[serde(default = "d_tun_name")]
+    pub tun_name: String,
+    /// TUN MTU。
+    #[serde(default = "d_tun_mtu")]
+    pub mtu: u16,
+    /// virtual DNS 的 fake-IP 池（CIDR）。
+    #[serde(default = "d_tun_pool")]
+    pub fake_ip_pool: String,
+    /// IPv6 数据面（拆分 v6 默认路由 + AAAA 应答）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ipv6_enabled: bool,
+    /// 本地进程旁路标记：出站 socket 打此 mark 后经 `route_table` 走原默认路由。
+    #[serde(default = "d_tun_fwmark")]
+    pub fwmark: u32,
+    /// 旁路路由表号（克隆原默认路由）。
+    #[serde(default = "d_tun_table")]
+    pub route_table: u32,
+    /// 需要旁路 TUN 的目标 CIDR（如 WireGuard endpoint、局域网外主机），
+    /// 以更具体的 host 路由指向原网关。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_cidrs: Vec<String>,
+    /// TUN 关闭/退出时的连接排水窗口（秒）。
+    #[serde(default = "d_tun_drain")]
+    pub drain_secs: u64,
+}
+
+impl Default for TunConfig {
+    fn default() -> Self {
+        TunConfig {
+            enabled: false,
+            tun_name: d_tun_name(),
+            mtu: d_tun_mtu(),
+            fake_ip_pool: d_tun_pool(),
+            ipv6_enabled: false,
+            fwmark: d_tun_fwmark(),
+            route_table: d_tun_table(),
+            bypass_cidrs: Vec::new(),
+            drain_secs: d_tun_drain(),
+        }
+    }
+}
+
+fn d_tun_name() -> String {
+    "proxyone".into()
+}
+
+fn d_tun_mtu() -> u16 {
+    1500
+}
+
+fn d_tun_pool() -> String {
+    "198.18.0.0/15".into()
+}
+
+fn d_tun_fwmark() -> u32 {
+    666
+}
+
+fn d_tun_table() -> u32 {
+    100
+}
+
+fn d_tun_drain() -> u64 {
+    3
+}
+
+fn tun_is_default(t: &TunConfig) -> bool {
+    *t == TunConfig::default()
+}
+
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -447,6 +531,9 @@ pub struct Config {
     /// CF 优选池参数；全默认时整个段不落盘。
     #[serde(default, skip_serializing_if = "pool_is_default")]
     pub cf_pool: CfPool,
+    /// TUN 模式参数；全默认（enabled=false）时整个段不落盘。
+    #[serde(default, skip_serializing_if = "tun_is_default")]
+    pub tun: TunConfig,
 }
 
 impl Default for Config {
@@ -458,6 +545,7 @@ impl Default for Config {
             upstreams: default_upstreams(),
             routes: Vec::new(),
             cf_pool: CfPool::default(),
+            tun: TunConfig::default(),
         }
     }
 }
@@ -567,6 +655,46 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
         .take()
         .map(|u| u.trim().to_string())
         .filter(|u| u.starts_with("https://") && u.len() > "https://".len());
+
+    let t = &mut cfg.tun;
+    t.tun_name = t.tun_name.trim().to_string();
+    if t.tun_name.is_empty() || t.tun_name.len() > 15 {
+        warnings.push("TUN 设备名非法（空或超过 15 字节），已回退 proxyone".into());
+        t.tun_name = d_tun_name();
+    }
+    t.mtu = t.mtu.clamp(576, 9000);
+    if t.fwmark == 0 {
+        warnings.push("TUN fwmark 不能为 0（会把无标记流量送进旁路表），已回退 666".into());
+        t.fwmark = d_tun_fwmark();
+    }
+    if matches!(t.route_table, 0 | 253 | 254 | 255) {
+        warnings.push(format!(
+            "TUN route_table {} 为内核保留表，已回退 100",
+            t.route_table
+        ));
+        t.route_table = d_tun_table();
+    }
+    if t.fake_ip_pool.parse::<cidr::Ipv4Cidr>().is_err() {
+        warnings.push(format!(
+            "TUN fake_ip_pool 非法（{}），已回退 198.18.0.0/15",
+            t.fake_ip_pool
+        ));
+        t.fake_ip_pool = d_tun_pool();
+    }
+    let mut kept_cidrs = Vec::new();
+    for raw in t.bypass_cidrs.drain(..) {
+        let s = raw.trim().to_string();
+        if s.parse::<cidr::AnyIpCidr>().is_err() {
+            warnings.push(format!("TUN bypass_cidr 非法（{s}），已丢弃"));
+            continue;
+        }
+        if !kept_cidrs.contains(&s) {
+            kept_cidrs.push(s);
+        }
+    }
+    t.bypass_cidrs = kept_cidrs;
+    t.drain_secs = t.drain_secs.clamp(0, 60);
+
     warnings
 }
 
@@ -920,6 +1048,77 @@ mod tests {
     fn theme_defaults_to_dark_for_old_configs() {
         let parsed: Config = toml::from_str("[general]\nlisten = \"127.0.0.1:1\"\n").unwrap();
         assert_ne!(parsed.general.theme, "light");
+    }
+
+    #[test]
+    fn tun_defaults_to_disabled_and_omitted_from_toml() {
+        let cfg = Config::default();
+        assert!(!cfg.tun.enabled);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("[tun]"), "全默认时 [tun] 段不应落盘");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn tun_section_roundtrips_when_enabled() {
+        let text = concat!(
+            "[tun]\n",
+            "enabled = true\n",
+            "tun_name = \"proxyone-tun\"\n",
+            "mtu = 1400\n",
+            "fake_ip_pool = \"198.18.0.0/15\"\n",
+            "fwmark = 777\n",
+            "route_table = 101\n",
+            "bypass_cidrs = [\"39.107.90.188/32\"]\n",
+            "drain_secs = 5\n",
+        );
+        let parsed: Config = toml::from_str(text).unwrap();
+        assert!(parsed.tun.enabled);
+        assert_eq!(parsed.tun.tun_name, "proxyone-tun");
+        assert_eq!(parsed.tun.mtu, 1400);
+        assert_eq!(parsed.tun.fwmark, 777);
+        assert_eq!(parsed.tun.route_table, 101);
+        assert_eq!(parsed.tun.bypass_cidrs, vec!["39.107.90.188/32"]);
+        assert_eq!(parsed.tun.drain_secs, 5);
+        let round = toml::to_string_pretty(&parsed).unwrap();
+        assert!(round.contains("[tun]"));
+        let re: Config = toml::from_str(&round).unwrap();
+        assert_eq!(re, parsed);
+    }
+
+    #[test]
+    fn tun_sanitize_constrains_values() {
+        let mut cfg = Config::default();
+        cfg.tun.enabled = true;
+        cfg.tun.tun_name = "  ".into();
+        cfg.tun.mtu = 10;
+        cfg.tun.fwmark = 0;
+        cfg.tun.route_table = 254;
+        cfg.tun.fake_ip_pool = "not-a-cidr".into();
+        cfg.tun.bypass_cidrs = vec!["10.0.0.0/8".into(), "bogus".into(), "10.0.0.0/8".into()];
+        cfg.tun.drain_secs = 999;
+        let warnings = sanitize(&mut cfg);
+        assert_eq!(cfg.tun.tun_name, "proxyone");
+        assert_eq!(cfg.tun.mtu, 576);
+        assert_eq!(cfg.tun.fwmark, 666);
+        assert_eq!(cfg.tun.route_table, 100);
+        assert_eq!(cfg.tun.fake_ip_pool, "198.18.0.0/15");
+        assert_eq!(cfg.tun.bypass_cidrs, vec!["10.0.0.0/8"]);
+        assert_eq!(cfg.tun.drain_secs, 60);
+        assert!(warnings.iter().any(|w| w.contains("设备名非法")));
+        assert!(warnings.iter().any(|w| w.contains("fwmark")));
+        assert!(warnings.iter().any(|w| w.contains("保留表")));
+        assert!(warnings.iter().any(|w| w.contains("fake_ip_pool")));
+        assert!(warnings.iter().any(|w| w.contains("bypass_cidr 非法")));
+    }
+
+    #[test]
+    fn old_configs_without_tun_section_still_parse() {
+        let parsed: Config = toml::from_str("[general]\nlisten = \"127.0.0.1:9000\"\n").unwrap();
+        assert!(!parsed.tun.enabled);
+        assert_eq!(parsed.tun.tun_name, "proxyone");
+        assert_eq!(parsed.general.listen, "127.0.0.1:9000");
     }
 
     #[test]
