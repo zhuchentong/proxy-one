@@ -30,6 +30,8 @@ pub mod instance;
 
 /// TUN 路由安装规格与默认路由探测（跨平台纯逻辑）。
 pub mod tun_routes_spec;
+/// TUN 启用前置检查：与其他 TUN / VPN 的冲突判定（跨平台纯逻辑）。
+pub mod tun_conflict;
 /// TUN 路由管理：Linux rtnetlink 实现；其余平台 stub（TUN 数据面仅 Linux）。
 #[cfg(target_os = "linux")]
 #[path = "tun_routes_linux.rs"]

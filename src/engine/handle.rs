@@ -221,9 +221,11 @@ async fn engine_main(
     ));
     let _ = health_tx.send(()); // 启动即做一轮健康检查
 
-    // ---- TUN 模式：数据面 + 路由 + 出站打标（失败降级为纯代理模式） ----
-    let mut tun: Option<(crate::platform::tun_embed::TunEmbedHandle, platform_tun_spec::TunRouteSpec)> =
-        None;
+    // ---- TUN 模式：前置检查 → 数据面 + 路由 + 出站打标（失败降级为纯代理模式） ----
+    let mut tun: Option<(
+        crate::platform::tun_embed::TunEmbedHandle,
+        platform_tun_spec::TunRouteSpec,
+    )> = None;
     if cfg.tun.enabled {
         if cfg.general.sysproxy {
             state.log(
@@ -237,22 +239,49 @@ async fn engine_main(
                 "缺少 cap_net_admin（setcap cap_net_admin+ep <可执行文件>），TUN 可能启动失败",
             );
         }
-        match tun_setup(&cfg, &state).await {
-            Ok(pair) => {
-                state.log(
-                    LogLevel::Ok,
-                    format!(
-                        "🌐 TUN 已启用：设备 {}，旁路 fwmark {} → 表 {}，fake-IP {}",
-                        pair.1.tun_name, pair.1.fwmark, pair.1.table, cfg.tun.fake_ip_pool
-                    ),
-                );
-                tun = Some(pair);
-            }
-            Err(e) => {
-                state.log(
-                    LogLevel::Error,
-                    format!("TUN 启用失败: {e}（入口继续提供代理服务）"),
-                );
+        // 前置检查先行：其他 TUN / VPN 已接管默认流量，或无法确认时，一律不装路由
+        match crate::platform::tun_routes::preflight(&cfg.tun).await {
+            Ok(v) if !v.is_clear() => state.log(
+                LogLevel::Warn,
+                format!(
+                    "⛔ TUN 未启用：检测到其他 TUN/VPN 正在接管流量（{}），为避免路由相互覆盖已拒绝启用。关闭它们后重启引擎即可；当前以普通代理模式运行",
+                    v.conflicts.join("；")
+                ),
+            ),
+            Err(e) => state.log(
+                LogLevel::Warn,
+                format!(
+                    "TUN 未启用：前置检查无法完成（{e}），不能确认与其他 TUN/VPN 不冲突，已跳过；当前以普通代理模式运行"
+                ),
+            ),
+            Ok(v) => {
+                if !v.coexisting.is_empty() {
+                    state.log(
+                        LogLevel::Info,
+                        format!(
+                            "TUN 前置检查通过：{} 未接管默认流量，可共存",
+                            v.coexisting.join("、")
+                        ),
+                    );
+                }
+                match tun_setup(&cfg, &state).await {
+                    Ok(pair) => {
+                        state.log(
+                            LogLevel::Ok,
+                            format!(
+                                "🌐 TUN 已启用：设备 {}，旁路 fwmark {} → 表 {}，fake-IP {}",
+                                pair.1.tun_name, pair.1.fwmark, pair.1.table, cfg.tun.fake_ip_pool
+                            ),
+                        );
+                        tun = Some(pair);
+                    }
+                    Err(e) => {
+                        state.log(
+                            LogLevel::Error,
+                            format!("TUN 启用失败: {e}（入口继续提供代理服务）"),
+                        );
+                    }
+                }
             }
         }
     }
