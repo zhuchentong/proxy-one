@@ -30,6 +30,10 @@ impl App {
             self.general_card(ui, &p);
             ui.add_space(SPACE_MD);
             self.health_card(ui, &p);
+            if crate::platform::tun_auth::supported() {
+                ui.add_space(SPACE_MD);
+                self.tun_card(ui, &p);
+            }
             ui.add_space(SPACE_MD);
             self.about_card(ui, &p);
             ui.add_space(SPACE_MD);
@@ -193,6 +197,68 @@ impl App {
                     self.dirty = true;
                 }
             });
+        });
+    }
+
+    fn tun_card(&mut self, ui: &mut egui::Ui, p: &super::theme::Palette) {
+        card(ui, p, CardVariant::Default, |ui| {
+            ui.set_min_width(ui.available_width());
+            section_header(ui, self.dark, "TUN 权限", None, |_| {});
+            ui.add_space(SPACE_SM);
+            if self.tun_cap {
+                ui.label(
+                    egui::RichText::new("当前进程已具备 cap_net_admin，可启用 TUN 模式")
+                        .size(SZ_SMALL)
+                        .color(p.tone(Tone::Success).fg),
+                );
+            } else if self.tun_cap_disk {
+                ui.label(
+                    egui::RichText::new("已授予 cap_net_admin，重启 proxyone 后生效")
+                        .size(SZ_SMALL)
+                        .color(p.tone(Tone::Warning).fg),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("尚未授予 cap_net_admin，TUN 模式不可用")
+                        .size(SZ_SMALL)
+                        .color(p.tone(Tone::Warning).fg),
+                );
+                ui.add_space(SPACE_XS);
+                if styled_button_sm(ui, "授权 TUN 权限", ButtonVariant::Primary, self.dark)
+                    .clicked()
+                {
+                    match crate::platform::tun_auth::grant_tun_cap() {
+                        Ok(()) => {
+                            self.tun_cap_disk = crate::platform::tun_auth::binary_has_tun_cap();
+                            self.tun_cap = crate::platform::tun_embed::has_cap_net_admin();
+                            self.notify((
+                                "已授予 cap_net_admin，重启 proxyone 后生效".into(),
+                                p.tone(Tone::Success).fg,
+                            ));
+                        }
+                        Err(e) => {
+                            self.notify((format!("授权失败: {e}"), p.tone(Tone::Danger).fg));
+                        }
+                    }
+                }
+                ui.add_space(SPACE_XS);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "手动授权命令: {}",
+                        crate::platform::tun_auth::grant_hint()
+                    ))
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+                );
+            }
+            ui.add_space(SPACE_XS);
+            ui.label(
+                egui::RichText::new(
+                    "TUN 需要可执行文件带 cap_net_admin；自动更新会替换可执行文件，更新后需重新授权（或在重启后回此页点击授权）",
+                )
+                .size(SZ_CAPTION)
+                .color(p.text_muted),
+            );
         });
     }
 

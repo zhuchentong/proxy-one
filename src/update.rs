@@ -250,7 +250,16 @@ pub(crate) fn install() -> Result<()> {
     {
         // Linux 允许对运行中的二进制做 rename 原子替换（旧 inode 由运行中的
         // 进程保活），无需改名舞步。
+        // 自动更新会换成没有 filecap 的新文件：原先有 cap_net_admin 时尝试非交互
+        // 重新授予（免密 sudo/root）；失败不阻断更新，新实例可在设置页内授权。
+        #[cfg(target_os = "linux")]
+        let had_tun_cap = crate::platform::tun_embed::has_cap_net_admin()
+            || crate::platform::tun_auth::binary_has_tun_cap();
         std::fs::rename(&new_path, &cur).with_context(|| format!("替换 {} 失败", cur.display()))?;
+        #[cfg(target_os = "linux")]
+        if had_tun_cap && let Err(e) = crate::platform::tun_auth::regrant_after_update() {
+            eprintln!("更新后重新授予 TUN 权限失败: {e}");
+        }
     }
     std::process::Command::new(&cur)
         .arg("--updated")

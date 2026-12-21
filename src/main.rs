@@ -13,6 +13,9 @@ mod util;
 use config::LoadedConfig;
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|a| a == "--check-tun-cap") {
+        std::process::exit(check_tun_cap());
+    }
     config::migrate_legacy_data_dir();
     let headless = std::env::args().any(|a| a == "--headless");
     let minimized = std::env::args().any(|a| a == "--minimized");
@@ -37,6 +40,30 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     run_gui(loaded, dark, minimized)
+}
+
+/// `--check-tun-cap`：检查当前二进制/进程是否具备 TUN 所需的 `cap_net_admin`。
+///
+/// 退出码 0=当前进程可用；1=未授权、需重启或平台不支持（供安装脚本/排障脚本判断）。
+fn check_tun_cap() -> i32 {
+    if !platform::tun_auth::supported() {
+        println!("TUN 模式仅支持 Linux，当前平台不可用");
+        return 1;
+    }
+    if platform::tun_embed::has_cap_net_admin() {
+        println!("cap_net_admin 已授权，可启用 TUN 模式");
+        0
+    } else if platform::tun_auth::binary_has_tun_cap() {
+        println!("可执行文件已带 cap_net_admin，但当前进程未生效：请重新启动 proxyone");
+        1
+    } else {
+        println!("未授权 cap_net_admin，TUN 模式不可用");
+        println!("授权命令: {}", platform::tun_auth::grant_hint());
+        println!(
+            "提示: 自动更新替换可执行文件后需要重新授权（也可在应用内「设置 → TUN 权限」授权）"
+        );
+        1
+    }
 }
 
 /// 获取单实例锁；`patient` 为 true 时旧进程尚未退出就轮询等待（更新交接）。
