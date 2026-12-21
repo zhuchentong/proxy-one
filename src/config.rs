@@ -433,7 +433,7 @@ fn d_budget_mb() -> u64 {
 
 /// TUN 模式配置（P1：仅 Linux）。
 ///
-/// 设计约束（来自 tun-spike 验证结论）：
+/// 设计约束（来自 TUN spike 验证结论）：
 /// - 默认关闭（`enabled = false`），开启需进程具备 `cap_net_admin`；
 /// - 与系统代理（sysproxy）互斥，接线层负责拒绝同时启用；
 /// - `route_table` 不得使用内核保留表 0/253/254/255；
@@ -513,7 +513,6 @@ fn d_tun_drain() -> u64 {
 fn tun_is_default(t: &TunConfig) -> bool {
     *t == TunConfig::default()
 }
-
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {

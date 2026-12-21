@@ -53,7 +53,7 @@ fn acquire_instance(patient: bool) -> Option<platform::instance::InstanceGuard> 
     }
 }
 
-/// 无界面常驻模式：Ctrl+C 优雅退出。
+/// 无界面常驻模式：Ctrl+C / SIGTERM 优雅退出。
 fn run_headless(loaded: LoadedConfig) {
     for w in &loaded.warnings {
         eprintln!("[WARN] {w}");
@@ -65,9 +65,16 @@ fn run_headless(loaded: LoadedConfig) {
     let mut engine = engine::EngineHandle::new(&cfg);
     engine.start(cfg);
     let rt = tokio::runtime::Runtime::new().expect("创建 tokio runtime 失败");
-    rt.block_on(async {
-        // Ctrl+C 与 SIGTERM 等价退出（systemd/kill 默认发 TERM，此前只听 SIGINT
-        // 会导致 kill <pid> 时 TUN 路由走不到清理路径）
+    rt.block_on(wait_exit_signal());
+    engine.stop();
+}
+
+/// 等待退出信号：Ctrl+C 与 SIGTERM 等价（systemd/kill 默认发 TERM，此前只听
+/// SIGINT 会导致 `kill <pid>` 时 TUN 路由走不到清理路径）。
+/// SIGTERM 监听依赖 `tokio::signal::unix`，仅类 Unix 平台编译；其余平台只听 Ctrl+C。
+async fn wait_exit_signal() {
+    #[cfg(unix)]
+    {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {},
             _ = async {
@@ -77,8 +84,11 @@ fn run_headless(loaded: LoadedConfig) {
                 sig.recv().await;
             } => {},
         }
-    });
-    engine.stop();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// 桌面模式：加载中文字体与主题后进入 GUI。

@@ -182,7 +182,8 @@ async fn engine_main(
             state.set_phase(Phase::BindFailed, &cfg.general.listen, Some(format!("{e}")));
             return;
         }
-    };    let addr = listener
+    };
+    let addr = listener
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| cfg.general.listen.clone());
@@ -298,7 +299,10 @@ async fn engine_main(
         }
         super::egress::set_egress_mark(0);
         if let Err(e) = crate::platform::tun_routes::revert(&spec).await {
-            state.log(LogLevel::Warn, format!("TUN 路由还原异常: {e}（可用 ip rule/route 手动核查）"));
+            state.log(
+                LogLevel::Warn,
+                format!("TUN 路由还原异常: {e}（可用 ip rule/route 手动核查）"),
+            );
         } else {
             state.log(LogLevel::Info, "TUN 已关闭：路由已还原，网络恢复直连");
         }
@@ -353,7 +357,10 @@ async fn tun_setup(
     };
     let embed_spec = tun_embed::TunEmbedSpec {
         tun_name: spec.tun_name.clone(),
-        proxy_url: format!("socks5://{}", cfg.general.listen.trim_start_matches("http://")),
+        proxy_url: format!(
+            "socks5://{}",
+            cfg.general.listen.trim_start_matches("http://")
+        ),
         mtu: t.mtu,
         fake_ip_pool: t.fake_ip_pool.clone(),
         ipv6_enabled: t.ipv6_enabled,

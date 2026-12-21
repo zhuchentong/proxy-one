@@ -216,7 +216,7 @@ pub fn evaluate(s: &Snapshot, own: &OwnIdentity) -> Verdict {
 }
 
 fn is_kernel_table(table: u32) -> bool {
-    matches!(table, 255 | 254 | 253)
+    matches!(table, 253..=255)
 }
 
 /// 一条前缀覆盖的 IPv4 地址数。
