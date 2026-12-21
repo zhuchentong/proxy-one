@@ -655,6 +655,14 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
         .map(|u| u.trim().to_string())
         .filter(|u| u.starts_with("https://") && u.len() > "https://".len());
 
+    if cfg.tun.enabled && cfg.general.sysproxy {
+        cfg.general.sysproxy = false;
+        warnings.push(
+            "TUN 与系统代理（sysproxy）互斥，已关闭系统代理开关（TUN 接管全机流量时系统代理会链路叠加）"
+                .into(),
+        );
+    }
+
     let t = &mut cfg.tun;
     t.tun_name = t.tun_name.trim().to_string();
     if t.tun_name.is_empty() || t.tun_name.len() > 15 {
@@ -1110,6 +1118,17 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("保留表")));
         assert!(warnings.iter().any(|w| w.contains("fake_ip_pool")));
         assert!(warnings.iter().any(|w| w.contains("bypass_cidr 非法")));
+    }
+
+    #[test]
+    fn tun_and_sysproxy_are_mutually_exclusive() {
+        let mut cfg = Config::default();
+        cfg.general.sysproxy = true;
+        cfg.tun.enabled = true;
+        let warnings = sanitize(&mut cfg);
+        assert!(cfg.tun.enabled, "TUN 意图应保留");
+        assert!(!cfg.general.sysproxy, "系统代理应被关闭");
+        assert!(warnings.iter().any(|w| w.contains("互斥")));
     }
 
     #[test]

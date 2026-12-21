@@ -276,13 +276,12 @@ async fn engine_main(
     let mut tun: Option<TunRuntime> = None;
     // 看门狗的回滚请求（非空原因）；发送端由本函数持有，接收端不会因通道关闭而报错
     let (tun_abort_tx, mut tun_abort_rx) = watch::channel(String::new());
-    if cfg.tun.enabled {
-        if cfg.general.sysproxy {
-            state.log(
-                LogLevel::Warn,
-                "TUN 与系统代理（sysproxy）同时启用：TUN 已接管全机流量，建议关闭系统代理以避免链路叠加",
-            );
-        }
+    if cfg.tun.enabled && cfg.general.sysproxy {
+        state.log(
+            LogLevel::Warn,
+            "⛔ TUN 未启用：TUN 与系统代理（sysproxy）互斥（同时启用会造成链路叠加），请关闭系统代理后重启引擎；当前以普通代理模式运行",
+        );
+    } else if cfg.tun.enabled {
         // 前置检查先行：其他 TUN / VPN 已接管默认流量，或无法确认时，一律不装路由
         match crate::platform::tun_routes::preflight(&cfg.tun).await {
             Ok(v) if !v.is_clear() => state.log(
