@@ -8,6 +8,10 @@ pub fn binary_has_tun_cap() -> bool {
     false
 }
 
+pub fn file_has_tun_cap(_path: &std::path::Path) -> bool {
+    false
+}
+
 pub fn grant_hint() -> String {
     String::new()
 }
@@ -16,6 +20,6 @@ pub fn grant_tun_cap() -> Result<(), String> {
     Err("TUN 模式仅支持 Linux".to_string())
 }
 
-pub fn regrant_after_update() -> Result<(), String> {
+pub fn regrant_exe(_exe: &std::path::Path) -> Result<(), String> {
     Err("TUN 模式仅支持 Linux".to_string())
 }

@@ -226,6 +226,31 @@ fn write_new(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Linux/Unix 侧原子替换：rename 覆盖当前 exe；若旧 exe 带 TUN 权限，尽力在
+/// 替换后重新授予（filecap 属于文件 inode，新下载文件不带）。
+#[cfg(not(windows))]
+fn replace_exe(cur: &std::path::Path, new_path: &std::path::Path) -> Result<()> {
+    let had_tun_cap = {
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::tun_embed::has_cap_net_admin()
+                || crate::platform::tun_auth::file_has_tun_cap(cur)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    };
+    std::fs::rename(new_path, cur).with_context(|| format!("替换 {} 失败", cur.display()))?;
+    #[cfg(target_os = "linux")]
+    if had_tun_cap && let Err(e) = crate::platform::tun_auth::regrant_exe(cur) {
+        eprintln!("更新后重新授予 TUN 权限失败: {e}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = had_tun_cap;
+    Ok(())
+}
+
 /// 原子替换并分离启动新版本（新实例带 `--updated` 延迟启动，避开监听端口
 /// 交接竞态）。成功返回后调用方应尽快退出本进程。
 pub(crate) fn install() -> Result<()> {
@@ -249,17 +274,10 @@ pub(crate) fn install() -> Result<()> {
     #[cfg(not(windows))]
     {
         // Linux 允许对运行中的二进制做 rename 原子替换（旧 inode 由运行中的
-        // 进程保活），无需改名舞步。
-        // 自动更新会换成没有 filecap 的新文件：原先有 cap_net_admin 时尝试非交互
-        // 重新授予（免密 sudo/root）；失败不阻断更新，新实例可在设置页内授权。
-        #[cfg(target_os = "linux")]
-        let had_tun_cap = crate::platform::tun_embed::has_cap_net_admin()
-            || crate::platform::tun_auth::binary_has_tun_cap();
-        std::fs::rename(&new_path, &cur).with_context(|| format!("替换 {} 失败", cur.display()))?;
-        #[cfg(target_os = "linux")]
-        if had_tun_cap && let Err(e) = crate::platform::tun_auth::regrant_after_update() {
-            eprintln!("更新后重新授予 TUN 权限失败: {e}");
-        }
+        // 进程保活），无需改名舞步；自动更新会换成没有 filecap 的新文件，
+        // 原先有 cap_net_admin 时尝试非交互重新授予（失败不阻断更新，
+        // 新实例可在设置页内授权）。
+        replace_exe(&cur, &new_path)?;
     }
     std::process::Command::new(&cur)
         .arg("--updated")
@@ -384,6 +402,37 @@ mod tests {
         let mode = std::fs::metadata(&p).unwrap().permissions().mode();
         assert_ne!(mode & 0o111, 0, ".new 应带可执行位");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    #[cfg(all(unix, target_os = "linux"))]
+    fn replace_exe_restores_tun_filecap_when_explicitly_enabled() {
+        if std::env::var_os("PROXYONE_TEST_SETCAP").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("proxyone-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("proxyone");
+        let new = dir.join("proxyone.new");
+        std::fs::write(&cur, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        // 旧版本文件带 cap_net_admin
+        crate::platform::tun_auth::regrant_exe(&cur).unwrap();
+        assert!(crate::platform::tun_auth::file_has_tun_cap(&cur));
+        // 模拟下载的新文件（无 cap）原子替换后自动恢复 filecap
+        replace_exe(&cur, &new).unwrap();
+        assert_eq!(std::fs::read(&cur).unwrap(), b"new");
+        assert!(crate::platform::tun_auth::file_has_tun_cap(&cur));
+
+        // 旧文件本就没有 cap 时不额外授予
+        let cur2 = dir.join("proxyone2");
+        let new2 = dir.join("proxyone2.new");
+        std::fs::write(&cur2, b"old").unwrap();
+        std::fs::write(&new2, b"new").unwrap();
+        replace_exe(&cur2, &new2).unwrap();
+        assert!(!crate::platform::tun_auth::file_has_tun_cap(&cur2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
