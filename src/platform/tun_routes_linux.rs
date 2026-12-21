@@ -5,7 +5,7 @@
 //! 2. 拆分默认路由 `0.0.0.0/1 + 128.0.0.0/1` → dev TUN（main 表）——绑定设备，
 //!    设备删除即失效，这是 fail-open 的内核保证（kill -9 实证）；
 //! 3. fwmark 规则：**显式 `RuleAction::ToTable`**。rtnetlink 默认 `Unspec` 会被
-//!    内核解释为 `none`（查表结果废弃）导致打标流量全部路由失败——tun-spike
+//!    内核解释为 `none`（查表结果废弃）导致打标流量全部路由失败——spike
 //!    两次断线事故的根因，此处绝不省略；
 //! 4. 旁路表 default via 原网关（克隆原默认路由）；
 //! 5. bypass host 路由经原网关（WireGuard endpoint 等）。
@@ -37,7 +37,7 @@ async fn ex(
 }
 
 fn ex_err(e: rtnetlink::Error) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+    std::io::Error::other(e.to_string())
 }
 
 async fn find_link(handle: &rtnetlink::Handle, name: &str) -> std::io::Result<u32> {
@@ -48,7 +48,7 @@ async fn find_link(handle: &rtnetlink::Handle, name: &str) -> std::io::Result<u3
             std::io::ErrorKind::NotFound,
             format!("链路 {name} 不存在"),
         )),
-        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+        Err(e) => Err(std::io::Error::other(e.to_string())),
     }
 }
 
@@ -62,7 +62,11 @@ fn route_msg(_spec: &TunRouteSpec, dst: Ipv4Addr, plen: u8, oif: u32) -> RouteMe
 /// gw 所在 on-link 网络地址（如 192.168.10.0）。
 fn gw_net(spec: &TunRouteSpec) -> std::net::Ipv4Addr {
     let o = u32::from(spec.gateway);
-    let mask = if spec.onlink_prefix == 0 { 0 } else { u32::MAX << (32 - spec.onlink_prefix) };
+    let mask = if spec.onlink_prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - spec.onlink_prefix)
+    };
     Ipv4Addr::from(o & mask)
 }
 
@@ -131,12 +135,9 @@ pub async fn pre_apply(spec: &TunRouteSpec) -> std::io::Result<()> {
         .table_id(spec.table)
         .build();
     let _ = handle.route().del(gwdef.clone()).execute().await;
-    ex(handle
-        .route()
-        .add(gwdef)
-        .execute())
-    .await
-    .map_err(|e| step_err("table default", e))?;
+    ex(handle.route().add(gwdef).execute())
+        .await
+        .map_err(|e| step_err("table default", e))?;
     // on-link 网段辅助（局域网直连）
     let onlink = rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
         .destination_prefix(gw_net(spec), spec.onlink_prefix)
@@ -167,7 +168,10 @@ pub async fn post_apply(spec: &TunRouteSpec) -> std::io::Result<()> {
     let tun_idx = tun_idx.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("TUN 设备 {} 未就绪（数据面未启动或创建失败）", spec.tun_name),
+            format!(
+                "TUN 设备 {} 未就绪（数据面未启动或创建失败）",
+                spec.tun_name
+            ),
         )
     })?;
     ex(handle
@@ -178,7 +182,10 @@ pub async fn post_apply(spec: &TunRouteSpec) -> std::io::Result<()> {
     .map_err(|e| step_err("link up", e))?;
 
     // 拆分默认路由（设备绑定；replace 幂等）——此后全机流量才进入 TUN
-    for dst in [(std::net::Ipv4Addr::UNSPECIFIED, 1u8), (Ipv4Addr::new(128, 0, 0, 0), 1u8)] {
+    for dst in [
+        (std::net::Ipv4Addr::UNSPECIFIED, 1u8),
+        (Ipv4Addr::new(128, 0, 0, 0), 1u8),
+    ] {
         ex(handle
             .route()
             .add(route_msg(spec, dst.0, dst.1, tun_idx))
@@ -200,12 +207,6 @@ pub async fn post_apply(spec: &TunRouteSpec) -> std::io::Result<()> {
         .map_err(|e| step_err(&format!("bypass {host}"), e))?;
     }
     Ok(())
-}
-
-/// 兼容入口：pre + post 顺序安装。
-pub async fn apply(spec: &TunRouteSpec) -> std::io::Result<()> {
-    pre_apply(spec).await?;
-    post_apply(spec).await
 }
 
 fn step_err(step: &str, e: std::io::Error) -> std::io::Error {
@@ -308,7 +309,7 @@ fn rule_brief(m: &RuleMessage) -> RuleBrief {
         selector_free: m.header.src_len == 0
             && m.header.dst_len == 0
             && m.header.tos == 0
-            && m.attributes.iter().all(|a| is_non_selecting(a)),
+            && m.attributes.iter().all(is_non_selecting),
     }
 }
 
@@ -372,26 +373,53 @@ pub async fn revert(spec: &TunRouteSpec) -> std::io::Result<()> {
     let dev_idx = find_link(&handle, &spec.dev).await.ok();
     for host in &spec.bypass_hosts {
         if let Some(idx) = dev_idx {
-            let _ = handle.route().del(bypass_route_msg(spec, *host, idx)).execute().await;
+            let _ = handle
+                .route()
+                .del(bypass_route_msg(spec, *host, idx))
+                .execute()
+                .await;
         }
     }
     if let Some(idx) = dev_idx {
-        let _ = handle.route().del(default_dev_route_msg(spec, idx)).execute().await;
-        let _ = handle.route().del(rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
-            .gateway(spec.gateway)
-            .output_interface(idx)
-            .table_id(spec.table)
-            .build()).execute().await;
-        let _ = handle.route().del(rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
-            .destination_prefix(gw_net(spec), spec.onlink_prefix)
-            .output_interface(idx)
-            .table_id(spec.table)
-            .build()).execute().await;
+        let _ = handle
+            .route()
+            .del(default_dev_route_msg(spec, idx))
+            .execute()
+            .await;
+        let _ = handle
+            .route()
+            .del(
+                rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                    .gateway(spec.gateway)
+                    .output_interface(idx)
+                    .table_id(spec.table)
+                    .build(),
+            )
+            .execute()
+            .await;
+        let _ = handle
+            .route()
+            .del(
+                rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                    .destination_prefix(gw_net(spec), spec.onlink_prefix)
+                    .output_interface(idx)
+                    .table_id(spec.table)
+                    .build(),
+            )
+            .execute()
+            .await;
     }
     let _ = handle.rule().del(rule_msg(spec)).execute().await;
     if let Ok(tun_idx) = find_link(&handle, &spec.tun_name).await {
-        for dst in [(std::net::Ipv4Addr::UNSPECIFIED, 1u8), (Ipv4Addr::new(128, 0, 0, 0), 1u8)] {
-            let _ = handle.route().del(route_msg(spec, dst.0, dst.1, tun_idx)).execute().await;
+        for dst in [
+            (std::net::Ipv4Addr::UNSPECIFIED, 1u8),
+            (Ipv4Addr::new(128, 0, 0, 0), 1u8),
+        ] {
+            let _ = handle
+                .route()
+                .del(route_msg(spec, dst.0, dst.1, tun_idx))
+                .execute()
+                .await;
         }
     }
     Ok(())

@@ -3,22 +3,11 @@
 
 use super::tun_routes_spec::TunRouteSpec;
 
-pub async fn apply(_spec: &TunRouteSpec) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "TUN 仅支持 Linux",
-    ))
-}
-
 pub async fn revert(_spec: &TunRouteSpec) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "TUN 仅支持 Linux",
     ))
-}
-
-pub fn detect_default() -> Option<(std::net::Ipv4Addr, String)> {
-    None
 }
 
 /// 非 Linux 平台没有 TUN 数据面，前置检查恒通过（随后的启用流程会给出「不支持」）。

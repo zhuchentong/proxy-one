@@ -1,7 +1,7 @@
 //! tun2proxy 数据面嵌入（TUN 模式的转发内核）。
 //!
 //! `setup = false` 纯数据面：系统路由/DNS 由 [`super::tun_routes`] 管理，
-//! 本模块只负责 tun2proxy 会话生命周期（tun-spike 判据 1 实证：SIGTERM
+//! 本模块只负责 tun2proxy 会话生命周期（spike 判据 1 实证：SIGTERM
 //! cancel → `干净退出，共 N 个会话`）。
 //!
 //! 数据面行为（spike 实证）：
@@ -52,8 +52,10 @@ pub fn has_cap_net_admin() -> bool {
 
 // ---------------- 日志桥（全局单例，target 可随引擎重启换绑） ----------------
 
-static LOGGER_TARGET: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>> =
-    std::sync::Mutex::new(None);
+/// 引擎日志环的写入端（`&str` 一行）。
+type LogSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+static LOGGER_TARGET: std::sync::Mutex<Option<LogSink>> = std::sync::Mutex::new(None);
 
 #[cfg(target_os = "linux")]
 struct BridgeLogger;
@@ -124,13 +126,12 @@ pub async fn start(
     args.setup = false;
     args.ipv6_enabled = spec.ipv6_enabled;
     args.mtu = spec.mtu;
-    args.virtual_dns_pool =
-        tproxy_config::IpCidr::from_str(&spec.fake_ip_pool).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("TUN fake_ip_pool 非法: {e:?}"),
-            )
-        })?;
+    args.virtual_dns_pool = tproxy_config::IpCidr::from_str(&spec.fake_ip_pool).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("TUN fake_ip_pool 非法: {e:?}"),
+        )
+    })?;
     args.verbosity = tun2proxy::LevelFilter::Info;
 
     let token = tun2proxy::CancellationToken::new();
@@ -165,7 +166,7 @@ pub async fn stop(h: TunEmbedHandle, drain_secs: u64) -> std::io::Result<usize> 
     };
     match join.await {
         Ok(n) => n,
-        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+        Err(e) => Err(std::io::Error::other(e.to_string())),
     }
 }
 

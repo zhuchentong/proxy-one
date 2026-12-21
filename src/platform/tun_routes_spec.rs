@@ -154,15 +154,17 @@ mod tests {
 
     #[test]
     fn from_config_collects_v4_hosts_and_warns_on_others() {
-        let mut t = TunConfig::default();
-        t.enabled = true;
-        t.bypass_cidrs = vec![
-            "39.107.90.188/32".into(),
-            "2001:db8::/64".into(),
-            "bogus".into(),
-            "10.0.0.0/8".into(),
-            "39.107.90.188/32".into(),
-        ];
+        let t = TunConfig {
+            enabled: true,
+            bypass_cidrs: vec![
+                "39.107.90.188/32".into(),
+                "2001:db8::/64".into(),
+                "bogus".into(),
+                "10.0.0.0/8".into(),
+                "39.107.90.188/32".into(),
+            ],
+            ..Default::default()
+        };
         let (spec, warnings) = TunRouteSpec::from_config(
             &t,
             Some((Ipv4Addr::new(192, 168, 10, 1), "enp3s0".into(), 23)),

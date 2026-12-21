@@ -2,7 +2,7 @@
 //!
 //! TUN 激活时（[`set_egress_mark`] 设非零 mark）：
 //! - 所有直连出站 socket 打 `SO_MARK`，经 `fwmark` 规则查旁路表走原默认路由，
-//!   旁路 TUN（tun-spike 实证：打标解析得真实 IP，未打标得 fake-IP）；
+//!   旁路 TUN（spike 实证：打标解析得真实 IP，未打标得 fake-IP）；
 //! - DNS 不走系统 getaddrinfo——其查询会被 TUN 内 virtual DNS 劫持为 fake-IP，
 //!   直连规则将拨向 fake-IP 造成递归；改用打标 socket 直接查询
 //!   `/etc/resolv.conf` 中的真实 nameserver。
@@ -11,7 +11,6 @@
 //! [`connect_out`] 直通 tokio 原始路径。loopback 流量不受影响：
 //! `local` 表（优先级 0）先于 fwmark 规则（5000）命中。
 
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -27,6 +26,7 @@ pub fn egress_mark() -> u32 {
 }
 
 /// TUN 旁路模式是否激活（直连出站需打标 + 内部解析）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn bypass_active() -> bool {
     egress_mark() != 0
 }
@@ -34,7 +34,11 @@ pub fn bypass_active() -> bool {
 /// 直连出站统一入口：按 mark 状态选择打标路径或原始路径。
 ///
 /// `addr` 形如 `host:port`（host 可为域名或 IP 字面量）。
-pub async fn connect_out(addr: &str, timeout: Duration) -> std::io::Result<tokio::net::TcpStream> {
+pub async fn connect_out(
+    addr: &str,
+    // 打标路径仅 Linux；其余平台 `timeout` 无人读取
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] timeout: Duration,
+) -> std::io::Result<tokio::net::TcpStream> {
     #[cfg(target_os = "linux")]
     {
         if bypass_active() {
@@ -42,37 +46,6 @@ pub async fn connect_out(addr: &str, timeout: Duration) -> std::io::Result<tokio
         }
     }
     tokio::net::TcpStream::connect(addr).await
-}
-
-/// 打标 TCP 连接（IP 字面量直达）。
-///
-/// # Errors
-/// socket/SO_MARK 失败（缺 `cap_net_admin`）、连接超时、全部地址失败。
-pub async fn connect_marked(addr: SocketAddr, timeout: Duration) -> std::io::Result<tokio::net::TcpStream> {
-    #[cfg(target_os = "linux")]
-    return imp::connect_marked(addr, timeout).await;
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (addr, timeout);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "TUN 打标仅支持 Linux",
-        ))
-    }
-}
-
-/// 打标 DNS 解析：查询真实 nameserver 的 A 记录（P1 仅 IPv4 数据面）。
-pub async fn resolve_marked(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
-    #[cfg(target_os = "linux")]
-    return imp::resolve_marked(host, port).await;
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (host, port);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "TUN 打标解析仅支持 Linux",
-        ))
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -135,7 +108,10 @@ mod imp {
         if rc != 0 {
             let e = std::io::Error::last_os_error();
             if e.raw_os_error() == Some(libc::EINTR) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "connect 被中断"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "connect 被中断",
+                ));
             }
             return Err(e);
         }
@@ -149,28 +125,29 @@ mod imp {
         _timeout: Duration,
     ) -> std::io::Result<tokio::net::TcpStream> {
         let mark = egress_mark();
-        let std_stream = tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
-            let family = match addr {
-                SocketAddr::V4(_) => libc::AF_INET,
-                SocketAddr::V6(_) => libc::AF_INET6,
-            };
-            let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if let Err(e) = set_mark(fd, mark) {
-                unsafe { libc::close(fd) };
-                return Err(e);
-            }
-            // fd 所有权移交 TcpStream，此后任何路径退出都会 close
-            let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-            connect_blocking(&stream, addr)?;
-            Ok(stream)
-        })
-        .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))??;
+        let std_stream =
+            tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
+                let family = match addr {
+                    SocketAddr::V4(_) => libc::AF_INET,
+                    SocketAddr::V6(_) => libc::AF_INET6,
+                };
+                let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Err(e) = set_mark(fd, mark) {
+                    unsafe { libc::close(fd) };
+                    return Err(e);
+                }
+                // fd 所有权移交 TcpStream，此后任何路径退出都会 close
+                let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+                connect_blocking(&stream, addr)?;
+                Ok(stream)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
         std_stream.set_nonblocking(true)?;
-        Ok(tokio::net::TcpStream::from_std(std_stream)?)
+        tokio::net::TcpStream::from_std(std_stream)
     }
 
     /// 解析 /etc/resolv.conf 中的 nameserver（最多 3 个）。
@@ -182,11 +159,11 @@ mod imp {
             let Some(rest) = line.strip_prefix("nameserver") else {
                 continue;
             };
-            let ip = rest.trim().split_whitespace().next().unwrap_or("");
-            if let Ok(v4) = ip.parse::<Ipv4Addr>() {
-                if !out.contains(&v4) {
-                    out.push(v4);
-                }
+            let ip = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(v4) = ip.parse::<Ipv4Addr>()
+                && !out.contains(&v4)
+            {
+                out.push(v4);
             }
             if out.len() >= 3 {
                 break;
@@ -263,7 +240,12 @@ mod imp {
             let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
             let rd = i + 10;
             if rtype == 1 && rdlen == 4 && rd + 4 <= buf.len() {
-                out.push(Ipv4Addr::new(buf[rd], buf[rd + 1], buf[rd + 2], buf[rd + 3]));
+                out.push(Ipv4Addr::new(
+                    buf[rd],
+                    buf[rd + 1],
+                    buf[rd + 2],
+                    buf[rd + 3],
+                ));
             }
             i = rd + rdlen;
         }
@@ -275,7 +257,8 @@ mod imp {
         let mark = egress_mark();
         let query = build_query_a(name)?;
         let send_job = move || -> std::io::Result<(std::os::fd::RawFd, std::net::SocketAddr)> {
-            let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+            let fd =
+                unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -297,7 +280,7 @@ mod imp {
         let buf = match recv.await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => return Err(e),
-            Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+            Err(e) => return Err(std::io::Error::other(e.to_string())),
         };
         Ok(parse_a_answers(&buf))
     }
@@ -312,7 +295,10 @@ mod imp {
         for server in servers {
             match dns_query_a(server, host).await {
                 Ok(addrs) if !addrs.is_empty() => {
-                    return Ok(addrs.into_iter().map(|ip| SocketAddr::new(IpAddr::V4(ip), port)).collect());
+                    return Ok(addrs
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+                        .collect());
                 }
                 Ok(_) => {
                     last = Some(std::io::Error::new(
@@ -348,12 +334,18 @@ mod imp {
 
     /// 拆分 `host:port`（P1 仅 IPv4 语义；v6 字面量带括号时剥离括号）。
     fn split_host_port(addr: &str) -> std::io::Result<(&str, u16)> {
-        let (host, port) = addr
-            .rsplit_once(':')
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("地址缺少端口: {addr}")))?;
-        let port: u16 = port
-            .parse()
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("端口非法: {addr}")))?;
+        let (host, port) = addr.rsplit_once(':').ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("地址缺少端口: {addr}"),
+            )
+        })?;
+        let port: u16 = port.parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("端口非法: {addr}"),
+            )
+        })?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
         Ok((host, port))
     }
@@ -407,7 +399,13 @@ mod imp {
             )
             .unwrap();
             let ns = nameservers_from(p.to_str().unwrap()).unwrap();
-            assert_eq!(ns, vec![Ipv4Addr::new(223, 5, 5, 5), Ipv4Addr::new(114, 114, 114, 114)]);
+            assert_eq!(
+                ns,
+                vec![
+                    Ipv4Addr::new(223, 5, 5, 5),
+                    Ipv4Addr::new(114, 114, 114, 114)
+                ]
+            );
         }
 
         #[test]
@@ -421,7 +419,10 @@ mod imp {
 
         #[test]
         fn split_host_port_handles_v4_and_v6_literal() {
-            assert_eq!(split_host_port("example.com:443").unwrap(), ("example.com", 443));
+            assert_eq!(
+                split_host_port("example.com:443").unwrap(),
+                ("example.com", 443)
+            );
             assert_eq!(split_host_port("1.2.3.4:80").unwrap(), ("1.2.3.4", 80));
             assert_eq!(split_host_port("[::1]:8443").unwrap(), ("::1", 8443));
             assert!(split_host_port("no-port").is_err());
