@@ -27,6 +27,7 @@
 - [Quick start](#quick-start)
 - [Graphical interface](#graphical-interface)
 - [System proxy](#system-proxy)
+- [TUN mode (Linux)](#tun-mode-linux)
 - [Run at login](#run-at-login)
 - [Auto-update](#auto-update)
 - [Configuration](#configuration)
@@ -48,6 +49,7 @@
 **System integration**
 
 - **System proxy takeover**: one click to point the OS proxy at the gateway, with snapshot/restore, crash self-healing, and conflict protection.
+- **TUN mode (Linux)**: transparent IPv4 TCP/DNS capture without per-app proxy settings; automatic loopback-upstream exemption, enable gate and loop watchdog, fail-open on crash.
 - **Run at login**: per-user setup, no administrator rights required; paths are self-healed after the executable moves.
 - **Auto-update**: built on GitHub Releases; downloads are routed through the gateway itself when running (inheriting upstream failover), with triple integrity checks and atomic replacement.
 
@@ -67,7 +69,8 @@
 | Tray icon | ✅ | ✅ (KSNI/D-Bus, requires a tray host such as waybar) |
 | System proxy takeover | WinINet registry with snapshot/restore/conflict protection | Writes `~/.config/environment.d/proxyone.conf` and refreshes the systemd user environment on the spot; newly launched desktop/service apps pick it up on restart, removed on switch-off |
 | Run at login | HKCU Run registry key | XDG autostart `~/.config/autostart/proxyone.desktop` (sway needs `dex -a` in-session) |
-| Auto-update | ✅ | ✅ (atomic rename replacement on Linux) |
+| Auto-update | ✅ | ✅ (atomic rename replacement on Linux; TUN file capability is re-granted after replacement) |
+| TUN mode | — | ✅ (IPv4 transparent capture; requires `cap_net_admin`; see below) |
 | Headless mode | ✅ | ✅ (a systemd user service is recommended) |
 
 ## Quick start
@@ -155,6 +158,7 @@ Enter via the "⚙" button in the main window; "← Back" or `Esc` returns:
 | --- | --- |
 | General | Listen address, dark theme, forwarding log, system proxy, run at login, auto update check, open log directory, open config directory |
 | Health check | Check interval, per-probe timeout, consecutive fail/success thresholds, test URL |
+| TUN mode (Linux) | TUN switch (mutually exclusive with system proxy), `cap_net_admin` grant status, "Grant TUN permission" button and manual command hint |
 | About & updates | Current version, check for updates, download progress, restart to finish update |
 
 ## System proxy
@@ -167,6 +171,20 @@ Both the settings page and the tray menu offer the switch; the state persists ac
 - **Crash self-healing**: a system proxy left pointing at this gateway by an abnormal exit is automatically restored on the next start; if the switch was on, the engine re-takes-over after starting.
 - **Conflict protection**: takeover is surrendered only when "already taken over (snapshot exists) and changed by another program mid-session", avoiding write races with the other tool.
 - The switch turns itself off when the engine stops, and re-takes-over when the engine resumes.
+
+## TUN mode (Linux)
+
+TUN mode transparently captures all local IPv4 traffic (TCP and DNS) through a kernel virtual interface without configuring each app; it is **off by default**. It is mutually exclusive with the system proxy: enabling one turns the other off (also enforced when loading config).
+
+- **Switch**: Settings page "TUN mode" card or tray menu "TUN mode"; toggling restarts the engine. In `--headless` mode, `[tun].enabled` in the config file wins.
+- **Permission (`cap_net_admin`)**: required to create the TUN device and install routes/nftables rules. Either `install.sh` runs `setcap cap_net_admin+eip <binary>` automatically, or the Settings page "Grant TUN permission" button calls `grant_tun_cap()` (tries cached passwordless `sudo -n`, graphical `pkexec`, then prints the manual command). Check with `proxyone --check-tun-cap` (exit 0 if usable; exit 1 with a hint otherwise). If the file has the capability but the running process does not, restart is required. Auto-update re-grants the file capability on Linux when the old binary had it (failure does not block the update).
+- **Environment**: requires `/dev/net/tun` (otherwise enabling fails with a `modprobe tun` hint). Warnings are logged when systemd-resolved stub (`127.0.0.53`) or a global IPv6 default route is detected. Only IPv4 TCP/DNS is captured; IPv6 and non-DNS UDP/QUIC bypass TUN.
+- **Loopback upstream exemption**: the local upstream's own outbound must bypass TUN, otherwise traffic loops. The engine identifies the process listening on each loopback upstream address and installs nftables rules in table `inet proxyone_tun` (chain `output`): root upstreams are exempted by `meta skuid 0`; same-user upstreams by exact cgroup v2 path (`socket cgroupv2 level N`); unrecognized/other-user upstreams are rejected at enable time. Upstreams not yet listening are not forwarded to until exempted (added automatically within ~2s once listening); rules refresh automatically when the upstream restarts.
+- **Enable gate**: baseline probe through the engine entry, then enable TUN and run a 5-second self-check (fake-IP DNS + HTTP through TUN). If the post-enable check fails while baseline worked, TUN is rolled back automatically; if the baseline itself is down, TUN is kept with a warning.
+- **Loop watchdog**: a loop-specific signal — the same `host:port` requested ≥30 times within 1 second — latched for 15 seconds while all upstreams are Down triggers automatic TUN shutdown and direct-connect recovery; no auto-retry. Scattered bursts during an upstream restart do not trigger it.
+- **Fail-open**: `SIGTERM` cleans up the device, split routes, fwmark rules and nft table; after `kill -9` the device and split routes disappear with the process (system falls back to direct), and stale nft tables are cleaned on next start.
+
+See the Chinese README for the `[tun]` configuration example. **Known boundaries**: chained local proxies (upstream forwards to another local process) leave the actual egress process unexempted and are rejected on enable; same-user upstreams with filecap/setuid cannot be inspected via `/proc/<pid>/fd` and are rejected; every failed request triggers a health-check round while the upstream is down (pre-existing behavior); no Windows TUN, IPv6 capture, non-DNS UDP, or root daemon.
 
 ## Run at login
 
@@ -333,6 +351,7 @@ The GUI requires a Wayland or X11 session; `noto-fonts-cjk` is recommended for C
 - The Linux tray requires an SNI tray host in the session (waybar tray module, KDE, etc.); without one it degrades to no tray
 - Linux system proxy is an environment.d snippet (newly launched desktop/service apps pick it up on restart; terminal apps need a re-login); no live takeover of running programs
 - The default 8-second health checks amount to ~10k generate_204 probes per upstream per day — harmless by design; adjust the interval in the GUI if desired
+- TUN mode is Linux-only and IPv4-only; chained local proxy upstreams or same-user upstreams with filecap/setuid cannot be exempted and are rejected at enable time; requires `cap_net_admin` (re-granted after update, manual grant as fallback); no root daemon is provided
 
 ## License
 

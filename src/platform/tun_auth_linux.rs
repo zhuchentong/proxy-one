@@ -20,12 +20,11 @@ pub fn supported() -> bool {
 
 /// 当前可执行文件是否带 `cap_net_admin` 的 filecap（未重启也能查看）。
 pub fn binary_has_tun_cap() -> bool {
-    std::env::current_exe()
-        .ok()
-        .is_some_and(|p| path_has_tun_cap(&p))
+    std::env::current_exe().is_ok_and(|p| file_has_tun_cap(&p))
 }
 
-fn path_has_tun_cap(path: &Path) -> bool {
+/// 指定路径的可执行文件是否带 `cap_net_admin` 的 filecap。
+pub fn file_has_tun_cap(path: &Path) -> bool {
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
@@ -128,7 +127,7 @@ fn clean_env(cmd: &mut Command) {
 }
 
 fn verify(exe: &Path) -> Result<(), String> {
-    if path_has_tun_cap(exe) {
+    if file_has_tun_cap(exe) {
         Ok(())
     } else {
         Err(format!(
@@ -142,7 +141,7 @@ fn verify(exe: &Path) -> Result<(), String> {
 /// 注意：filecap 只在新进程 exec 时生效，正在运行的进程仍需重启后才能启用 TUN。
 pub fn grant_tun_cap() -> Result<(), String> {
     let exe = current_exe()?;
-    if path_has_tun_cap(&exe) {
+    if file_has_tun_cap(&exe) {
         return Ok(());
     }
     let setcap = find_setcap().ok_or_else(|| {
@@ -189,13 +188,8 @@ pub fn grant_tun_cap() -> Result<(), String> {
 
 /// 自动更新替换可执行文件后尝试非交互重新授权（只用 root 或免密 sudo，
 /// 不弹窗；失败时由新实例在设置页提示用户手动授权）。
-pub fn regrant_after_update() -> Result<(), String> {
-    let exe = current_exe()?;
-    regrant_exe(&exe)
-}
-
-fn regrant_exe(exe: &Path) -> Result<(), String> {
-    if path_has_tun_cap(exe) {
+pub fn regrant_exe(exe: &Path) -> Result<(), String> {
+    if file_has_tun_cap(exe) {
         return Ok(());
     }
     let setcap = find_setcap().ok_or_else(|| "未找到 setcap 命令".to_string())?;
@@ -258,9 +252,9 @@ mod tests {
         let p = std::env::temp_dir().join(format!("proxyone-setcap-{}", std::process::id()));
         let _ = std::fs::remove_file(&p);
         std::fs::write(&p, b"dummy").unwrap();
-        assert!(!path_has_tun_cap(&p));
+        assert!(!file_has_tun_cap(&p));
         regrant_exe(&p).unwrap();
-        assert!(path_has_tun_cap(&p));
+        assert!(file_has_tun_cap(&p));
         let _ = std::fs::remove_file(&p);
     }
 }

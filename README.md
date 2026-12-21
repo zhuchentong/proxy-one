@@ -27,6 +27,7 @@
 - [快速开始](#快速开始)
 - [图形界面](#图形界面)
 - [系统代理](#系统代理)
+- [TUN 模式（Linux）](#tun-模式linux)
 - [开机启动](#开机启动)
 - [自动更新](#自动更新)
 - [配置文件](#配置文件)
@@ -52,6 +53,7 @@
 **系统集成**
 
 - **系统代理接管**：一键将系统代理指向网关；快照恢复、崩溃自愈、冲突保护。
+- **TUN 模式（Linux）**：全局透明接管 IPv4 TCP/DNS，无需逐个应用配置代理；自动豁免本机回环上游防环路，启停闸门与环路看门狗兜底，异常退出 fail-open。
 - **开机启动**：用户级配置，无需管理员权限；exe 移动或改名后路径自动修正。
 - **自动更新**：基于 GitHub Releases；下载优先经自身网关转发（享受上游故障切换），三重完整性校验 + 原子替换。
 
@@ -73,7 +75,8 @@
 | 托盘图标 | ✅ | ✅（KSNI/D-Bus，需托盘宿主如 waybar） |
 | 系统代理接管 | WinINet 注册表，快照/恢复/冲突保护 | 写 `~/.config/environment.d/proxyone.conf` 并即时刷新 systemd 用户环境，新启动的桌面/服务应用重启即生效，关闭即删除恢复 |
 | 开机启动 | HKCU Run 注册表 | XDG autostart `~/.config/autostart/proxyone.desktop`（sway 需会话内有 `dex -a`） |
-| 自动更新 | ✅ | ✅（Linux 侧为 rename 原子替换） |
+| 自动更新 | ✅ | ✅（Linux 侧为 rename 原子替换，更新后自动重授 TUN 文件能力） |
+| TUN 模式 | — | ✅（IPv4 全局透明代理，需 `cap_net_admin`；见下文） |
 | 无界面模式 | ✅ | ✅（推荐 systemd user 服务常驻） |
 
 ## 快速开始
@@ -171,7 +174,7 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 
 - 状态图标（多路汇流标）：绿 = 运行中，橙 = 运行中但有上游故障，灰 = 已停止，红 = 端口绑定失败；悬停显示当前状态与监听地址。
 - **左键单击**：显示 / 隐藏主窗口（隐藏后引擎继续在后台代理，不受影响）。
-- **右键菜单**：显示主窗口 / 引擎运行中（勾选 = 启动，点击切换）/ 系统代理（勾选 = 接管）/ 测试全部上游 / 上游状态（各上游健康/延迟/流量）/ 打开配置文件 / 退出。
+- **右键菜单**：显示主窗口 / 引擎运行中（勾选 = 启动，点击切换）/ 系统代理（勾选 = 接管）/ TUN 模式（Linux，勾选 = 启用；与系统代理互斥）/ 测试全部上游 / 上游状态（各上游健康/延迟/流量）/ 打开配置文件 / 退出。
 - 点击窗口 ✕ 首次会提示「最小化到托盘」并支持「不再提示」；无托盘宿主时直接退出，并恢复系统代理、停止引擎。彻底退出请使用托盘菜单「退出」。
 
 > Linux 托盘基于 KSNI（D-Bus StatusNotifierItem）：左键单击显示/隐藏主窗口，右键菜单由托盘宿主（waybar、KDE 等）渲染；tooltip 呈现方式以宿主为准。无托盘宿主的极简会话中会降级为无托盘并记录日志，不影响代理。
@@ -186,6 +189,7 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 | --- | --- |
 | 通用 | 监听地址（保存前校验 `host:port` 可解析性）、深色主题、转发日志、系统代理、开机启动、自动检查更新、打开日志目录、打开配置所在目录；「前往转发规则」跳转直连目标配置 |
 | 健康检查 | 检查间隔、单次超时、连续失败/成功阈值、测试 URL |
+| TUN 模式（Linux） | TUN 开关（与系统代理互斥）、`cap_net_admin` 授权状态与「授权 TUN 权限」按钮、手动授权命令提示 |
 | 关于与更新 | 当前版本、检查更新、下载进度、重启并完成更新 |
 
 ## 系统代理
@@ -198,6 +202,41 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 - **崩溃自愈**：异常退出残留的指向本网关的系统代理，下次启动自动恢复原值；若开关原本开启，引擎启动后自动重新接管。
 - **冲突保护**：仅当「已接管（快照存在）且会话中被其他程序改走」时判定为被抢占，自动放弃并关闭开关，避免与对方互相抢写。
 - 引擎停止时开关自动失效；引擎恢复运行后自动重新接管。
+
+## TUN 模式（Linux）
+
+TUN 模式通过内核虚拟网卡全局接管本机 IPv4 流量（TCP 与 DNS），无需逐个应用配置代理；**默认关闭**。它与系统代理互斥：开启 TUN 时会自动关闭系统代理，反之亦然（配置加载时也会强制互斥并在日志/告警中说明）。
+
+- **开关**：设置页「TUN 模式」卡片或托盘右键菜单「TUN 模式」；切换后自动重启引擎生效。引擎以 `--headless` 启动时以配置中的 `[tun].enabled` 为准。
+- **权限（`cap_net_admin`）**：创建 TUN 设备与写入路由/nft 规则需要该能力。二选一：
+  - `install.sh` 安装时自动执行 `setcap cap_net_admin+eip <可执行文件>`；
+  - 设置页「授权 TUN 权限」按钮调用 `grant_tun_cap()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin+eip <路径>`）。
+  - 自检：`proxyone --check-tun-cap`（可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启程序**。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时保留旧行为并提示，可手动重授）。AUR 包在 `post_install`/`post_upgrade` 中执行 setcap。
+- **环境要求与提示**：需要 `/dev/net/tun`（缺失时拒绝启用并提示 `modprobe tun`）；启动时若检测到 systemd-resolved stub（`127.0.0.53`）或存在全局 IPv6 默认路由，会分别记录 WARN 提示。当前实现仅接管 IPv4，IPv6 与 QUIC/非 DNS UDP 绕过 TUN。
+- **上游豁免（防环路）**：TUN 开启后本机回环上游的出站也必须绕过 TUN，否则会形成环路。引擎自动识别上游监听端口对应进程并写入 nft 表 `inet proxyone_tun`（chain `output`，标记后走旁路表）：
+  - root 上游：按 `meta skuid 0` 豁免；
+  - 同用户上游：按 `/proc/<pid>/fd` 找到监听进程，定位其 cgroup v2 路径，写入 `socket cgroupv2 level N` 精确豁免；
+  - 其它用户/无法识别：不自动豁免，启用会被拒绝；同用户但带 filecap/setuid 的上游进程读不到 `/proc/<pid>/fd` 也会拒绝启用。
+  - 上游监听尚未就绪时暂不转发并记录「尚未建立出站豁免」，等待监听后 2 秒内自动补豁免；上游重启后 cgroup id 变化会自动刷新规则。
+- **启用闸门**：先测经引擎入口的基线链路，再启用 TUN 并做 5 秒自检（DNS 解析进入 fake-IP 池 + 经 TUN 的 HTTP 请求）；启用后自检失败且基线正常时自动回滚，基线本身不通时保留并告警。
+- **环路看门狗**：运行期若同一 `host:port` 在 1 秒内被请求 ≥30 次（锁存环路信号），且 15 秒内全部上游为 Down，判定为出站环路，自动关闭 TUN 并恢复直连，不自动重试。上游重启期间的分散流量突发不会误触发。
+- **fail-open**：进程被 `SIGTERM` 退出时清理设备、拆分路由、fwmark 规则与 nft 表；被 `kill -9` 时 TUN 设备与拆分路由随进程消失，系统立即回退直连（残留的 nft 表/规则在下次启动时自动清理）。
+
+```toml
+[tun]
+enabled = false              # 默认关闭；GUI/托盘可直接切换
+tun_name = "proxyone"        # 接口名（≤15 字节）
+mtu = 1500
+fake_ip_pool = "198.18.0.0/15"
+ipv6_enabled = false         # 预留；当前仅接管 IPv4
+fwmark = 666
+route_table = 100
+drain_secs = 10
+# 需要绕过 TUN 的目标网段（如 WireGuard endpoint 等），按更具体路由走原网关
+# bypass_cidrs = ["39.107.90.188/32"]
+```
+
+**已知边界**：链式本地代理（上游再把流量转给另一个本机进程，如 fmclient）时实际出站进程不在豁免中，自检失败会回滚并拒绝启用；同用户带 filecap/setuid 的上游进程无法通过 `/proc/<pid>/fd` 识别，拒绝启用；上游短暂不可用时每个失败请求都会触发一轮健康检查（既有行为，短时高频）；不支持 Windows TUN、IPv6 接管与非 DNS UDP；无需/不提供 root 后台服务。
 
 ## 开机启动
 
@@ -218,7 +257,7 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 - **更新源**：GitHub Releases（仓库取自 `Cargo.toml` 的 `repository` 字段），仅使用 latest release，预发布版本不会推送给用户。
 - **下载通道**：引擎运行时优先经本网关自身转发下载，享受上游故障切换保护；失败自动回退直连。
 - **完整性校验**：Content-Length 长度、`sha256` 校验和、PE 文件头三重校验全部通过后才落盘。
-- **原子替换**：Windows 利用「允许改名运行中的 exe」完成 `当前 exe → .old`、`.new → 当前名` 的原子交换，Linux 为 rename 覆盖；随即分离启动新版本并退出，系统代理先恢复原值，新实例按持久化意图自动重新接管。
+- **原子替换**：Windows 利用「允许改名运行中的 exe」完成 `当前 exe → .old`、`.new → 当前名` 的原子交换，Linux 为 rename 覆盖；Linux 替换前若旧可执行文件带 `cap_net_admin`，替换后自动重新 `setcap` 恢复 TUN 权限（失败不阻断更新，可在应用内重新授权）；随即分离启动新版本并退出，系统代理先恢复原值，新实例按持久化意图自动重新接管。
 - **回滚**：`.old` 保留上一版本；exe 目录只读等异常时更新中止并给出提示，也可手动将 `.old` 改回。
 - 检查 / 下载失败仅轻提示或静默处理，不影响代理主功能。
 
@@ -332,7 +371,7 @@ strategy = "latency"       # 全局默认排序：latency | throughput
 
 ```text
 src/
-  main.rs            入口：CLI 参数（--headless / --minimized / --updated）、单实例锁、GUI 与 headless 启动
+  main.rs            入口：CLI 参数（--headless / --minimized / --updated / --check-tun-cap）、单实例锁、GUI 与 headless 启动
   config.rs          TOML 配置模型与加载/保存（带默认值回退与单元测试）
   httpc.rs           最小 HTTPS 客户端（native-tls，支持经网关 CONNECT 隧道）
   util.rs            通用小工具（字节数人性化展示、监听地址校验等）
@@ -348,6 +387,12 @@ src/
     instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\proxyone
     instance_linux.rs     单实例锁（Linux）：data_dir 锁文件 + flock
     tray.rs           托盘：状态图标/右键菜单（Windows 原生，Linux KSNI/D-Bus）
+    tun_auth_linux.rs / tun_auth_stub.rs  TUN 权限（cap_net_admin）检测、按需授权与更新后重授
+    tun_embed.rs      tun2proxy 数据面嵌入（TUN 转发内核会话生命周期）
+    tun_routes_linux.rs / tun_routes_spec.rs / tun_routes_stub.rs  TUN 拆分路由规格与 Linux rtnetlink 安装/回滚
+    tun_exempt.rs / tun_exempt_linux.rs  回环上游出站豁免：进程/cgroup 识别、nft 规则与监听刷新
+    tun_conflict.rs   TUN 启用前置检查（其他 VPN/TUN 是否已接管默认流量）
+    tun_env.rs        TUN 运行环境探测与提示（/dev/net/tun、systemd-resolved、全局 IPv6）
   ui/
     ui.rs            App 状态与 eframe 编排（logic 托盘/关闭拦截 + 布局）
     update_flow.rs   自动更新的 UI 编排：检查/下载后台线程与状态机
@@ -369,6 +414,9 @@ src/
     http.rs          入站 HTTP：CONNECT 隧道、绝对 URI 改写、hop-by-hop 剥离
     socks5.rs        入站 SOCKS5：无认证握手 + CONNECT
     router.rs        上游选择：优先级排序纯函数 + 连接级故障就地切换
+    egress.rs        直连出站打标（SO_MARK 旁路 TUN）与内部 DNS 解析
+    tun_gate.rs      TUN 启用闸门：基线探测 → 启用后 5 秒自检 → 失败回滚
+    tun_watch.rs     环路看门狗：同一目标 1 秒 ≥30 次且全部上游 Down → 自动关闭 TUN
     ruletest.rs      单条规则连通性测试：按出站路径建连，结果写日志与规则运行态
     health.rs        健康检查循环 + 滞后阈值状态转移纯函数
     cf.rs            转发规则下的 CF 优选池：采集/验证/吞吐/持久化/调度与惰性验证
@@ -422,6 +470,7 @@ GUI 依赖 Wayland 或 X11 会话；中文字体建议安装 `noto-fonts-cjk`。
 - Linux 托盘依赖会话内的 SNI 托盘宿主（waybar tray 模块、KDE 等）；无宿主时降级为无托盘
 - Linux 系统代理为 environment.d 片段，切换后新启动的桌面/服务应用即生效（终端内应用需重登），不支持已运行程序的即时接管
 - 默认 8s 间隔的健康检查对每个上游每天约 1 万次 204 探测，量级无害；如需调整可在 GUI 修改检查间隔
+- **TUN 模式**：仅 Linux、仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）；回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin` 权限，更新后自动重授失败时需手动重授；不提供 root 后台服务
 
 ## 许可证
 
