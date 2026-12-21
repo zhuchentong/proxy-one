@@ -48,7 +48,7 @@ ok "install.sh 存在"
 
 # ---------------------------------------------------------------- 用例 1: 正常安装（本地 fixture，--prefix）
 dir="$WORK/fixture1"; dest="$WORK/dest1"; make_fixture "$dir"
-PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" > "$WORK/out1" 2>&1
+PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" --no-setcap > "$WORK/out1" 2>&1
 rc=$?
 check "正常安装退出码 0" test "$rc" -eq 0
 check "安装到 \$prefix/bin/proxyone" test -x "$dest/bin/proxyone"
@@ -62,6 +62,28 @@ check "桌面项已写入 XDG applications" test -f "$desktop"
 check "桌面项 Exec 为安装绝对路径" grep -qF "$dest/bin/proxyone" "$desktop"
 check "桌面项含 Keywords 关键字" grep -q "^Keywords=" "$desktop"
 check "卸载提示包含桌面项" grep -q "proxyone.desktop" "$WORK/out1"
+
+# ---------------------------------------------------------------- 用例 1c: TUN 权限自动授予
+dir="$WORK/fixture-setcap"; dest="$WORK/dest-setcap"; make_fixture "$dir"
+fakebin="$WORK/fakebin"; mkdir -p "$fakebin"
+log_setcap="$WORK/setcap.log"; : > "$log_setcap"
+cat > "$fakebin/setcap" <<'EOF'
+#!/usr/bin/env bash
+printf 'setcap %s\n' "$*" >> "$FAKE_SETCAP_LOG"
+EOF
+cat > "$fakebin/sudo" <<'EOF'
+#!/usr/bin/env bash
+# 假 sudo：记下调用参数后直接执行后续命令
+printf 'sudo %s\n' "$*" >> "$FAKE_SETCAP_LOG"
+exec "$@"
+EOF
+chmod +x "$fakebin/setcap" "$fakebin/sudo"
+PATH="$fakebin:$PATH" FAKE_SETCAP_LOG="$log_setcap" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" > "$WORK/out1c" 2>&1
+rc=$?
+check "setcap 授权路径退出码 0" test "$rc" -eq 0
+check "安装后调用 setcap cap_net_admin+eip" grep -qF "setcap cap_net_admin+eip $dest/bin/proxyone" "$log_setcap"
+check "成功输出包含已授予 TUN 权限" grep -q "已授予 TUN 权限" "$WORK/out1c"
+check "输出包含 --check-tun-cap 自检提示" grep -q -- "--check-tun-cap" "$WORK/out1c"
 
 # ---------------------------------------------------------------- 用例 2: sha256 校验失败
 dir="$WORK/fixture2"; dest="$WORK/dest2"; make_bad_fixture "$dir"
@@ -87,10 +109,11 @@ check "--system 与 --prefix 冲突退出码非 0" test $? -ne 0
 bash "$SCRIPT" --help > "$WORK/out6" 2>&1
 check "--help 退出码 0" test $? -eq 0
 check "--help 说明 --prefix" grep -q -- "--prefix" "$WORK/out6"
+check "--help 说明 --no-setcap" grep -q -- "--no-setcap" "$WORK/out6"
 
 # ---------------------------------------------------------------- 用例 5: 管道模式（模拟 curl | bash）
 dir="$WORK/fixture1"; dest="$WORK/dest5"
-PROXYONE_DOWNLOAD_BASE="file://$dir" bash -s -- --prefix "$dest" < "$SCRIPT" > "$WORK/out7" 2>&1
+PROXYONE_DOWNLOAD_BASE="file://$dir" bash -s -- --prefix "$dest" --no-setcap < "$SCRIPT" > "$WORK/out7" 2>&1
 check "管道模式（stdin 执行 + 传参）安装成功" test -x "$dest/bin/proxyone"
 
 # ---------------------------------------------------------------- 用例 6: 真实 GitHub latest 下载（可达时执行）
@@ -98,7 +121,7 @@ if [ "${SKIP_NETWORK:-0}" = "1" ]; then
   printf 'skip - 真实下载用例（SKIP_NETWORK=1）\n'
 elif curl -fsS -m 10 -o /dev/null https://github.com >/dev/null 2>&1; then
   dest="$WORK/dest-real"
-  bash "$SCRIPT" --prefix "$dest" > "$WORK/out8" 2>&1
+  bash "$SCRIPT" --prefix "$dest" --no-setcap > "$WORK/out8" 2>&1
   rc=$?
   check "真实下载安装退出码 0" test "$rc" -eq 0
   check "真实二进制已落盘且可执行" test -x "$dest/bin/proxyone"

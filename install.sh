@@ -14,7 +14,8 @@
 #   - 下载遵循 https_proxy / http_proxy 环境变量（curl/wget 原生行为）；
 #   - 安装后用 ldd 冒烟检查缺失动态库（本程序需 glibc >= 2.35 与 OpenSSL 3）；
 #   - 同时写入 XDG 桌面项（默认 ~/.local/share/applications/proxyone.desktop），
-#     应用启动器（KRunner / rofi / wofi 等，Alt+Space 呼出）即可搜索到 proxyone。
+#     应用启动器（KRunner / rofi / wofi 等，Alt+Space 呼出）即可搜索到 proxyone；
+#   - 自动尝试 setcap cap_net_admin+eip 授予 TUN 模式所需权限（失败会提示手动命令）。
 set -euo pipefail
 
 REPO="zhuchentong/proxy-one"
@@ -32,6 +33,7 @@ usage() {
 选项:
   --prefix DIR   安装到 DIR/bin/proxyone（默认 ~/.local）
   --system       安装到 /usr/local/bin（需要 sudo/root 权限）
+  --no-setcap    跳过自动授予 TUN 权限（cap_net_admin）
   -h, --help     显示本帮助
 
 一键安装:
@@ -42,6 +44,7 @@ EOF
 # ---------------------------------------------------------------- 参数解析
 PREFIX=""
 SYSTEM=0
+SETCAP=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix)
@@ -49,6 +52,7 @@ while [ $# -gt 0 ]; do
       PREFIX="$2"; shift 2
       ;;
     --system) SYSTEM=1; shift ;;
+    --no-setcap) SETCAP=0; shift ;;
     -h | --help) usage; exit 0 ;;
     *)
       printf '错误: 未知参数 %s\n\n' "$1" >&2
@@ -117,6 +121,36 @@ fi
 # ---------------------------------------------------------------- 安装
 install_to "${TMP_DL}/${ASSET}" "$INSTALL_DIR" 755 "proxyone"
 
+# ---------------------------------------------------------------- TUN 权限（cap_net_admin）
+if [ "$SETCAP" -eq 1 ]; then
+  log "授予 TUN 权限（cap_net_admin）"
+  CAP_OK=0
+  CAP_ERR=""
+  if ! command -v setcap >/dev/null 2>&1; then
+    CAP_ERR="未找到 setcap 命令（请安装 libcap）"
+  elif [ "$(id -u)" -eq 0 ]; then
+    if setcap cap_net_admin+eip "$INSTALL_DIR/proxyone" 2>/dev/null; then
+      CAP_OK=1
+    else
+      CAP_ERR="setcap 执行失败（文件系统可能不支持扩展属性）"
+    fi
+  elif command -v sudo >/dev/null 2>&1; then
+    if sudo setcap cap_net_admin+eip "$INSTALL_DIR/proxyone"; then
+      CAP_OK=1
+    else
+      CAP_ERR="setcap 执行失败或已取消授权"
+    fi
+  else
+    CAP_ERR="需要 root 或 sudo 才能授予能力"
+  fi
+  if [ "$CAP_OK" -eq 1 ]; then
+    log "已授予 TUN 权限（cap_net_admin）"
+  else
+    printf '警告: 未能自动授予 TUN 权限（%s）；TUN 模式需要该能力，可手动执行:\n  sudo setcap cap_net_admin+eip %s\n' \
+      "$CAP_ERR" "$INSTALL_DIR/proxyone" >&2
+  fi
+fi
+
 # ---------------------------------------------------------------- 桌面项（应用启动器可搜索）
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 if [ "$SYSTEM" -eq 1 ]; then
@@ -156,4 +190,5 @@ esac
 
 log "安装完成: ${INSTALL_DIR}/proxyone"
 printf '启动: %s/proxyone（GUI）或 %s/proxyone --headless（无界面常驻）\n' "$INSTALL_DIR" "$INSTALL_DIR"
+printf 'TUN 权限自检: %s/proxyone --check-tun-cap\n' "$INSTALL_DIR"
 printf '卸载: rm %s/proxyone %s/proxyone.desktop\n' "$INSTALL_DIR" "$DESKTOP_DIR"

@@ -200,6 +200,9 @@ pub struct App {
     pub(crate) exiting: bool,
     /// 系统代理接管意图（持久化到 config，跨重启保持）
     pub(crate) sysproxy_on: bool,
+    /// TUN 权限：当前进程是否已具备 cap_net_admin；可执行文件是否带 filecap
+    pub(crate) tun_cap: bool,
+    pub(crate) tun_cap_disk: bool,
     /// 系统代理同步节流：上次同步时间与强制同步标记
     pub(crate) sysproxy_last: Option<std::time::Instant>,
     pub(crate) sysproxy_resync: bool,
@@ -221,6 +224,8 @@ impl App {
     pub fn new(loaded: config::LoadedConfig) -> Self {
         let dark = loaded.config.general.theme != "light";
         let sysproxy_on = loaded.config.general.sysproxy;
+        let tun_cap = crate::platform::tun_embed::has_cap_net_admin();
+        let tun_cap_disk = crate::platform::tun_auth::binary_has_tun_cap();
         let warnings = loaded.warnings.clone();
         let persisted_cfg = loaded.config.clone();
         let engine = EngineHandle::new(&loaded.config);
@@ -266,6 +271,8 @@ impl App {
             tray: None,
             exiting: false,
             sysproxy_on,
+            tun_cap,
+            tun_cap_disk,
             sysproxy_last: None,
             sysproxy_resync: false,
             update_tx,
@@ -298,6 +305,18 @@ impl App {
             app.notify((
                 format!("已更新到 v{}（原 v{prev}）", crate::update::CURRENT_VERSION),
                 palette(dark).tone(theme::Tone::Success).fg,
+            ));
+        }
+        // 自动更新会替换可执行文件并清掉 filecap：启用 TUN 但缺权限时提醒重新授权
+        if app.cfg.tun.enabled && !app.tun_cap {
+            let text = if app.tun_cap_disk {
+                "TUN 已启用：cap_net_admin 已写入可执行文件，重启 proxyone 后生效"
+            } else {
+                "TUN 已启用但缺少 cap_net_admin：请在「设置 → TUN 权限」授权，或重启后重新授权"
+            };
+            app.notify((
+                text.to_string(),
+                palette(dark).tone(theme::Tone::Warning).fg,
             ));
         }
         // 每 24h 至多一次的启动静默检查

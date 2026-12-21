@@ -88,6 +88,7 @@ curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.
 
 - 默认安装到 `~/.local/bin/proxyone`；`--system` 安装到 `/usr/local/bin`（需 sudo），`--prefix DIR` 自定义位置；
 - 同时写入桌面项（`~/.local/share/applications/proxyone.desktop`），安装后即可在应用启动器（KRunner / rofi / wofi 等，如 Alt+Space 呼出）中搜索 `proxyone`；
+- 安装后自动尝试 `setcap cap_net_admin+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；自动更新替换可执行文件后需重新授权（应用内「设置 → TUN 权限」可一键授权）；
 - 自动下载 GitHub Releases 最新版并校验 sha256；下载遵循 `https_proxy` 环境变量，网络受限时设置代理后重试即可；
 - 需较新发行版（glibc ≥ 2.35、OpenSSL 3），安装后自动检查缺失动态库并提示；
 - 卸载：`rm ~/.local/bin/proxyone ~/.local/share/applications/proxyone.desktop`。
@@ -112,6 +113,7 @@ cargo build --release
 | `--headless` | 无界面常驻模式，日志打印到控制台，`Ctrl+C` 优雅退出 |
 | `--minimized` | 启动后最小化到托盘（开机启动项使用；无托盘宿主时保持窗口可见并记录日志） |
 | `--updated` | 内部参数：自动更新替换完成后延迟启动，等待旧进程释放监听端口 |
+| `--check-tun-cap` | 检查当前二进制是否具备 TUN 权限（`cap_net_admin`）：可用退出码 0，否则 1 并打印授权命令 |
 
 ### 验证
 

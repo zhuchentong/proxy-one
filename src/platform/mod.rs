@@ -54,6 +54,16 @@ pub mod tun_embed;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod tun_exempt;
 
+/// TUN 权限（cap_net_admin）检查与按需授权。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
+#[path = "tun_auth_linux.rs"]
+pub mod tun_auth;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(not(target_os = "linux"))]
+#[path = "tun_auth_stub.rs"]
+pub mod tun_auth;
+
 pub mod desktop;
 pub mod dirs;
 pub mod tray;
