@@ -28,7 +28,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinInet",
     "Win32_System_Threading",
 ] }
-tray-icon = "0.25"
+tray-icon = "0.28"
 
 # Linux 单实例锁（flock）。
 [target.'cfg(not(windows))'.dependencies]
@@ -46,7 +46,7 @@ futures = "0.3.34"
 log = "0.4.35"
 rtnetlink = "0.24.0"
 tproxy-config = "7.0.14"
-tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 tun2proxy = "0.8.8"
 
 # 体积优化：opt-level "z" + fat LTO 实测 13.6MB → 9.8MB（-28%）。

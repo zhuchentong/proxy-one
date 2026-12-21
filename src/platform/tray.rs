@@ -314,7 +314,7 @@ impl TrayHandle {
         }));
 
         let ctx_menu = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
             let msg = if ev.id == show_id {
                 Some(TrayMsg::ShowWindow)
             } else if ev.id == engine_id {
@@ -336,7 +336,7 @@ impl TrayHandle {
                 let _ = tx.send(m);
                 ctx_menu.request_repaint();
             }
-        }));
+        })));
 
         Ok(Self {
             msg_rx: rx,
