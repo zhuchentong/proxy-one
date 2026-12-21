@@ -378,7 +378,7 @@ async fn engine_main(
 /// 豁免清理 / 路由还原），不留「路由已拆分但数据面未启动」的半死状态。
 #[cfg(target_os = "linux")]
 async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Result<TunRuntime> {
-    use crate::platform::{tun_embed, tun_exempt, tun_routes};
+    use crate::platform::{tun_embed, tun_env, tun_exempt, tun_routes};
 
     let t = &cfg.tun;
     if !tun_embed::has_cap_net_admin() {
@@ -386,6 +386,15 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
             std::io::ErrorKind::PermissionDenied,
             "缺少 cap_net_admin：安装时需执行 setcap cap_net_admin+eip <可执行文件>（自动更新后需重新执行）",
         ));
+    }
+    if !tun_env::has_tun_device() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "缺少 /dev/net/tun 设备：请确认内核启用了 TUN 模块（可尝试 sudo modprobe tun）",
+        ));
+    }
+    for advisory in tun_env::environment_advisories() {
+        state.log(LogLevel::Warn, advisory);
     }
     let (spec_opt, warns) =
         TunRouteSpec::from_config(t, crate::platform::tun_routes_spec::detect_default());

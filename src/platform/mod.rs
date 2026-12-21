@@ -64,6 +64,10 @@ pub mod tun_auth;
 #[path = "tun_auth_stub.rs"]
 pub mod tun_auth;
 
+/// TUN 运行环境探测与提示（/dev/net/tun、systemd-resolved、全局 IPv6）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod tun_env;
+
 pub mod desktop;
 pub mod dirs;
 pub mod tray;
