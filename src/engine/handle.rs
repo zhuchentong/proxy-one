@@ -7,7 +7,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::Config;
-use crate::platform::tun_routes_spec as platform_tun_spec;
+use crate::platform::tun_embed::TunEmbedHandle;
+use crate::platform::tun_exempt::ExemptWatcher;
+use crate::platform::tun_routes_spec::TunRouteSpec;
 
 use super::health;
 use super::server;
@@ -163,6 +165,54 @@ impl EngineHandle {
     }
 }
 
+/// TUN 运行期句柄：数据面、路由规格、上游出站豁免（无回环上游时是不碰 nft 的空壳）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct TunRuntime {
+    embed: TunEmbedHandle,
+    spec: TunRouteSpec,
+    exempt: Arc<ExemptWatcher>,
+}
+
+/// TUN 收尾：停数据面（含排水窗口）→ 出站 mark 清零 → 清上游出站豁免 → 路由逆序还原。
+///
+/// 顺序保证：cancel 后 mark 仍非零的窗口内，引擎直连流量打标走旁路表（安全）；
+/// mark 清零必须在路由 revert 之前完成，否则未打标流量会落进残留的拆分路由。
+async fn tun_release(
+    embed: Option<TunEmbedHandle>,
+    spec: &TunRouteSpec,
+    exempt: Option<&ExemptWatcher>,
+    drain_secs: u64,
+    state: &Arc<StateStore>,
+) {
+    if let Some(h) = embed
+        && let Err(e) = crate::platform::tun_embed::stop(h, drain_secs).await
+    {
+        state.log(LogLevel::Warn, format!("TUN 数据面停止异常: {e}"));
+    }
+    super::egress::set_egress_mark(0);
+    if let Some(w) = exempt {
+        w.teardown().await;
+    }
+    match crate::platform::tun_routes::revert(spec).await {
+        Ok(()) => state.log(LogLevel::Info, "TUN 已关闭：路由已还原，网络恢复直连"),
+        Err(e) => state.log(
+            LogLevel::Warn,
+            format!("TUN 路由还原异常: {e}（可用 ip rule/route 手动核查）"),
+        ),
+    }
+}
+
+async fn tun_teardown(rt: TunRuntime, drain_secs: u64, state: &Arc<StateStore>) {
+    tun_release(
+        Some(rt.embed),
+        &rt.spec,
+        Some(&rt.exempt),
+        drain_secs,
+        state,
+    )
+    .await;
+}
+
 async fn engine_main(
     cfg: Arc<Config>,
     state: Arc<StateStore>,
@@ -222,22 +272,15 @@ async fn engine_main(
     ));
     let _ = health_tx.send(()); // 启动即做一轮健康检查
 
-    // ---- TUN 模式：前置检查 → 数据面 + 路由 + 出站打标（失败降级为纯代理模式） ----
-    let mut tun: Option<(
-        crate::platform::tun_embed::TunEmbedHandle,
-        platform_tun_spec::TunRouteSpec,
-    )> = None;
+    // ---- TUN 模式：前置检查 → 数据面 + 路由 + 出站打标 + 上游豁免（失败降级为纯代理模式） ----
+    let mut tun: Option<TunRuntime> = None;
+    // 看门狗的回滚请求（非空原因）；发送端由本函数持有，接收端不会因通道关闭而报错
+    let (tun_abort_tx, mut tun_abort_rx) = watch::channel(String::new());
     if cfg.tun.enabled {
         if cfg.general.sysproxy {
             state.log(
                 LogLevel::Warn,
                 "TUN 与系统代理（sysproxy）同时启用：TUN 已接管全机流量，建议关闭系统代理以避免链路叠加",
-            );
-        }
-        if !crate::platform::tun_embed::has_cap_net_admin() {
-            state.log(
-                LogLevel::Warn,
-                "缺少 cap_net_admin（setcap cap_net_admin+ep <可执行文件>），TUN 可能启动失败",
             );
         }
         // 前置检查先行：其他 TUN / VPN 已接管默认流量，或无法确认时，一律不装路由
@@ -266,15 +309,22 @@ async fn engine_main(
                     );
                 }
                 match tun_setup(&cfg, &state).await {
-                    Ok(pair) => {
+                    Ok(rt) => {
                         state.log(
                             LogLevel::Ok,
                             format!(
                                 "🌐 TUN 已启用：设备 {}，旁路 fwmark {} → 表 {}，fake-IP {}",
-                                pair.1.tun_name, pair.1.fwmark, pair.1.table, cfg.tun.fake_ip_pool
+                                rt.spec.tun_name, rt.spec.fwmark, rt.spec.table, cfg.tun.fake_ip_pool
                             ),
                         );
-                        tun = Some(pair);
+                        // 上游豁免周期刷新（上游重启后规则自动重装）+ 环路看门狗
+                        tokio::spawn(rt.exempt.clone().run(stop_rx.clone()));
+                        tokio::spawn(super::tun_watch::run(
+                            ctx.clone(),
+                            tun_abort_tx.clone(),
+                            stop_rx.clone(),
+                        ));
+                        tun = Some(rt);
                     }
                     Err(e) => {
                         state.log(
@@ -287,25 +337,30 @@ async fn engine_main(
         }
     }
 
-    let _ = stop_rx.changed().await;
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => break,
+            _ = tun_abort_rx.changed() => {
+                let reason = tun_abort_rx.borrow_and_update().clone();
+                if reason.is_empty() {
+                    continue;
+                }
+                state.log(
+                    LogLevel::Error,
+                    format!(
+                        "⛔ TUN 已自动关闭：{reason}。网络已恢复直连，引擎继续以普通代理模式运行（不会自动重试）"
+                    ),
+                );
+                if let Some(rt) = tun.take() {
+                    tun_teardown(rt, 0, &state).await;
+                }
+            }
+        }
+    }
     state.log(LogLevel::Info, "收到停止命令，正在退出…");
     state.set_phase(Phase::Stopping, &addr, None);
-    // TUN teardown：cancel（含排水）→ 出站 mark 清零 → 路由逆序恢复。
-    // 顺序保证：cancel 后 mark 仍非零的窗口内，引擎直连流量打标走旁路表（安全）；
-    // mark 清零必须在路由 revert 之前完成，否则未打标流量会落进残留的拆分路由。
-    if let Some((h, spec)) = tun.take() {
-        if let Err(e) = crate::platform::tun_embed::stop(h, cfg.tun.drain_secs).await {
-            state.log(LogLevel::Warn, format!("TUN 数据面停止异常: {e}"));
-        }
-        super::egress::set_egress_mark(0);
-        if let Err(e) = crate::platform::tun_routes::revert(&spec).await {
-            state.log(
-                LogLevel::Warn,
-                format!("TUN 路由还原异常: {e}（可用 ip rule/route 手动核查）"),
-            );
-        } else {
-            state.log(LogLevel::Info, "TUN 已关闭：路由已还原，网络恢复直连");
-        }
+    if let Some(rt) = tun.take() {
+        tun_teardown(rt, cfg.tun.drain_secs, &state).await;
     }
     srv.abort();
     hlth.abort();
@@ -317,23 +372,24 @@ async fn engine_main(
     state.set_phase(Phase::Stopped, &addr, None);
 }
 
-/// TUN 启用序列：探测默认路由 → 装路由 → 出站打标 → 启动数据面。
+/// TUN 启用序列：权限 / 残留清理 / 基线 → 路由 pre → 上游豁免 → 数据面 →
+/// 路由 post → 自检。
 ///
-/// 任一步失败时回滚已完成步骤（打标清零 / 路由还原），保证不留下
-/// 「路由已拆分但数据面未启动」的半死状态。
+/// 任一步失败都经 [`tun_release`] 回滚已完成步骤（停数据面 / 打标清零 /
+/// 豁免清理 / 路由还原），不留「路由已拆分但数据面未启动」的半死状态。
 #[cfg(target_os = "linux")]
-async fn tun_setup(
-    cfg: &Config,
-    state: &Arc<StateStore>,
-) -> std::io::Result<(
-    crate::platform::tun_embed::TunEmbedHandle,
-    platform_tun_spec::TunRouteSpec,
-)> {
-    use crate::platform::{tun_embed, tun_routes};
+async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Result<TunRuntime> {
+    use crate::platform::{tun_embed, tun_exempt, tun_routes};
 
     let t = &cfg.tun;
+    if !tun_embed::has_cap_net_admin() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "缺少 cap_net_admin：安装时需执行 setcap cap_net_admin+eip <可执行文件>（自动更新后需重新执行）",
+        ));
+    }
     let (spec_opt, warns) =
-        platform_tun_spec::TunRouteSpec::from_config(t, platform_tun_spec::detect_default());
+        TunRouteSpec::from_config(t, crate::platform::tun_routes_spec::detect_default());
     let Some(spec) = spec_opt else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -343,18 +399,48 @@ async fn tun_setup(
     for w in warns {
         state.log(LogLevel::Warn, w);
     }
-    // 顺序关键：① 打标 + fwmark 规则/旁路表（pre，不依赖设备）→ ② 启动数据面
-    // （创建 TUN 设备）→ ③ 拆分路由（post，设备就绪后安装）。pre 先行消除豁免
-    // 空窗：数据面一旦产生流量，本地打标流量立即走旁路表，无循环窗口。
+    // 上次崩溃留下的豁免表：此时 TUN 已不在，规则只会给本机上游流量白白打标
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(tun_exempt::clear_stale_table).await {
+        state.log(
+            LogLevel::Warn,
+            format!("清理上次残留的 TUN 豁免表失败：{e}"),
+        );
+    }
+    // 基线不致命：只用来区分「自检失败是 TUN 造成的」与「链路本来就不通」
+    let baseline_ok = matches!(
+        super::tun_gate::baseline(cfg).await,
+        Ok(c) if super::tun_gate::reachable(c)
+    );
+    // 顺序关键：① 打标 + fwmark 规则/旁路表（pre，不依赖设备）→ ② 上游出站豁免
+    // → ③ 启动数据面（创建 TUN 设备）→ ④ 拆分路由（post，设备就绪后安装）。
+    // pre 与豁免先行消除空窗：数据面一旦产生流量，本机打标流量立即走旁路表。
     super::egress::set_egress_mark(t.fwmark);
     if let Err(e) = tun_routes::pre_apply(&spec).await {
-        super::egress::set_egress_mark(0);
+        tun_release(None, &spec, None, 0, state).await;
         return Err(e);
     }
     let logger: Arc<dyn Fn(&str) + Send + Sync> = {
         let s = state.clone();
         Arc::new(move |m: &str| s.log(LogLevel::Info, m.to_string()))
     };
+    // 无回环上游时 new 返回不碰 nft 的空壳，run/teardown 均为空操作
+    let exempt = match ExemptWatcher::new(t, &cfg.upstreams, logger.clone()) {
+        Ok(w) => Arc::new(w),
+        Err(e) => {
+            tun_release(None, &spec, None, 0, state).await;
+            return Err(e);
+        }
+    };
+    let installed = tokio::task::spawn_blocking({
+        let w = exempt.clone();
+        move || w.install()
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    if let Err(e) = installed {
+        tun_release(None, &spec, Some(&exempt), 0, state).await;
+        return Err(e);
+    }
     let embed_spec = tun_embed::TunEmbedSpec {
         tun_name: spec.tun_name.clone(),
         proxy_url: format!(
@@ -368,31 +454,47 @@ async fn tun_setup(
     let handle = match tun_embed::start(&embed_spec, logger).await {
         Ok(h) => h,
         Err(e) => {
-            // 数据面失败：回滚打标与路由，不留半死状态
-            super::egress::set_egress_mark(0);
-            let _ = tun_routes::revert(&spec).await;
+            tun_release(None, &spec, Some(&exempt), 0, state).await;
             return Err(e);
         }
     };
+    // post 可能已部分安装（如拆分路由），失败时必须全量回滚
     if let Err(e) = tun_routes::post_apply(&spec).await {
-        super::egress::set_egress_mark(0);
-        let _ = tun_embed::stop(handle, 0).await;
-        // post 可能已部分安装（如拆分路由），必须全量 revert
-        let _ = tun_routes::revert(&spec).await;
+        tun_release(Some(handle), &spec, Some(&exempt), 0, state).await;
         return Err(e);
     }
-    Ok((handle, spec))
+    match super::tun_gate::probe(cfg).await {
+        Ok(g) if g.dns_hijacked => {
+            state.log(LogLevel::Info, format!("TUN 自检通过：{}", g.detail));
+        }
+        Ok(g) => state.log(
+            LogLevel::Warn,
+            format!(
+                "TUN 已启用，但 DNS 没有经过 TUN（本机很可能使用回环 stub 解析器）：域名规则不生效，流量按 IP 分流（{}）",
+                g.detail
+            ),
+        ),
+        Err(e) if baseline_ok => {
+            tun_release(Some(handle), &spec, Some(&exempt), 0, state).await;
+            return Err(std::io::Error::other(format!(
+                "启用后自检未通过（{e}），启用前链路正常，已回滚"
+            )));
+        }
+        Err(e) => state.log(
+            LogLevel::Warn,
+            format!("TUN 已启用，但自检未通过（{e}）；启用前链路同样不通，保留 TUN"),
+        ),
+    }
+    Ok(TunRuntime {
+        embed: handle,
+        spec,
+        exempt,
+    })
 }
 
 /// 非 Linux 平台：TUN 数据面不存在，配置误开时给出明确告警。
 #[cfg(not(target_os = "linux"))]
-async fn tun_setup(
-    _cfg: &Config,
-    _state: &Arc<StateStore>,
-) -> std::io::Result<(
-    crate::platform::tun_embed::TunEmbedHandle,
-    platform_tun_spec::TunRouteSpec,
-)> {
+async fn tun_setup(_cfg: &Arc<Config>, _state: &Arc<StateStore>) -> std::io::Result<TunRuntime> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "TUN 仅支持 Linux",

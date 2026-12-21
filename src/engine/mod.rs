@@ -22,6 +22,10 @@ mod server;
 mod socks5;
 mod state;
 mod stream;
+// 仅 Linux 的 TUN 启用序列使用；其余平台不编译调用方
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod tun_gate;
+mod tun_watch;
 mod upstream;
 mod url;
 

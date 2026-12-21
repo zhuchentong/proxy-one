@@ -31,6 +31,28 @@ pub fn bypass_active() -> bool {
     egress_mark() != 0
 }
 
+/// TUN 期间该上游是否禁止转发/探测：本机回环上游尚无出站豁免时为真。
+pub fn upstream_blocked(addr: &str) -> bool {
+    bypass_active() && crate::platform::tun_exempt::is_unprotected(addr)
+}
+
+/// 不打标的 DNS A 记录查询（仅 Linux；TUN 自检用）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub async fn dns_lookup_plain(host: &str) -> std::io::Result<Vec<std::net::Ipv4Addr>> {
+    #[cfg(target_os = "linux")]
+    {
+        imp::lookup_plain(host).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = host;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "TUN 仅支持 Linux",
+        ))
+    }
+}
+
 /// 直连出站统一入口：按 mark 状态选择打标路径或原始路径。
 ///
 /// `addr` 形如 `host:port`（host 可为域名或 IP 字面量）。
@@ -252,9 +274,13 @@ mod imp {
         out
     }
 
-    /// 打标 UDP 查询单个 server 的 A 记录。
-    async fn dns_query_a(server: Ipv4Addr, name: &str) -> std::io::Result<Vec<Ipv4Addr>> {
-        let mark = egress_mark();
+    /// UDP 查询单个 server 的 A 记录；`mark` 为 `Some` 时 socket 打 `SO_MARK`（旁路
+    /// TUN），为 `None` 时不打标（查询会经过 TUN，自检用）。
+    async fn dns_query_a(
+        server: Ipv4Addr,
+        name: &str,
+        mark: Option<u32>,
+    ) -> std::io::Result<Vec<Ipv4Addr>> {
         let query = build_query_a(name)?;
         let send_job = move || -> std::io::Result<(std::os::fd::RawFd, std::net::SocketAddr)> {
             let fd =
@@ -262,7 +288,9 @@ mod imp {
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if let Err(e) = set_mark(fd, mark) {
+            if let Some(mark) = mark
+                && let Err(e) = set_mark(fd, mark)
+            {
                 unsafe { libc::close(fd) };
                 return Err(e);
             }
@@ -285,25 +313,17 @@ mod imp {
         Ok(parse_a_answers(&buf))
     }
 
-    pub(super) async fn resolve_marked(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
-        // IP 字面量直接返回（LAN 直连、CF 候选 IP 均走此分支，不经 DNS）
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![SocketAddr::new(ip, port)]);
-        }
+    /// 依次向 `/etc/resolv.conf` 里的 nameserver 查询 A 记录，取第一个非空结果。
+    async fn lookup_a(host: &str, mark: Option<u32>) -> std::io::Result<Vec<Ipv4Addr>> {
         let servers = nameservers()?;
         let mut last: Option<std::io::Error> = None;
         for server in servers {
-            match dns_query_a(server, host).await {
-                Ok(addrs) if !addrs.is_empty() => {
-                    return Ok(addrs
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
-                        .collect());
-                }
+            match dns_query_a(server, host, mark).await {
+                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
                 Ok(_) => {
                     last = Some(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
-                        format!("{} 无 A 记录", host),
+                        format!("{host} 无 A 记录"),
                     ));
                 }
                 Err(e) => last = Some(e),
@@ -312,6 +332,27 @@ mod imp {
         Err(last.unwrap_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "无可用 nameserver")
         }))
+    }
+
+    pub(super) async fn resolve_marked(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        // IP 字面量直接返回（LAN 直连、CF 候选 IP 均走此分支，不经 DNS）
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let addrs = lookup_a(host, Some(egress_mark())).await?;
+        Ok(addrs
+            .into_iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+            .collect())
+    }
+
+    /// 不打标的 DNS 查询：数据报照常被路由，TUN 激活时即被其 virtual DNS 接管。
+    /// IPv4 字面量原样返回。
+    pub(super) async fn lookup_plain(host: &str) -> std::io::Result<Vec<Ipv4Addr>> {
+        if let Ok(IpAddr::V4(ip)) = host.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        lookup_a(host, None).await
     }
 
     pub(super) async fn connect_out_marked(
