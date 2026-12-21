@@ -1,11 +1,12 @@
-//! TUN 环路看门狗：入口新建连接速率持续异常，且全部上游不可用 → 自动关闭 TUN。
+//! TUN 环路看门狗：入口出现过连接风暴，且随后全部上游不可用 → 自动关闭 TUN。
 //!
-//! 触发后只发一次回滚请求（带原因）并退出，不自动重试；TUN 的关闭与路由还原
-//! 由引擎生命周期（`handle.rs`）完成。
+//! 环路风暴往往在一秒内把数据面会话占满，随后新建连接反而归零；而上游要等
+//! 拨号超时才转 DOWN。两个信号在时间上是错开的，所以这里用「锁存风暴 +
+//! 时间窗」而不是要求两者同时成立。
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
@@ -13,20 +14,19 @@ use super::server::ACCEPTED;
 use super::state::{EngineCtx, HealthStatus};
 
 const TICK: Duration = Duration::from_secs(1);
-/// 每秒新建连接数阈值。正常桌面使用远低于此；本机上游出站成环时，tun2proxy
-/// 的会话会让入口连接数瞬间冲高。阈值待实机验收标定。
+/// 单个 tick（1 秒）内新建连接数达到此值即记为一次风暴。正常桌面使用远低于
+/// 此；环路时数据面的会话会瞬间冲高。阈值待验收标定。
 const BURST_RATE: u64 = 60;
-/// 连续多少个 tick 超阈值才判定为风暴（避免单次突发误判）。
-const BURST_TICKS: u32 = 3;
+/// 风暴之后这么多秒内全部上游不可用，即判定为环路。
+const WINDOW: Duration = Duration::from_secs(15);
 
-/// 运行看门狗；满足「持续突发 + 全部上游 DOWN」时经 `abort` 发出回滚原因并返回。
 pub async fn run(
     ctx: Arc<EngineCtx>,
     abort: watch::Sender<String>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut last = ACCEPTED.load(Ordering::Relaxed);
-    let mut burst = 0u32;
+    let mut burst_at: Option<Instant> = None;
     loop {
         tokio::select! {
             _ = stop.changed() => break,
@@ -35,12 +35,14 @@ pub async fn run(
         let now = ACCEPTED.load(Ordering::Relaxed);
         let rate = now.saturating_sub(last);
         last = now;
-        if rate < BURST_RATE {
-            burst = 0;
-            continue;
+        if rate >= BURST_RATE {
+            burst_at = Some(Instant::now());
         }
-        burst += 1;
-        if burst < BURST_TICKS {
+        let Some(at) = burst_at else {
+            continue;
+        };
+        if at.elapsed() > WINDOW {
+            burst_at = None;
             continue;
         }
         let all_down = !ctx.cfg.upstreams.is_empty()
@@ -50,9 +52,8 @@ pub async fn run(
                 .iter()
                 .all(|s| matches!(s, HealthStatus::Down));
         if all_down {
-            let _ = abort.send(
-                "入口新建连接速率持续过高（疑似本机上游出站环路），且全部上游不可用".to_string(),
-            );
+            let _ = abort
+                .send("入口出现过连接风暴（疑似本机上游出站环路），且全部上游不可用".to_string());
             break;
         }
     }
