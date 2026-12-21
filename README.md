@@ -384,68 +384,92 @@ strategy = "latency"       # 全局默认排序：latency | throughput
 ## 项目结构
 
 ```text
+Cargo.toml              workspace 根：根 package proxyone（唯一的二进制 crate）+ crates/* 成员；共享依赖版本只在 [workspace.dependencies] 声明
 src/
-  main.rs            入口：CLI 参数（--daemon / --headless / --minimized / --updated / --check-tun-cap）、单实例锁、GUI/daemon 启动
-  protocol.rs        本地 IPC 协议：JSON Lines 请求/响应/事件、RuntimeView、日志 epoch 与时间线 wire DTO
-  daemon.rs          Linux 后台守护进程：配置/引擎/系统代理/TUN/更新、Unix socket 服务与动作 worker
-  client/            统一 Backend 接口：Linux RemoteBackend（IPC 重连/事件缓存）与 Windows LocalBackend（进程内引擎）
-  config.rs          TOML 配置模型与加载/保存（带默认值回退与单元测试）
-  httpc.rs           最小 HTTPS 客户端（native-tls，支持经网关 CONNECT 隧道）
-  util.rs            通用小工具（字节数人性化展示、监听地址校验等）
-  update.rs          自动更新：GitHub Releases 检查、经网关优先下载、原子替换
-  platform/          平台抽象层：业务层只面向统一 API，平台差异不出本层
-    mod.rs           模块开关：autostart / sysproxy 按 #[cfg] + #[path] 文件对切换
-    dirs.rs          用户数据/配置目录与 XDG 基目录解析
-    desktop.rs       桌面互操作：文件管理器/文本编辑器打开路径
-    autostart_windows.rs  开机启动（Windows）：HKCU Run 注册表读写 + 路径自愈与改名迁移
-    autostart_linux.rs    开机启动（Linux）：XDG autostart 桌面项
-    sysproxy_windows.rs   系统代理（Windows）：WinINet 注册表 + 快照恢复/崩溃自愈/冲突保护
-    sysproxy_linux.rs     系统代理（Linux）：environment.d 片段写入
-    instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\proxyone
-    instance_linux.rs     单实例锁（Linux）：data_dir 锁文件 + flock
-    tray.rs           托盘：状态图标/右键菜单（Windows 原生，Linux KSNI/D-Bus，含停止代理服务）
-    gui_activation.rs Linux GUI 单实例本地激活通道（%t/proxyone-gui.sock，SO_PEERCRED）
-    tun_auth_linux.rs / tun_auth_stub.rs  TUN 权限（cap_net_admin）检测、按需授权与更新后重授
-    tun_embed.rs      tun2proxy 数据面嵌入（TUN 转发内核会话生命周期）
-    tun_routes_linux.rs / tun_routes_spec.rs / tun_routes_stub.rs  TUN 拆分路由规格与 Linux rtnetlink 安装/回滚
-    tun_exempt.rs / tun_exempt_linux.rs  回环上游出站豁免：进程/cgroup 识别、nft 规则与监听刷新
-    tun_conflict.rs   TUN 启用前置检查（其他 VPN/TUN 是否已接管默认流量）
-    tun_env.rs        TUN 运行环境探测与提示（/dev/net/tun、systemd-resolved、全局 IPv6）
-  ui/
-    ui.rs            App 状态与 eframe 编排（logic 托盘/关闭拦截 + 布局）
-    update_flow.rs   自动更新的 UI 编排：检查/下载后台线程与状态机
-    cards.rs         主界面视图与卡片：状态卡 / 上游卡 / 添加 / 日志 / 页脚
-    logs.rs          独立日志页：关键字与级别筛选、命中计数与筛选复制
-    stats.rs         独立统计页：按上游汇总健康状态、流量、速率与峰值
-    settings.rs      独立设置页：通用 / 健康检查 / 关于与更新
-    rules.rs         独立转发规则页：三态规则编辑、单条测试与 CF 池摘要
-    cf_pool.rs       独立 CF 优选页：池启停、策略、刷新状态与候选明细
-    window_state.rs  窗口尺寸持久化：window.json 读写（防抖落盘）
-    theme.rs         明暗两套配色、Visuals 定制、中文字体加载
-    widgets.rs       基础组件：卡片、胶囊徽章、拨动开关、按钮、日志着色
-  engine/
-    handle.rs        引擎生命周期（后台线程 + tokio runtime、启停控制）
-    state.rs         共享状态：快照、200 条日志环、EngineCtx
-    rates.rs         流量速率采样：每秒差分累计字节 → 当前速率与峰值
-    filelog.rs       日志落盘：追加写 + 5MB 轮转
-    server.rs        入站监听 + 首字节协议嗅探（0x05 SOCKS5 / HTTP / 0x04 拒绝）
-    http.rs          入站 HTTP：CONNECT 隧道、绝对 URI 改写、hop-by-hop 剥离
-    socks5.rs        入站 SOCKS5：无认证握手 + CONNECT
-    router.rs        上游选择：优先级排序纯函数 + 连接级故障就地切换
-    egress.rs        直连出站打标（SO_MARK 旁路 TUN）与内部 DNS 解析
-    tun_gate.rs      TUN 启用闸门：基线探测 → 启用后 5 秒自检 → 失败回滚
-    tun_watch.rs     环路看门狗：同一目标 1 秒 ≥30 次且全部上游 Down → 自动关闭 TUN
-    ruletest.rs      单条规则连通性测试：按出站路径建连，结果写日志与规则运行态
-    health.rs        健康检查循环 + 滞后阈值状态转移纯函数
-    cf.rs            转发规则下的 CF 优选池：采集/验证/吞吐/持久化/调度与惰性验证
-    upstream.rs      上游拨号入口：协议探测/缓存 + DialError 分级
-    upstream/
-      dial_http.rs   HTTP CONNECT 上游拨号（含 Basic 认证）
-      dial_socks5.rs SOCKS5 上游拨号（RFC 1929 用户名/密码认证）
-      mock.rs        测试专用 mock 上游（仅测试构建编译）
-    b64.rs           标准带填充的 Base64 编码（认证头用）
-    stream.rs        隧道流工具：PrefixedStream（前缀回放）、read_head、CountingStream（流量实时记账）
-    url.rs           host:port / authority / 探测 URL 解析
+  main.rs                入口：CLI 参数（--daemon / --headless / --minimized / --updated / --check-tun-cap）、单实例锁、分发到 daemon / 无界面模式 / GUI
+crates/                 依赖方向：types <- protocol <- ipc；core 只依赖 types；daemon / client 依赖 core + protocol + ipc；gui 依赖 client + core + protocol
+  proxyone-types/        纯数据模型（只依赖 serde）：配置结构、引擎可观测状态、目录约定与版本号
+    config.rs            config.toml 的数据结构、默认值、加载错误类型与配置文件定位
+    engine/state.rs      快照、日志条目、阶段、健康状态、规则运行态与时间线格子
+    engine/cf.rs         CF 优选池的可观测状态：池状态、任务统计与进度、候选摘要
+    paths.rs             用户数据/配置目录与 XDG 基目录解析
+    version.rs           版本号唯一来源（CURRENT_VERSION）
+  proxyone-protocol/     本地 IPC wire 协议（只依赖 types）：JSON Lines 请求/响应/事件、RuntimeView、日志 epoch 与时间线 wire DTO
+  proxyone-ipc/          IPC 客户端底座：控制 socket 路径、握手 + SO_PEERCRED 同用户校验的一次性直连客户端（DirectClient）
+  proxyone-core/         后台核心：配置持久化、代理引擎、自动更新与系统侧平台能力
+    config.rs            TOML 配置的读取 / 清洗 / 迁移 / 写回（备份、revision 与即改即存字段）
+    update.rs            自动更新：GitHub Releases 检查、经网关优先下载、原子替换
+    httpc.rs             最小 HTTPS 客户端（native-tls，支持经网关 CONNECT 隧道）
+    util.rs              通用小工具（字节数人性化展示、监听地址校验等）
+    headless.rs          非 Linux 的无界面常驻模式：进程内引擎 + Ctrl+C / SIGTERM 优雅退出
+    platform/            系统侧平台层：业务层只面向统一 API，平台差异不出本层
+      mod.rs             模块开关：autostart / sysproxy / instance 按 #[cfg] + #[path] 文件对切换
+      desktop.rs         桌面互操作：文件管理器/文本编辑器打开路径
+      autostart_windows.rs  开机启动（Windows）：HKCU Run 注册表读写 + 路径自愈与改名迁移
+      autostart_linux.rs    开机启动（Linux）：XDG autostart 桌面项
+      sysproxy_windows.rs   系统代理（Windows）：WinINet 注册表 + 快照恢复/崩溃自愈/冲突保护
+      sysproxy_linux.rs     系统代理（Linux）：environment.d 片段写入
+      instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\proxyone
+      instance_linux.rs     单实例锁（Linux）：data_dir 锁文件 + flock
+      tun_auth_linux.rs / tun_auth_stub.rs  TUN 权限（cap_net_admin）检测、按需授权与更新后重授
+      tun_embed.rs      tun2proxy 数据面嵌入（TUN 转发内核会话生命周期）
+      tun_routes_linux.rs / tun_routes_spec.rs / tun_routes_stub.rs  TUN 拆分路由规格与 Linux rtnetlink 安装/回滚
+      tun_exempt.rs / tun_exempt_linux.rs  回环上游出站豁免：进程/cgroup 识别、nft 规则与监听刷新
+      tun_conflict.rs   TUN 启用前置检查（其他 VPN/TUN 是否已接管默认流量）
+      tun_env.rs        TUN 运行环境探测与提示（/dev/net/tun、systemd-resolved、全局 IPv6）
+    engine/              代理引擎
+      handle.rs        引擎生命周期（后台线程 + tokio runtime、启停控制）
+      state.rs         运行时共享状态：快照、200 条日志环、EngineCtx（数据类型在 proxyone-types）
+      rates.rs         流量速率采样：每秒差分累计字节 → 当前速率与峰值
+      filelog.rs       日志落盘：追加写 + 5MB 轮转
+      server.rs        入站监听 + 首字节协议嗅探（0x05 SOCKS5 / HTTP / 0x04 拒绝）
+      http.rs          入站 HTTP：CONNECT 隧道、绝对 URI 改写、hop-by-hop 剥离
+      socks5.rs        入站 SOCKS5：无认证握手 + CONNECT
+      router.rs        上游选择：优先级排序纯函数 + 连接级故障就地切换
+      egress.rs        直连出站打标（SO_MARK 旁路 TUN）与内部 DNS 解析
+      tun_gate.rs      TUN 启用闸门：基线探测 → 启用后 5 秒自检 → 失败回滚
+      tun_watch.rs     环路看门狗：同一目标 1 秒 ≥30 次且全部上游 Down → 自动关闭 TUN
+      ruletest.rs      单条规则连通性测试：按出站路径建连，结果写日志与规则运行态
+      health.rs        健康检查循环 + 滞后阈值状态转移纯函数
+      cf.rs            转发规则下的 CF 优选池：采集/验证/吞吐/持久化/调度与惰性验证
+      upstream.rs      上游拨号入口：协议探测/缓存 + DialError 分级
+      upstream/
+        dial_http.rs   HTTP CONNECT 上游拨号（含 Basic 认证）
+        dial_socks5.rs SOCKS5 上游拨号（RFC 1929 用户名/密码认证）
+        mock.rs        测试专用 mock 上游（仅测试构建编译）
+      b64.rs           标准带填充的 Base64 编码（认证头用）
+      stream.rs        隧道流工具：PrefixedStream（前缀回放）、read_head、CountingStream（流量实时记账）
+      url.rs           host:port / authority / 探测 URL 解析
+  proxyone-daemon/       Linux 后台守护进程（lib.rs，仅 Linux）：配置/引擎/系统代理/TUN/更新、Unix socket 服务与动作 worker；不依赖 client / GUI
+  proxyone-client/       统一 Backend 接口：Linux RemoteBackend（IPC 重连/事件缓存）与 Windows LocalBackend（进程内引擎）
+    lib.rs              Backend 抽象、事件与结果类型
+    local.rs            进程内后端：直接持有引擎
+    remote.rs           daemon IPC 客户端：长连接、事件订阅与断线重连；托盘直连动作（tray_*_direct）
+  proxyone-gui/          桌面界面（egui/eframe）：页面与交互、托盘、窗口显隐与激活通道
+    lib.rs              对外入口：run_gui_local / run_gui_remote 与激活通道
+    runner.rs           GUI 进程入口：组装窗口、主题、字体与托盘后进入事件循环
+    platform/           界面侧平台层
+      tray.rs           托盘：状态图标/右键菜单（Windows 原生，Linux KSNI/D-Bus，含停止代理服务）
+      window_control.rs 主窗口显示/隐藏控制
+      gui_activation.rs Linux GUI 单实例本地激活通道（%t/proxyone-gui.sock，SO_PEERCRED）
+    ui.rs               App 状态与 eframe 编排（logic 托盘/关闭拦截 + 布局）
+    ui/
+      update_flow.rs    自动更新的 UI 编排：检查/下载后台线程与状态机
+      cards.rs          主界面视图与卡片：状态卡 / 上游卡 / 添加 / 日志 / 页脚
+      nav.rs            侧边导航栏：页面切换、主题切换与 SVG 矢量图标
+      logs.rs           独立日志页：关键字与级别筛选、命中计数与筛选复制
+      stats.rs          独立统计页：按上游汇总健康状态、流量、速率与峰值
+      settings.rs       独立设置页：通用 / 健康检查 / 关于与更新
+      rules.rs          独立转发规则页：三态规则编辑、单条测试与 CF 池摘要
+      cf_pool.rs        独立 CF 优选页：池启停、策略、刷新状态与候选明细
+      dialogs.rs        全局浮层：toast、配置修正详情、覆盖确认与关闭确认
+      window_state.rs   窗口尺寸持久化：window.json 读写（防抖落盘）
+      theme.rs          明暗两套配色、Visuals 定制、中文字体加载
+      widgets.rs        基础组件：卡片、胶囊徽章、拨动开关、按钮、日志着色
+      style_guard_tests.rs  样式守卫测试：页面代码不得绕过主题 token 直接写色值/字号/圆角/间距
+tests/
+  test_install.sh         install.sh 行为测试（隔离 HOME/XDG，不触碰真实用户目录）
+  test_dep_boundaries.sh  crate 分层门禁：用 cargo tree 断言依赖方向（CI 也运行）
 ```
 
 ## 构建与开发
@@ -454,7 +478,9 @@ src/
 cargo build --release
 ```
 
-产物为自包含单文件 `target/release/proxyone`（Windows 为 `proxyone.exe`）。单元测试：`cargo test`（覆盖配置解析、版本号比较、GitHub 资产筛选、sha256 解析、URL/authority 解析、HTTP 改写语义、路由候选排序、健康检查滞后转移、头部读取器等，另含平台专属用例）。
+产物为自包含单文件 `target/release/proxyone`（Windows 为 `proxyone.exe`）。单元测试：`cargo test --workspace`（覆盖配置解析、版本号比较、GitHub 资产筛选、sha256 解析、URL/authority 解析、HTTP 改写语义、路由候选排序、健康检查滞后转移、头部读取器等，另含平台专属用例）。
+
+> workspace 的默认成员只有根 package：`cargo test` / `cargo clippy` 不带 `--workspace` 时只覆盖根 crate（它本身没有测试），在本仓库开发请始终带 `--workspace`。crate 分层门禁：`bash tests/test_dep_boundaries.sh`。
 
 ### Linux 构建依赖（Manjaro / Arch）
 

@@ -1,0 +1,36 @@
+[package]
+name = "proxyone-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "proxyone 桌面界面：eframe 应用、托盘、窗口显隐与 Sway 激活通道"
+publish = false
+
+[dependencies]
+proxyone-client = { workspace = true }
+proxyone-core = { workspace = true }
+proxyone-protocol = { workspace = true }
+proxyone-types = { workspace = true }
+anyhow.workspace = true
+chrono.workspace = true
+# 渲染器实测必须用 wgpu：glow 在部分 NVIDIA/Windows 组合下整屏空白（2026-09 实测回退）。
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts"] }
+egui_extras = { version = "0.36", features = ["svg"] }
+serde.workspace = true
+serde_json.workspace = true
+
+# Windows 托盘：tray-icon 默认后端。
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+
+# Linux 需要 x11/wayland 窗口后端（winit 默认无后端时报 platform not supported）。
+# Linux 托盘走 ksni（纯 Rust zbus 的 D-Bus SNI，后端自管工作线程），
+# 无需 GTK/libappindicator/libxdo 系统库；ksni 特性自动启用 muda 的
+# snapshot 能力（菜单以线程安全快照经 D-Bus 暴露，点击回调同 Windows 路径）。
+# 菜单运行于 muda noop 后端：无 GTK 主循环，菜单项状态存于 muda 层。
+# libc：GUI 激活通道的 SO_PEERCRED 同用户校验。
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["x11", "wayland"] }
+libc = { workspace = true }
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }

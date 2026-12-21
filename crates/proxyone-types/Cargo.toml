@@ -1,0 +1,14 @@
+[package]
+name = "proxyone-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ProxyOne 共享数据模型：配置、引擎快照、目录约定与版本号"
+publish = false
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+toml.workspace = true

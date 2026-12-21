@@ -1,19 +1,34 @@
 [package]
 name = "proxyone"
+version.workspace = true
+edition.workspace = true
+description = "Lightweight proxy failover gateway: mixed HTTP/SOCKS5 entry that aggregates prioritized upstream proxies with health-checked automatic failover."
+repository.workspace = true
+license.workspace = true
+
+# 单仓库 + Cargo workspace：根 package 仍是唯一的二进制 crate `proxyone`，
+# 其余成员在 crates/ 下按职责拆分（types / protocol / ipc / core / daemon / client / gui）。
+[workspace]
+members = ["crates/*"]
+
+# 所有成员共用的包元数据与依赖版本：版本号只在这里改一处。
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
-description = "Lightweight proxy failover gateway: mixed HTTP/SOCKS5 entry that aggregates prioritized upstream proxies with health-checked automatic failover."
-repository = "https://github.com/zhuchentong/proxy-one"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/zhuchentong/proxy-one"
 
-[dependencies]
+[workspace.dependencies]
+proxyone-client = { path = "crates/proxyone-client" }
+proxyone-core = { path = "crates/proxyone-core" }
+proxyone-daemon = { path = "crates/proxyone-daemon" }
+proxyone-gui = { path = "crates/proxyone-gui" }
+proxyone-ipc = { path = "crates/proxyone-ipc" }
+proxyone-protocol = { path = "crates/proxyone-protocol" }
+proxyone-types = { path = "crates/proxyone-types" }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# TunConfig 解析（fake_ip_pool/bypass_cidrs）；版本跟随 tproxy-config 传递依赖，避免双版本
-cidr = "0.3.2"
-eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts"] }
-egui_extras = { version = "0.36", features = ["svg"] }
-native-tls = "0.2"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -21,38 +36,22 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros", "signal"] }
 toml = "1"
 
-[target.'cfg(windows)'.dependencies]
-winreg = "0.52"
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Networking_WinInet",
-    "Win32_System_Threading",
-] }
-tray-icon = "0.28"
+[dependencies]
+# 根 crate 只做 CLI 分发；能力实现都在 workspace 成员里，不直接依赖第三方库。
+proxyone-client.workspace = true
+proxyone-core.workspace = true
+proxyone-gui.workspace = true
 
-# Linux 单实例锁（flock）。
-[target.'cfg(not(windows))'.dependencies]
-libc = "0.2"
-
-# Linux 需要 x11/wayland 窗口后端（winit 默认无后端时报 platform not supported）。
-# 渲染器实测必须用 wgpu：glow 在部分 NVIDIA/Windows 组合下整屏空白（2026-09 实测回退）。
-# Linux 托盘走 ksni（纯 Rust zbus 的 D-Bus SNI，后端自管工作线程），
-# 无需 GTK/libappindicator/libxdo 系统库；ksni 特性自动启用 muda 的
-# snapshot 能力（菜单以线程安全快照经 D-Bus 暴露，点击回调同 Windows 路径）。
-# 菜单运行于 muda noop 后端：无 GTK 主循环，菜单项状态存于 muda 层。
+# daemon 仅 Linux（见 crates/proxyone-daemon）；GUI 后端（eframe / tray-icon）的
+# 平台声明在 crates/proxyone-gui。
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.36", default-features = false, features = ["x11", "wayland"] }
-futures = "0.3.34"
-log = "0.4.35"
-rtnetlink = "0.24.0"
-tproxy-config = "7.0.14"
-tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
-tun2proxy = "0.8.8"
+proxyone-daemon = { workspace = true }
 
 # 体积优化：opt-level "z" + fat LTO 实测 13.6MB → 9.8MB（-28%）。
 # 刻意不用 panic = "abort"（可再省 ~0.7MB）：tokio 依赖 unwinding 把单条
 # 连接任务的 panic 隔离为 JoinError，abort 会把「一个坏连接」放大成
 # 「整个网关+GUI 立即退出」，对故障切换网关是错误的取舍。
+# profile 只在 workspace 根生效：fat LTO 跨 crate 生效，拆分后二进制体积基本不变（实测 +0.3%）。
 [profile.release]
 opt-level = "z"
 lto = true

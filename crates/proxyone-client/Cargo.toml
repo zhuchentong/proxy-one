@@ -1,0 +1,18 @@
+[package]
+name = "proxyone-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "proxyone GUI 后端抽象：Linux 的 daemon IPC 客户端（RemoteBackend）与进程内引擎后端（LocalBackend）"
+publish = false
+
+[dependencies]
+proxyone-core = { workspace = true }
+proxyone-ipc = { workspace = true }
+proxyone-protocol = { workspace = true }
+proxyone-types = { workspace = true }
+
+# RemoteBackend（Unix socket 长连接与事件订阅）只在类 Unix 平台编译。
+[target.'cfg(unix)'.dependencies]
+serde_json = { workspace = true }

@@ -285,52 +285,92 @@ priority = 2
 ## Project layout
 
 ```text
+Cargo.toml              Workspace root: the root package proxyone (the only binary crate) + members under crates/*; shared dependency versions live in [workspace.dependencies]
 src/
-  main.rs               Entry: CLI args (--daemon / --headless / --minimized / --updated / --check-tun-cap), single-instance lock, GUI/daemon startup
-  protocol.rs           Local IPC protocol: JSON Lines requests/responses/events, RuntimeView, log epoch & timeline wire DTOs
-  daemon.rs             Linux background daemon: config/engine/sysproxy/TUN/update, Unix socket server & action worker
-  client/               Unified Backend API: Linux RemoteBackend (IPC reconnect/event cache) & Windows LocalBackend (in-process engine)
-  config.rs             TOML config model, load/save (defaults fallback + unit tests)
-  httpc.rs              Minimal HTTPS client (native-tls, CONNECT tunnel via the gateway)
-  util.rs               Small utilities (human-readable byte formatting, etc.)
-  update.rs             Auto-update: GitHub Releases check, gateway-first download, atomic replacement
-  platform/             Platform layer: business code targets one API; platform details stay here
-    mod.rs              Module switch: autostart / sysproxy via #[cfg] + #[path] file pairs
-    dirs.rs             User data/config directories & XDG base-dir resolution
-    desktop.rs          Desktop interop: open paths in file manager / text editor
-    autostart_windows.rs  Run at login (Windows): HKCU Run registry + path self-healing & rename migration
-    autostart_linux.rs    Run at login (Linux): XDG autostart desktop entry
-    sysproxy_windows.rs   System proxy (Windows): WinINet registry + snapshot/crash-healing/conflict protection
-    sysproxy_linux.rs     System proxy (Linux): environment.d snippet
-    tray.rs             Tray: three-state icon / context menu (Windows native, Linux KSNI/D-Bus, incl. stop daemon)
-    gui_activation.rs Linux GUI single-instance activation socket (%t/proxyone-gui.sock, SO_PEERCRED)
-  ui/
+  main.rs                Entry: CLI args (--daemon / --headless / --minimized / --updated / --check-tun-cap), single-instance lock, dispatch to daemon / headless / GUI
+crates/                 Dependency direction: types <- protocol <- ipc; core depends on types only; daemon / client depend on core + protocol + ipc; gui depends on client + core + protocol
+  proxyone-types/        Pure data models (serde only): config schema, observable engine state, directory conventions, version
+    config.rs            config.toml schema, defaults, load-error type and config file lookup
+    engine/state.rs      Snapshot, log entries, phase, health status, rule runtime state and timeline cells
+    engine/cf.rs         Observable CF pool state: pool status, job stats/progress, candidate summary
+    paths.rs             User data/config directories and XDG base-dir resolution
+    version.rs           Single source of truth for the version (CURRENT_VERSION)
+  proxyone-protocol/     Local IPC wire protocol (depends on types only): JSON Lines requests/responses/events, RuntimeView, log epoch & timeline wire DTOs
+  proxyone-ipc/          IPC client base: control socket path and the one-shot DirectClient (handshake + SO_PEERCRED same-user check)
+  proxyone-core/         Backend core: config persistence, proxy engine, auto-update and system-side platform code
+    config.rs            TOML config load / sanitize / migrate / save (backups, revision, immediately-persisted fields)
+    update.rs            Auto-update: GitHub Releases check, gateway-first download, atomic replacement
+    httpc.rs             Minimal HTTPS client (native-tls, CONNECT tunnel via the gateway)
+    util.rs              Small utilities (human-readable byte formatting, listen address validation)
+    headless.rs          Headless mode for non-Linux: in-process engine + graceful exit on Ctrl+C / SIGTERM
+    platform/            Platform layer (system side): business code targets one API; platform details stay here
+      mod.rs             Module switch: autostart / sysproxy / instance via #[cfg] + #[path] file pairs
+      desktop.rs         Desktop interop: open paths in file manager / text editor
+      autostart_windows.rs  Run at login (Windows): HKCU Run registry + path self-healing & rename migration
+      autostart_linux.rs    Run at login (Linux): XDG autostart desktop entry
+      sysproxy_windows.rs   System proxy (Windows): WinINet registry + snapshot/crash-healing/conflict protection
+      sysproxy_linux.rs     System proxy (Linux): environment.d snippet
+      instance_windows.rs   Single-instance lock (Windows): named mutex Global\proxyone
+      instance_linux.rs     Single-instance lock (Linux): data_dir lock file + flock
+      tun_auth_linux.rs / tun_auth_stub.rs  TUN capability (cap_net_admin) detection, on-demand grant and re-grant after update
+      tun_embed.rs      Embedded tun2proxy data plane (TUN forwarding session lifecycle)
+      tun_routes_linux.rs / tun_routes_spec.rs / tun_routes_stub.rs  TUN split-routing spec and Linux rtnetlink install/rollback
+      tun_exempt.rs / tun_exempt_linux.rs  Loopback-upstream egress exemption: process/cgroup detection, nft rules and listener refresh
+      tun_conflict.rs   Pre-flight TUN check (whether another VPN/TUN already owns the default route)
+      tun_env.rs        TUN environment probing and hints (/dev/net/tun, systemd-resolved, global IPv6)
+    engine/              Proxy engine
+      handle.rs          Engine lifecycle (background thread + tokio runtime, start/stop)
+      state.rs           Shared runtime state: snapshot, 200-entry log ring, EngineCtx (data types live in proxyone-types)
+      rates.rs           Traffic rate sampling: 1 s deltas over cumulative bytes → current rate & peak
+      filelog.rs         Log persistence: append + 5 MB rotation
+      server.rs          Inbound listener + first-byte protocol sniffing (0x05 SOCKS5 / HTTP / 0x04 rejected)
+      http.rs            Inbound HTTP: CONNECT tunnels, absolute-URI rewrite, hop-by-hop stripping
+      socks5.rs          Inbound SOCKS5: no-auth handshake + CONNECT
+      router.rs          Upstream selection: priority-ordered pure fn + in-place per-connection failover
+      egress.rs          Direct egress marking (SO_MARK to bypass TUN) and internal DNS resolution
+      tun_gate.rs        TUN enable gate: baseline probe → 5 s self-check → rollback on failure
+      tun_watch.rs       Loop watchdog: ≥30 hits/s on one target with every upstream Down → auto-disable TUN
+      ruletest.rs        Single-rule connectivity test: dial via the rule's egress path, log the result
+      health.rs          Health-check loop + hysteresis transitions (pure fns)
+      cf.rs              CF optimized-IP pool for routing rules: collect/verify/throughput/persist/schedule + lazy revalidation
+      upstream.rs        Upstream dial entry: protocol probe/cache + DialError classification
+      upstream/
+        dial_http.rs     HTTP CONNECT upstream dialing (with Basic auth)
+        dial_socks5.rs   SOCKS5 upstream dialing (RFC 1929 username/password)
+        mock.rs          Test-only mock upstream (compiled in test builds only)
+      b64.rs             Standard padded Base64 (for auth headers)
+      stream.rs          Tunnel stream utilities: PrefixedStream (prefix replay), read_head, CountingStream (live traffic accounting)
+      url.rs             host:port / authority / probe-URL parsing
+  proxyone-daemon/       Linux background daemon (lib.rs, Linux only): config/engine/sysproxy/TUN/update, Unix socket server & action worker; never depends on client / GUI
+  proxyone-client/       Unified Backend API: Linux RemoteBackend (IPC reconnect/event cache) & Windows LocalBackend (in-process engine)
+    lib.rs              Backend abstraction, events and result types
+    local.rs            In-process backend: owns the engine directly
+    remote.rs           Daemon IPC client: long-lived connection, event subscription and reconnect; tray direct actions (tray_*_direct)
+  proxyone-gui/          Desktop UI (egui/eframe): pages and interaction, tray, window show/hide and activation channel
+    lib.rs              Public entry: run_gui_local / run_gui_remote and the activation channel
+    runner.rs           GUI process entry: assembles window, theme, fonts and tray, then runs the event loop
+    platform/           Platform layer (UI side)
+      tray.rs           Tray: status icon / context menu (Windows native, Linux KSNI/D-Bus, incl. stop daemon)
+      window_control.rs Main-window show/hide control
+      gui_activation.rs Linux GUI single-instance activation socket (%t/proxyone-gui.sock, SO_PEERCRED)
     ui.rs               App state & eframe orchestration (logic: tray/close interception + layout)
-    update_flow.rs      Update UI orchestration: check/download threads & state machine
-    cards.rs            Main view & cards: status / upstream / add / logs / footer
-    logs.rs             Dedicated log page: keyword & level filters, match count, filtered copy
-    stats.rs            Dedicated statistics page: per-upstream health, traffic, rate & peak
-    settings.rs         Settings page: general / health check / about & updates
-    theme.rs            Dark/light palettes, Visuals tuning, CJK font loading
-    widgets.rs          Basic widgets: cards, pill badges, toggle switch, buttons, log coloring
-  engine/
-    handle.rs           Engine lifecycle (background thread + tokio runtime, start/stop)
-    state.rs            Shared state: snapshot, 200-entry log ring, EngineCtx
-    rates.rs            Traffic rate sampling: 1 s deltas over cumulative bytes → current rate & peak
-    filelog.rs          Log persistence: append + 5 MB rotation
-    server.rs           Inbound listener + first-byte protocol sniffing (0x05 SOCKS5 / HTTP / 0x04 rejected)
-    http.rs             Inbound HTTP: CONNECT tunnels, absolute-URI rewrite, hop-by-hop stripping
-    socks5.rs           Inbound SOCKS5: no-auth handshake + CONNECT
-    router.rs           Upstream selection: priority-ordered pure fn + in-place per-connection failover
-    health.rs           Health-check loop + hysteresis transitions (pure fns)
-    upstream.rs         Upstream dial entry: protocol probe/cache + DialError classification
-    upstream/
-      dial_http.rs      HTTP CONNECT upstream dialing (with Basic auth)
-      dial_socks5.rs    SOCKS5 upstream dialing (RFC 1929 username/password)
-      mock.rs           Test-only mock upstream (compiled in test builds only)
-    b64.rs              Standard padded Base64 (for auth headers)
-    stream.rs           Tunnel stream utilities: PrefixedStream (prefix replay), read_head, CountingStream (live traffic accounting)
-    url.rs              host:port / authority / probe-URL parsing
+    ui/
+      update_flow.rs    Update UI orchestration: check/download threads & state machine
+      cards.rs          Main view & cards: status / upstream / add / logs / footer
+      nav.rs            Side navigation: page switching, theme toggle and SVG vector icons
+      logs.rs           Dedicated log page: keyword & level filters, match count, filtered copy
+      stats.rs          Dedicated statistics page: per-upstream health, traffic, rate & peak
+      settings.rs       Settings page: general / health check / about & updates
+      rules.rs          Dedicated routing-rules page: tri-state rule editing, per-rule test & CF pool summary
+      cf_pool.rs        Dedicated CF pool page: pool on/off, strategy, refresh status and candidates
+      dialogs.rs        Global overlays: toast, config-repair details, overwrite and close confirmations
+      window_state.rs   Window size persistence: window.json (debounced writes)
+      theme.rs          Dark/light palettes, Visuals tuning, CJK font loading
+      widgets.rs        Basic widgets: cards, pill badges, toggle switch, buttons, log coloring
+      style_guard_tests.rs  Style-guard test: pages must not bypass theme tokens with raw colors/sizes/radii/spacing
+tests/
+  test_install.sh         install.sh behaviour tests (isolated HOME/XDG; never touches real user dirs)
+  test_dep_boundaries.sh  Crate layering gate: asserts dependency direction via cargo tree (also run in CI)
 ```
 
 ## Building & development
@@ -339,7 +379,9 @@ src/
 cargo build --release
 ```
 
-The artifact is a self-contained single file `target/release/proxyone` (`proxyone.exe` on Windows). Unit tests: `cargo test` (covering config parsing, version comparison, GitHub asset filtering, sha256 parsing, URL/authority parsing, HTTP rewrite semantics, router candidate ordering, health-check hysteresis, header reader, etc., plus platform-specific cases).
+The artifact is a self-contained single file `target/release/proxyone` (`proxyone.exe` on Windows). Unit tests: `cargo test --workspace` (covering config parsing, version comparison, GitHub asset filtering, sha256 parsing, URL/authority parsing, HTTP rewrite semantics, router candidate ordering, health-check hysteresis, header reader, etc., plus platform-specific cases).
+
+> The workspace's default member is only the root package: without `--workspace`, `cargo test` / `cargo clippy` cover just the root crate (which has no tests of its own), so always pass `--workspace` in this repository. Crate layering gate: `bash tests/test_dep_boundaries.sh`.
 
 ### Linux build dependencies (Manjaro / Arch)
 

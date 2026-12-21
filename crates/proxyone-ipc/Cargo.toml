@@ -1,0 +1,15 @@
+[package]
+name = "proxyone-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "proxyone 本地 IPC 客户端底座：控制 socket 路径约定与一次性直连客户端"
+publish = false
+
+[dependencies]
+proxyone-protocol = { workspace = true }
+proxyone-types = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+serde_json = { workspace = true }

@@ -3602,15 +3602,35 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 name = "proxyone"
 version = "0.2.0"
 dependencies = [
+ "proxyone-client",
+ "proxyone-core",
+ "proxyone-daemon",
+ "proxyone-gui",
+]
+
+[[package]]
+name = "proxyone-client"
+version = "0.2.0"
+dependencies = [
+ "proxyone-core",
+ "proxyone-ipc",
+ "proxyone-protocol",
+ "proxyone-types",
+ "serde_json",
+]
+
+[[package]]
+name = "proxyone-core"
+version = "0.2.0"
+dependencies = [
  "anyhow",
  "chrono",
  "cidr",
- "eframe",
- "egui_extras",
  "futures",
  "libc",
  "log",
  "native-tls",
+ "proxyone-types",
  "rtnetlink",
  "serde",
  "serde_json",
@@ -3619,10 +3639,66 @@ dependencies = [
  "tokio",
  "toml",
  "tproxy-config",
- "tray-icon",
  "tun2proxy",
  "windows-sys 0.61.2",
  "winreg",
+]
+
+[[package]]
+name = "proxyone-daemon"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "proxyone-core",
+ "proxyone-ipc",
+ "proxyone-protocol",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml",
+]
+
+[[package]]
+name = "proxyone-gui"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "eframe",
+ "egui_extras",
+ "libc",
+ "proxyone-client",
+ "proxyone-core",
+ "proxyone-protocol",
+ "proxyone-types",
+ "serde",
+ "serde_json",
+ "tray-icon",
+]
+
+[[package]]
+name = "proxyone-ipc"
+version = "0.2.0"
+dependencies = [
+ "proxyone-protocol",
+ "proxyone-types",
+ "serde_json",
+]
+
+[[package]]
+name = "proxyone-protocol"
+version = "0.2.0"
+dependencies = [
+ "proxyone-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "proxyone-types"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "toml",
 ]
 
 [[package]]

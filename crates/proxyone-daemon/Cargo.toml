@@ -1,0 +1,19 @@
+[package]
+name = "proxyone-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "proxyone Linux 后台 daemon：`proxyone --daemon` 的引擎托管、本地 IPC 服务与动作编排"
+publish = false
+
+# daemon 仅 Linux：lib.rs 以 crate 级 `#![cfg(target_os = "linux")]` 让其余平台编译为空 crate，
+# 依赖同样只在 Linux 启用，其他平台的 workspace 检查无需编译它们。
+[target.'cfg(target_os = "linux")'.dependencies]
+proxyone-core = { workspace = true }
+proxyone-ipc = { workspace = true }
+proxyone-protocol = { workspace = true }
+libc = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+toml = { workspace = true }
