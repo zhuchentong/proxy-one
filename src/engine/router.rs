@@ -194,6 +194,12 @@ async fn try_upstream(
     i: usize,
 ) -> Result<PrefixedStream, String> {
     let name = ctx.cfg.upstreams[i].name.clone();
+    // TUN 期间没有出站豁免的本机上游：转发过去必然形成环路，直接拒绝（不判为 DOWN）
+    if super::egress::upstream_blocked(&ctx.cfg.upstreams[i].addr) {
+        return Err(format!(
+            "TUN 模式下本机上游 [{name}] 尚未建立出站豁免，为防止环路暂不转发"
+        ));
+    }
     match upstream::dial(ctx, i, host, port).await {
         Ok(s) => {
             ctx.state.record_conn(i);

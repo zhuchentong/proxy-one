@@ -50,6 +50,10 @@ pub mod tun_routes_spec;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod tun_embed;
 
+/// TUN 上游出站豁免：本机回环上游的出站流量绕过 TUN（nftables 规则的自动识别与刷新）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod tun_exempt;
+
 pub mod desktop;
 pub mod dirs;
 pub mod tray;

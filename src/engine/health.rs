@@ -162,6 +162,10 @@ async fn check_one(ctx: Arc<EngineCtx>, idx: usize, manual: bool) {
     };
     let (host, port, path) = target;
     let name = ctx.cfg.upstreams[idx].name.clone();
+    // TUN 期间没有出站豁免的本机上游：探测它的流量同样会形成环路，跳过本轮
+    if super::egress::upstream_blocked(&ctx.cfg.upstreams[idx].addr) {
+        return;
+    }
     let timeout = Duration::from_secs(ctx.cfg.health.timeout_secs.max(1) * 2 + 2);
     let started = Instant::now();
 
