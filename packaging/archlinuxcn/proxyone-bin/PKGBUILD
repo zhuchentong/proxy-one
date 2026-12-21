@@ -2,7 +2,7 @@
 
 pkgname=proxyone-bin
 _pkgname=proxyone
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Lightweight proxy failover gateway with a mixed HTTP/SOCKS5 entry"
 arch=('x86_64')
@@ -18,7 +18,7 @@ source=(
   "LICENSE-MIT::https://raw.githubusercontent.com/zhuchentong/proxy-one/v${pkgver}/LICENSE-MIT"
   "LICENSE-APACHE::https://raw.githubusercontent.com/zhuchentong/proxy-one/v${pkgver}/LICENSE-APACHE"
 )
-sha256sums=('024cb282df361f925b017d4969f0da019074063c096a1d960783ac4429acf5ef'
+sha256sums=('a3c4a8fb57d5d22ffc9380aa6d9c84eb457fda8e8bae132d80929f8dc2c4a15f'
             'a36e7cb54eba94dec949b3e882556c8b091a080ceba716cefcd4626a815bf373'
             '496103d25dd6a6844cdbadaf4a70055365f19afff77678352d90bb271dc0f42e')
 
