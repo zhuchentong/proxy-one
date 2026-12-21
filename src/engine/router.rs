@@ -308,6 +308,10 @@ pub async fn connect_target(
     host: &str,
     port: u16,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
+    // TUN 环路看门狗：同一目标短时间反复出现是环路的特征
+    if super::egress::bypass_active() {
+        super::tun_watch::note_target(host, port);
+    }
     if let Some(ri) = match_rule(host, port, &ctx.cfg.routes) {
         let rule = ctx.cfg.routes[ri].clone();
         if rule.action != RouteAction::Unknown {
