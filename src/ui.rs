@@ -664,6 +664,10 @@ impl eframe::App for App {
                     let on = !self.sysproxy_on;
                     self.set_sysproxy(on);
                 }
+                TrayMsg::ToggleTun => {
+                    let on = !self.cfg.tun.enabled;
+                    self.set_tun(on);
+                }
                 TrayMsg::TestAll => {
                     if self.engine.is_running() {
                         self.engine.test_all();
@@ -713,6 +717,7 @@ impl eframe::App for App {
             let snap = self.engine.snapshot();
             tray.sync_snapshot(&snap);
             tray.set_sysproxy_checked(self.sysproxy_on);
+            tray.set_tun_checked(self.cfg.tun.enabled);
         }
         // 系统代理声明式同步（1s 节流）：意图与实际注册表状态对齐
         let now = std::time::Instant::now();
@@ -853,13 +858,17 @@ impl App {
     pub(crate) const FOOTER_H: f32 = theme::FOOTER_H;
 
     /// 系统代理开关：仅引擎运行时可开启；意图持久化到 config。
-    fn set_sysproxy(&mut self, on: bool) {
+    /// 与 TUN 模式互斥：开启系统代理前会先关闭 TUN 模式。返回是否成功。
+    fn set_sysproxy(&mut self, on: bool) -> bool {
         if on && !self.engine.is_running() {
             self.notify((
                 "引擎未运行，无法接管系统代理".into(),
                 palette(self.dark).tone(theme::Tone::Warning).fg,
             ));
-            return;
+            return false;
+        }
+        if on && self.cfg.tun.enabled && !self.set_tun(false) {
+            return false;
         }
         let listen = self.cfg.general.listen.clone();
         let result = if on {
@@ -883,14 +892,82 @@ impl App {
                         palette(self.dark).tone(theme::Tone::Success).fg,
                     ));
                 }
+                true
             }
             Err(e) => {
                 self.notify((
                     format!("系统代理设置失败: {e:#}"),
                     palette(self.dark).tone(theme::Tone::Danger).fg,
                 ));
+                false
             }
         }
+    }
+
+    /// TUN 模式开关：需要当前进程具备 `cap_net_admin`；与系统代理互斥。
+    /// 持久化 `tun.enabled` 并在引擎运行时重启以应用；返回是否成功。
+    pub(crate) fn set_tun(&mut self, on: bool) -> bool {
+        if self.cfg.tun.enabled == on {
+            return true;
+        }
+        if on {
+            if !crate::platform::tun_auth::supported() {
+                self.notify((
+                    "TUN 模式仅支持 Linux".into(),
+                    palette(self.dark).tone(theme::Tone::Warning).fg,
+                ));
+                return false;
+            }
+            if !self.tun_cap {
+                // 重新探测一次（可执行文件可能在应用外刚被 setcap）
+                self.tun_cap = crate::platform::tun_embed::has_cap_net_admin();
+                self.tun_cap_disk = crate::platform::tun_auth::binary_has_tun_cap();
+                if !self.tun_cap {
+                    let msg = if self.tun_cap_disk {
+                        "已授予 cap_net_admin，请先重启 proxyone 再开启 TUN 模式"
+                    } else {
+                        "缺少 cap_net_admin：请先在本页授权 TUN 权限并重启 proxyone"
+                    };
+                    self.notify((msg.into(), palette(self.dark).tone(theme::Tone::Warning).fg));
+                    return false;
+                }
+            }
+            if self.sysproxy_on && !self.set_sysproxy(false) {
+                return false;
+            }
+        }
+        if !self.persist_incidental(|c| c.tun.enabled = on) {
+            return false;
+        }
+        if self.engine.is_running() {
+            self.engine.stop();
+            let cfg = self.persisted_cfg.clone();
+            self.engine.start(cfg);
+            self.apply_wait = Some(ApplyWait {
+                backup_note: String::new(),
+                started: std::time::Instant::now(),
+            });
+            self.notify((
+                if on {
+                    "正在启用 TUN 模式，引擎重启中…"
+                } else {
+                    "正在关闭 TUN 模式，引擎重启中…"
+                }
+                .into(),
+                palette(self.dark).tone(theme::Tone::Accent).fg,
+            ));
+        } else {
+            self.notify((
+                if on {
+                    "TUN 模式已开启（引擎未运行，下次启动生效）"
+                } else {
+                    "TUN 模式已关闭"
+                }
+                .into(),
+                palette(self.dark).tone(theme::Tone::Success).fg,
+            ));
+        }
+        true
     }
 
     /// 声明式同步：意图（sysproxy_on + 引擎运行）与注册表实际状态对齐。

@@ -24,6 +24,7 @@ pub enum TrayMsg {
     ShowWindow,
     ToggleEngine,
     ToggleSysProxy,
+    ToggleTun,
     TestAll,
     OpenConfig,
     Quit,
@@ -231,12 +232,14 @@ pub struct TrayHandle {
     icon_error: Icon,
     engine_item: CheckMenuItem,
     sysproxy_item: CheckMenuItem,
+    tun_item: CheckMenuItem,
     status_item: MenuItem,
     active_item: MenuItem,
     upstream_menu: Submenu,
     last_tip: Option<String>,
     last_menu_key: Option<String>,
     last_sysproxy_checked: bool,
+    last_tun_checked: bool,
 }
 
 impl TrayHandle {
@@ -259,6 +262,8 @@ impl TrayHandle {
         let show_item = MenuItem::new("显示主窗口", true, None);
         let engine_item = CheckMenuItem::new("引擎运行中", true, false, None);
         let sysproxy_item = CheckMenuItem::new("系统代理", true, false, None);
+        // TUN 仅 Linux 支持；非 Linux 显示为禁用项
+        let tun_item = CheckMenuItem::new("TUN 模式", cfg!(target_os = "linux"), false, None);
         let test_item = MenuItem::new("测试全部上游", true, None);
         let open_cfg_item = MenuItem::new("打开配置文件", true, None);
         let quit_item = MenuItem::new("退出", true, None);
@@ -270,6 +275,7 @@ impl TrayHandle {
         menu.append(&show_item)?;
         menu.append(&engine_item)?;
         menu.append(&sysproxy_item)?;
+        menu.append(&tun_item)?;
         menu.append(&test_item)?;
         menu.append(&open_cfg_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -289,6 +295,7 @@ impl TrayHandle {
         let show_id = show_item.id().clone();
         let engine_id = engine_item.id().clone();
         let sysproxy_id = sysproxy_item.id().clone();
+        let tun_id = tun_item.id().clone();
         let test_id = test_item.id().clone();
         let open_cfg_id = open_cfg_item.id().clone();
         let quit_id = quit_item.id().clone();
@@ -314,6 +321,8 @@ impl TrayHandle {
                 Some(TrayMsg::ToggleEngine)
             } else if ev.id == sysproxy_id {
                 Some(TrayMsg::ToggleSysProxy)
+            } else if ev.id == tun_id {
+                Some(TrayMsg::ToggleTun)
             } else if ev.id == test_id {
                 Some(TrayMsg::TestAll)
             } else if ev.id == open_cfg_id {
@@ -338,12 +347,14 @@ impl TrayHandle {
             icon_error,
             engine_item,
             sysproxy_item,
+            tun_item,
             status_item,
             active_item,
             upstream_menu,
             last_tip: None,
             last_menu_key: None,
             last_sysproxy_checked: false,
+            last_tun_checked: false,
         })
     }
 
@@ -356,6 +367,14 @@ impl TrayHandle {
         if self.last_sysproxy_checked != on {
             self.sysproxy_item.set_checked(on);
             self.last_sysproxy_checked = on;
+        }
+    }
+
+    /// 同步「TUN 模式」勾选状态。
+    pub fn set_tun_checked(&mut self, on: bool) {
+        if self.last_tun_checked != on {
+            self.tun_item.set_checked(on);
+            self.last_tun_checked = on;
         }
     }
 

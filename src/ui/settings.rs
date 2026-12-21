@@ -203,8 +203,19 @@ impl App {
     fn tun_card(&mut self, ui: &mut egui::Ui, p: &super::theme::Palette) {
         card(ui, p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
-            section_header(ui, self.dark, "TUN 权限", None, |_| {});
+            section_header(ui, self.dark, "TUN 模式与权限", None, |_| {});
             ui.add_space(SPACE_SM);
+            let mut tun_on = self.cfg.tun.enabled;
+            if switch_row(
+                ui,
+                self.dark,
+                "启用 TUN 模式",
+                "全局接管本机流量；与「系统代理」互斥，开启其一会自动关闭另一个",
+                &mut tun_on,
+            ) {
+                self.set_tun(tun_on);
+            }
+            ui.add_space(SPACE_XS);
             if self.tun_cap {
                 ui.label(
                     egui::RichText::new("当前进程已具备 cap_net_admin，可启用 TUN 模式")
