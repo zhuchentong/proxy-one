@@ -287,6 +287,185 @@ impl App {
         }
     }
 
+    /// 配置保存冲突：重新加载后台配置或保留草稿覆盖保存。
+    pub(crate) fn config_conflict_window(&mut self, ctx: &egui::Context) {
+        let Some(msg) = self.config_conflict.clone() else {
+            return;
+        };
+        let dark = self.dark;
+        let p = palette(dark);
+        let mut reload = false;
+        let mut overwrite = false;
+        let mut cancel = false;
+        let dismissed = show_modal(
+            ctx,
+            "config-conflict-modal",
+            dark,
+            DIALOG_MD,
+            DismissPolicy::ExplicitOnly,
+            |ui, just_opened| {
+                ui.label(egui::RichText::new("配置保存冲突").size(SZ_SMALL).strong());
+                ui.add_space(SPACE_SM);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("后台配置已被外部修改或保存基线已过期：{msg}"))
+                            .size(SZ_SMALL)
+                            .color(p.warning),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(SPACE_XS);
+                ui.label(
+                    egui::RichText::new(
+                        "可放弃本地草稿并重新加载后台配置，或用当前草稿覆盖后台配置。",
+                    )
+                    .size(SZ_SMALL)
+                    .color(p.text_muted),
+                );
+                ui.add_space(SPACE_MD);
+                ui.horizontal(|ui| {
+                    if styled_button(ui, "取消", ButtonVariant::Secondary, dark).clicked() {
+                        cancel = true;
+                    }
+                    let reload_btn =
+                        styled_button(ui, "重新加载后台配置", ButtonVariant::Secondary, dark);
+                    if just_opened {
+                        reload_btn.request_focus();
+                    }
+                    if reload_btn.clicked() {
+                        reload = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if styled_button(ui, "覆盖保存草稿", ButtonVariant::Primary, dark).clicked()
+                        {
+                            overwrite = true;
+                        }
+                    });
+                });
+            },
+        );
+        if cancel || dismissed {
+            close_modal_focus(ctx, "config-conflict-modal");
+            self.config_conflict = None;
+            return;
+        }
+        if reload {
+            close_modal_focus(ctx, "config-conflict-modal");
+            self.config_conflict = None;
+            match self.engine.reload_config() {
+                Ok(info) => {
+                    self.apply_reload_info(ctx, info, true);
+                    self.notify((
+                        "已重新加载后台配置".into(),
+                        palette(self.dark).tone(Tone::Success).fg,
+                    ));
+                }
+                Err(e) => {
+                    self.notify((
+                        format!("重新加载配置失败: {e}"),
+                        palette(self.dark).tone(Tone::Danger).fg,
+                    ));
+                }
+            }
+            return;
+        }
+        if overwrite {
+            close_modal_focus(ctx, "config-conflict-modal");
+            match self.engine.reload_config() {
+                Ok(info) => {
+                    // 只刷新基线与后台快照，保留本地草稿，再以最新 revision 覆盖保存
+                    self.apply_reload_info(ctx, info, false);
+                    self.dirty = true;
+                    if self.save_and_apply() {
+                        self.config_conflict = None;
+                    }
+                }
+                Err(e) => {
+                    self.notify((
+                        format!("获取后台最新配置失败: {e}"),
+                        palette(self.dark).tone(Tone::Danger).fg,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn apply_reload_info(
+        &mut self,
+        ctx: &egui::Context,
+        info: crate::client::ReloadInfo,
+        replace_draft: bool,
+    ) {
+        self.persisted_cfg = info.config.clone();
+        if replace_draft {
+            self.cfg = info.config;
+            self.dirty = false;
+            self.confirm_overwrite = false;
+            self.apply_wait = None;
+        }
+        self.config_revision = info.revision;
+        self.parse_error = info.parse_error;
+        self.load_warnings = info.warnings;
+        if !self.load_warnings.is_empty() {
+            self.show_warnings = true;
+        }
+        let dark = self.cfg.general.theme != "light";
+        if dark != self.dark {
+            self.dark = dark;
+            super::theme::apply_theme(ctx, dark);
+        }
+        self.version_error = self.engine.version_mismatch();
+    }
+
+    /// 后台服务更新/重启后的界面重启提示。
+    pub(crate) fn daemon_prompt_window(&mut self, ctx: &egui::Context) {
+        let Some(msg) = self.daemon_prompt.clone() else {
+            return;
+        };
+        let dark = self.dark;
+        let p = palette(dark);
+        let mut restart = false;
+        let mut later = false;
+        let dismissed = show_modal(
+            ctx,
+            "daemon-prompt-modal",
+            dark,
+            DIALOG_MD,
+            DismissPolicy::ExplicitOnly,
+            |ui, just_opened| {
+                ui.label(
+                    egui::RichText::new("后台服务已更新/重启")
+                        .size(SZ_SMALL)
+                        .strong(),
+                );
+                ui.add_space(SPACE_SM);
+                ui.add(egui::Label::new(egui::RichText::new(&msg).size(SZ_SMALL)).wrap());
+                ui.add_space(SPACE_MD);
+                let (c, ok) = modal_actions(
+                    ui,
+                    dark,
+                    "稍后",
+                    "重启界面",
+                    ButtonVariant::Primary,
+                    just_opened,
+                );
+                later = c;
+                restart = ok;
+            },
+        );
+        if later || dismissed {
+            close_modal_focus(ctx, "daemon-prompt-modal");
+            self.daemon_prompt = None;
+            return;
+        }
+        if restart {
+            close_modal_focus(ctx, "daemon-prompt-modal");
+            self.daemon_prompt = None;
+            self.restart_gui(ctx);
+            self.notify(("正在重启界面以加载新版本…".into(), p.tone(Tone::Accent).fg));
+        }
+    }
+
     /// 关闭确认：首次托盘提示 / 未保存修改。
     /// 破坏性操作确认：删除上游/规则、清空日志、清零统计。
     pub(crate) fn confirm_window(&mut self, ctx: &egui::Context) {
@@ -416,6 +595,7 @@ impl App {
     fn first_close_window(&mut self, ctx: &egui::Context) {
         let dark = self.dark;
         let p = palette(dark);
+        let remote = self.engine.is_remote();
         let mut minimize = false;
         let mut quit = false;
         let mut cancel = false;
@@ -430,9 +610,11 @@ impl App {
                 ui.add_space(SPACE_SM);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(
-                            "关闭窗口后 proxyone 会继续驻留系统托盘，代理与健康检查保持运行。",
-                        )
+                        egui::RichText::new(if remote {
+                            "关闭窗口后 proxyone 界面会驻留系统托盘；后台代理服务继续运行。"
+                        } else {
+                            "关闭窗口后 proxyone 会继续驻留系统托盘，代理与健康检查保持运行。"
+                        })
                         .size(SZ_SMALL),
                     )
                     .wrap(),
@@ -458,8 +640,16 @@ impl App {
                         if minimize_btn.clicked() {
                             minimize = true;
                         }
-                        let quit_btn =
-                            styled_button(ui, "退出应用", ButtonVariant::DangerGhost, dark);
+                        let quit_btn = styled_button(
+                            ui,
+                            if remote {
+                                "退出界面"
+                            } else {
+                                "退出应用"
+                            },
+                            ButtonVariant::DangerGhost,
+                            dark,
+                        );
                         if quit_btn.clicked() {
                             quit = true;
                         }
@@ -475,7 +665,7 @@ impl App {
         close_modal_focus(ctx, "first-hint-modal");
         if self.close_hint_dont_show {
             self.cfg.general.close_hint_shown = true;
-            self.persist_incidental(|c| c.general.close_hint_shown = true);
+            self.persist_incidental(crate::client::IncidentalChange::CloseHintShown(true));
         }
         if quit {
             self.exit_app(ctx);
@@ -492,7 +682,15 @@ impl App {
         let mut save = false;
         let mut discard = false;
         let mut cancel = false;
-        let action = if quit { "退出" } else { "隐藏到托盘" };
+        let action = if quit {
+            if self.engine.is_remote() {
+                "退出界面"
+            } else {
+                "退出"
+            }
+        } else {
+            "隐藏到托盘"
+        };
         let dismissed = show_modal(
             ctx,
             "dirty-close-modal",

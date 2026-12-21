@@ -70,4 +70,7 @@ pub mod tun_env;
 
 pub mod desktop;
 pub mod dirs;
+#[cfg(target_os = "linux")]
+pub mod gui_activation;
 pub mod tray;
+pub mod window_control;

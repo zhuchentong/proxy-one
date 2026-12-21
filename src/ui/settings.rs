@@ -3,8 +3,6 @@
 //! 已移除旧「排除名单」编辑入口：直连目标统一在转发规则页配置，
 //! 旧 `bypass_hosts` 仍由配置加载层自动迁移为 direct 规则。
 
-use std::sync::atomic::Ordering;
-
 use eframe::egui;
 
 use super::App;
@@ -216,18 +214,48 @@ impl App {
                 self.set_tun(tun_on);
             }
             ui.add_space(SPACE_XS);
+            let remote = self.engine.is_remote();
             if self.tun_cap {
                 ui.label(
-                    egui::RichText::new("当前进程已具备 cap_net_admin，可启用 TUN 模式")
-                        .size(SZ_SMALL)
-                        .color(p.tone(Tone::Success).fg),
+                    egui::RichText::new(if remote {
+                        "后台服务已具备 cap_net_admin，可启用 TUN 模式"
+                    } else {
+                        "当前进程已具备 cap_net_admin，可启用 TUN 模式"
+                    })
+                    .size(SZ_SMALL)
+                    .color(p.tone(Tone::Success).fg),
                 );
             } else if self.tun_cap_disk {
                 ui.label(
-                    egui::RichText::new("已授予 cap_net_admin，重启 proxyone 后生效")
-                        .size(SZ_SMALL)
-                        .color(p.tone(Tone::Warning).fg),
+                    egui::RichText::new(if remote {
+                        "已授予 cap_net_admin，重启后台服务后生效"
+                    } else {
+                        "已授予 cap_net_admin，重启 proxyone 后生效"
+                    })
+                    .size(SZ_SMALL)
+                    .color(p.tone(Tone::Warning).fg),
                 );
+                if remote {
+                    ui.add_space(SPACE_XS);
+                    if styled_button_sm(ui, "重启后台服务", ButtonVariant::Primary, self.dark)
+                        .clicked()
+                    {
+                        match self.engine.restart_daemon() {
+                            Ok(()) => {
+                                self.notify((
+                                    "正在重启后台服务以应用 TUN 权限…".into(),
+                                    p.tone(Tone::Success).fg,
+                                ));
+                            }
+                            Err(e) => {
+                                self.notify((
+                                    format!("重启后台服务失败: {e}"),
+                                    p.tone(Tone::Danger).fg,
+                                ));
+                            }
+                        }
+                    }
+                }
             } else {
                 ui.label(
                     egui::RichText::new("尚未授予 cap_net_admin，TUN 模式不可用")
@@ -238,14 +266,30 @@ impl App {
                 if styled_button_sm(ui, "授权 TUN 权限", ButtonVariant::Primary, self.dark)
                     .clicked()
                 {
-                    match crate::platform::tun_auth::grant_tun_cap() {
+                    let exe = self.exe_path.clone();
+                    match crate::platform::tun_auth::grant_tun_cap_at(&exe) {
                         Ok(()) => {
-                            self.tun_cap_disk = crate::platform::tun_auth::binary_has_tun_cap();
-                            self.tun_cap = crate::platform::tun_embed::has_cap_net_admin();
-                            self.notify((
-                                "已授予 cap_net_admin，重启 proxyone 后生效".into(),
-                                p.tone(Tone::Success).fg,
-                            ));
+                            self.tun_cap_disk = crate::platform::tun_auth::file_has_tun_cap(&exe);
+                            if self.engine.is_remote() {
+                                self.notify((
+                                    "已授予 cap_net_admin，正在重启后台服务以生效…".into(),
+                                    p.tone(Tone::Success).fg,
+                                ));
+                                if let Err(e) = self.engine.restart_daemon() {
+                                    self.notify((
+                                        format!(
+                                            "授权成功，但重启后台服务失败: {e}；请手动执行 systemctl --user restart proxyone.service"
+                                        ),
+                                        p.tone(Tone::Warning).fg,
+                                    ));
+                                }
+                            } else {
+                                self.tun_cap = crate::platform::tun_embed::has_cap_net_admin();
+                                self.notify((
+                                    "已授予 cap_net_admin，重启 proxyone 后生效".into(),
+                                    p.tone(Tone::Success).fg,
+                                ));
+                            }
                         }
                         Err(e) => {
                             self.notify((format!("授权失败: {e}"), p.tone(Tone::Danger).fg));
@@ -279,7 +323,7 @@ impl App {
             section_header(ui, self.dark, "关于与更新", None, |ui| {
                 match self.update_ui {
                     UpdateUi::Idle => {
-                        if self.update_pending.is_some() {
+                        if self.pending_update_tag().is_some() {
                             if styled_button(ui, "下载并更新", ButtonVariant::Primary, self.dark)
                                 .clicked()
                             {
@@ -329,8 +373,7 @@ impl App {
             );
             match self.update_ui {
                 UpdateUi::Downloading => {
-                    let dl = self.update_progress.downloaded.load(Ordering::Relaxed);
-                    let total = self.update_progress.total.load(Ordering::Relaxed);
+                    let (dl, total) = self.update_downloaded_total();
                     ui.add_space(SPACE_XS);
                     if total > 0 {
                         ui.add(
@@ -356,11 +399,7 @@ impl App {
                     }
                 }
                 UpdateUi::Ready => {
-                    let tag = self
-                        .update_pending
-                        .as_ref()
-                        .map(|r| r.tag.clone())
-                        .unwrap_or_default();
+                    let tag = self.pending_update_tag().unwrap_or_default();
                     ui.add_space(SPACE_XS);
                     ui.label(
                         egui::RichText::new(format!("v{tag} 已就绪，点击「重启并完成更新」生效"))
@@ -368,12 +407,8 @@ impl App {
                             .color(p.tone(Tone::Success).fg),
                     );
                 }
-                UpdateUi::Idle if self.update_pending.is_some() => {
-                    let tag = self
-                        .update_pending
-                        .as_ref()
-                        .map(|r| r.tag.clone())
-                        .unwrap_or_default();
+                UpdateUi::Idle if self.pending_update_tag().is_some() => {
+                    let tag = self.pending_update_tag().unwrap_or_default();
                     ui.add_space(SPACE_XS);
                     ui.label(
                         egui::RichText::new(format!("发现新版本 v{tag}"))

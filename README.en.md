@@ -58,7 +58,7 @@
 - **Log page**: full-page log browsing with keyword search and per-level filters (INFO / OK / WARN / ERR).
 - **Statistics page**: per-upstream health state, cumulative traffic, live rate and peak (sampled every second).
 - **Single portable file**: one self-contained Rust binary with a native egui/eframe GUI; the data plane is pure TCP tunnel blind forwarding.
-- **Dark & light themes**, plus a `--headless` mode for running without a UI.
+- **Dark & light themes**, plus a Linux background daemon (`--daemon`, managed by a systemd user service; `--headless` remains a compatibility alias).
 
 ## Platform support
 
@@ -71,7 +71,8 @@
 | Run at login | HKCU Run registry key | XDG autostart `~/.config/autostart/proxyone.desktop` (sway needs `dex -a` in-session) |
 | Auto-update | ✅ | ✅ (atomic rename replacement on Linux; TUN file capability is re-granted after replacement) |
 | TUN mode | — | ✅ (IPv4 transparent capture; requires `cap_net_admin`; see below) |
-| Headless mode | ✅ | ✅ (a systemd user service is recommended) |
+| Background daemon | In-process engine (exits with the GUI) | ✅ Split `proxyone --daemon` + desktop GUI, managed by `proxyone.service` |
+| Headless mode | ✅ (`--headless`) | ✅ (`--daemon`; `--headless` is a compatibility alias) |
 
 ## Quick start
 
@@ -85,6 +86,8 @@ curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.
 
 - Installs to `~/.local/bin/proxyone` by default; `--system` targets `/usr/local/bin` (sudo), `--prefix DIR` for a custom location.
 - Also writes a desktop entry (`~/.local/share/applications/proxyone.desktop`), so `proxyone` is searchable in app launchers (KRunner / rofi / wofi, e.g. via Alt+Space) right after install.
+- When a systemd user instance is available, the installer generates and enables `~/.config/systemd/user/proxyone.service` (`--no-service` skips it), so `proxyone --daemon` runs at boot under the user manager without a desktop session; if `Linger` is off the script prints `loginctl enable-linger`. If a legacy `proxyone-headless.service` is detected it prints migration steps instead of stopping it.
+- Attempts `setcap cap_net_admin+eip` for TUN mode (`--no-setcap` skips; failures print the manual command) and `proxyone --check-tun-cap` checks it. TUN authorization is performed from the desktop GUI and restarts the daemon.
 - Downloads the latest GitHub release with sha256 verification; honors the `https_proxy` environment variable — set a proxy and retry if the network is restricted.
 - Requires a recent distro (glibc ≥ 2.35, OpenSSL 3); missing shared libraries are detected after install with a warning.
 - Uninstall: `rm ~/.local/bin/proxyone ~/.local/share/applications/proxyone.desktop`.
@@ -106,9 +109,21 @@ cargo build --release
 | Argument | Description |
 | --- | --- |
 | (none) | Opens the GUI; proxying starts automatically |
-| `--headless` | Runs without a UI; logs to the console; `Ctrl+C` for a graceful exit |
+| `--daemon` | Linux background daemon: owns the proxy engine, config, logs, system proxy, TUN and auto-update; managed by `proxyone.service` |
+| `--headless` | Compatibility alias for `--daemon` |
 | `--minimized` | Starts minimized to the tray (used by the login entry) |
-| `--updated` | Internal: delayed start after an auto-update, waiting for the old process to release the listen port |
+| `--updated` | Internal: delayed start after an auto-update/manual restart, waiting for the old process to release locks and the listen port |
+| `--check-tun-cap` | Checks whether the current binary/file has `cap_net_admin` (exit 0 if usable, otherwise 1 with grant hint); live daemon capability is shown in the GUI |
+| `--no-service` | `install.sh` option: skip systemd user service installation/enablement |
+
+### Linux daemon / desktop GUI split
+
+- **Background daemon**: `proxyone --daemon`, normally started at boot by the systemd user service `proxyone.service` (`Restart=on-failure`, `RuntimeDirectory=proxyone`), independent of Wayland/desktop sessions. It owns the 8888 engine, persisted config, logs, system-proxy sync, TUN runtime and auto-update.
+- **Desktop GUI**: `proxyone` (started with `--minimized` from `~/.config/autostart/proxyone.desktop`) owns windows, tray and local drafts; it controls the daemon over a local Unix-socket JSON Lines IPC (`%t/proxyone/control.sock`, peer UID verified via `SO_PEERCRED`). Exiting or restarting the GUI does not interrupt proxying.
+- **Single instance**: the GUI uses its own `proxyone-gui` lock and activation socket `%t/proxyone-gui.sock` (independent of the daemon `RuntimeDirectory`); launching again shows the existing window. If the daemon is unavailable, the GUI shows a visible "daemon not connected" page even with `--minimized`, with retry/start-service actions.
+- **Tray semantics**: tray "Quit" exits only the GUI; the daemon keeps running. Use "Stop proxy service" to gracefully stop the daemon (restores system proxy/TUN routes and exits 0, so `Restart=on-failure` does not restart it).
+- **Config & logs**: the daemon is the only config writer; GUI saves carry `base_revision` and surface conflicts for reload/overwrite. External edits to `config.toml` are detected by daemon polling and reloaded. Logs sync by `log_epoch`; epoch resets on engine restart, log clear and daemon restart.
+- **Windows**: the first release keeps the in-process `LocalBackend` (the GUI owns the engine and single-instance lock); no Windows daemon yet.
 
 ### Verify
 
@@ -143,7 +158,7 @@ Compact card layout, default window 440×700:
 
 - Three-state icon: green dot = running, gray dot = stopped, red dot = port bind failure; the tooltip shows current state and listen address.
 - **Left click**: show/hide the main window (hiding keeps the engine proxying in the background).
-- **Right-click menu**: show window / engine running (checked = started) / system proxy (checked = takeover) / test all upstreams / upstream status (health, latency, traffic per upstream) / open config file / quit.
+- **Right-click menu**: show window / engine running (checked = started) / system proxy (checked = takeover) / TUN mode (Linux, checked = enabled; mutually exclusive with system proxy) / test all upstreams / upstream status (health, latency, traffic per upstream) / open config file / quit / stop proxy service (Linux, stops the background daemon only). Tray "Quit" exits only the GUI; background proxying continues.
 - Closing the window with ✕ hides to the tray; use the tray menu's "Quit" to exit fully.
 
 > The Linux tray uses KSNI (D-Bus StatusNotifierItem): left click shows/hides the main window, and the context menu is rendered by the tray host (waybar, KDE, etc.); tooltip presentation depends on the host. In minimal sessions without a tray host the app degrades to no tray with a log entry; proxying is unaffected.
@@ -176,8 +191,8 @@ Both the settings page and the tray menu offer the switch; the state persists ac
 
 TUN mode transparently captures all local IPv4 traffic (TCP and DNS) through a kernel virtual interface without configuring each app; it is **off by default**. It is mutually exclusive with the system proxy: enabling one turns the other off (also enforced when loading config).
 
-- **Switch**: Settings page "TUN mode" card or tray menu "TUN mode"; toggling restarts the engine. In `--headless` mode, `[tun].enabled` in the config file wins.
-- **Permission (`cap_net_admin`)**: required to create the TUN device and install routes/nftables rules. Either `install.sh` runs `setcap cap_net_admin+eip <binary>` automatically, or the Settings page "Grant TUN permission" button calls `grant_tun_cap()` (tries cached passwordless `sudo -n`, graphical `pkexec`, then prints the manual command). Check with `proxyone --check-tun-cap` (exit 0 if usable; exit 1 with a hint otherwise). If the file has the capability but the running process does not, restart is required. Auto-update re-grants the file capability on Linux when the old binary had it (failure does not block the update).
+- **Switch**: Settings page "TUN mode" card or tray menu "TUN mode"; toggling restarts the engine. The daemon follows `[tun].enabled` from persisted config.
+- **Permission (`cap_net_admin`)**: required to create the TUN device and install routes/nftables rules. Either `install.sh` runs `setcap cap_net_admin+eip <binary>` automatically, or the Settings page "Grant TUN permission" button in the desktop GUI calls `grant_tun_cap_at()` (tries cached passwordless `sudo -n`, graphical `pkexec`, then prints the manual command) and restarts the daemon so the new file capability takes effect. `proxyone --check-tun-cap` checks the current process/file (exit 0 if usable; exit 1 with a hint otherwise); the live daemon capability is reported in the GUI. If the file has the capability but the running process does not, `systemctl --user restart proxyone.service` is required. Auto-update re-grants the file capability on Linux when the old binary had it (failure does not block the update and surfaces a GUI hint).
 - **Environment**: requires `/dev/net/tun` (otherwise enabling fails with a `modprobe tun` hint). Warnings are logged when systemd-resolved stub (`127.0.0.53`) or a global IPv6 default route is detected. Only IPv4 TCP/DNS is captured; IPv6 and non-DNS UDP/QUIC bypass TUN.
 - **Loopback upstream exemption**: the local upstream's own outbound must bypass TUN, otherwise traffic loops. The engine identifies the process listening on each loopback upstream address and installs nftables rules in table `inet proxyone_tun` (chain `output`): root upstreams are exempted by `meta skuid 0`; same-user upstreams by exact cgroup v2 path (`socket cgroupv2 level N`); unrecognized/other-user upstreams are rejected at enable time. Upstreams not yet listening are not forwarded to until exempted (added automatically within ~2s once listening); rules refresh automatically when the upstream restarts.
 - **Enable gate**: baseline probe through the engine entry, then enable TUN and run a 5-second self-check (fake-IP DNS + HTTP through TUN). If the post-enable check fails while baseline worked, TUN is rolled back automatically; if the baseline itself is down, TUN is kept with a warning.
@@ -196,7 +211,7 @@ The settings-page switch, per user and without administrator rights:
 - **Path self-healing**: if the executable moves or the app is renamed, the saved path is repaired on the next start (legacy-name leftovers are cleaned up and the autostart intent migrates automatically).
 - **State follows the system**: the GUI reads the real state at every launch instead of trusting its memory.
 
-> sway note: sway does not parse the XDG autostart directory itself; add `exec dex -a` to your sway config (or run `proxyone --headless` as a systemd user service).
+> sway note: sway does not parse the XDG autostart directory itself; add `exec dex -a` to your sway config to start the desktop GUI. The background proxy is kept running independently by the systemd user service `proxyone.service` (`proxyone --daemon`).
 
 ## Auto-update
 
@@ -205,7 +220,7 @@ The "About & updates" card checks for, downloads, and applies updates manually; 
 - **Source**: GitHub Releases (repository taken from the `repository` field in `Cargo.toml`); only the latest release is used — pre-releases are never offered.
 - **Download channel**: while the engine is running, downloads are routed through the gateway itself, inheriting upstream failover; it falls back to a direct connection on failure.
 - **Integrity checks**: Content-Length, `sha256` checksum, and the executable header must all match before anything is written.
-- **Atomic replacement**: on Windows it uses "a running exe can be renamed" to perform the swap `current exe → .old`, `.new → current name`; on Linux it is a rename-over. The new version then detaches and starts while the old process exits; the system proxy is restored first, and the new instance re-takes-over per the persisted intent.
+- **Atomic replacement**: on Windows it uses "a running exe can be renamed" to perform the swap `current exe → .old`, `.new → current name`; on Linux it is a rename-over. On Linux the daemon restores the system proxy, stops the engine/TUN, replaces the binary and exits with a dedicated non-zero code so `proxyone.service` (`Restart=on-failure`) starts the new binary; manual mode keeps the `--updated` handoff. The desktop GUI detects the daemon version/instance change and offers a one-click GUI restart while preserving unsaved drafts.
 - **Rollback**: `.old` retains the previous version; if the exe directory is read-only or another error occurs, the update aborts with a message, and `.old` can be renamed back manually.
 - Check/download failures are surfaced gently or silently; proxying is never affected.
 
@@ -271,7 +286,10 @@ priority = 2
 
 ```text
 src/
-  main.rs               Entry: CLI args (--headless / --minimized / --updated), GUI & headless startup
+  main.rs               Entry: CLI args (--daemon / --headless / --minimized / --updated / --check-tun-cap), single-instance lock, GUI/daemon startup
+  protocol.rs           Local IPC protocol: JSON Lines requests/responses/events, RuntimeView, log epoch & timeline wire DTOs
+  daemon.rs             Linux background daemon: config/engine/sysproxy/TUN/update, Unix socket server & action worker
+  client/               Unified Backend API: Linux RemoteBackend (IPC reconnect/event cache) & Windows LocalBackend (in-process engine)
   config.rs             TOML config model, load/save (defaults fallback + unit tests)
   httpc.rs              Minimal HTTPS client (native-tls, CONNECT tunnel via the gateway)
   util.rs               Small utilities (human-readable byte formatting, etc.)
@@ -284,7 +302,8 @@ src/
     autostart_linux.rs    Run at login (Linux): XDG autostart desktop entry
     sysproxy_windows.rs   System proxy (Windows): WinINet registry + snapshot/crash-healing/conflict protection
     sysproxy_linux.rs     System proxy (Linux): environment.d snippet
-    tray.rs             Tray: three-state icon / context menu (Windows native, Linux KSNI/D-Bus)
+    tray.rs             Tray: three-state icon / context menu (Windows native, Linux KSNI/D-Bus, incl. stop daemon)
+    gui_activation.rs Linux GUI single-instance activation socket (%t/proxyone-gui.sock, SO_PEERCRED)
   ui/
     ui.rs               App state & eframe orchestration (logic: tray/close interception + layout)
     update_flow.rs      Update UI orchestration: check/download threads & state machine
@@ -352,6 +371,8 @@ The GUI requires a Wayland or X11 session; `noto-fonts-cjk` is recommended for C
 - Linux system proxy is an environment.d snippet (newly launched desktop/service apps pick it up on restart; terminal apps need a re-login); no live takeover of running programs
 - The default 8-second health checks amount to ~10k generate_204 probes per upstream per day — harmless by design; adjust the interval in the GUI if desired
 - TUN mode is Linux-only and IPv4-only; chained local proxy upstreams or same-user upstreams with filecap/setuid cannot be exempted and are rejected at enable time; requires `cap_net_admin` (re-granted after update, manual grant as fallback); no root daemon is provided
+- Single-binary filecap boundary: in this first Linux release the GUI and daemon share one executable, so the file-level `cap_net_admin` is inherited by the GUI process too (trusted local code with no remote content); a dedicated GUI-less daemon binary can narrow this later
+- Linux-only split: the daemon + IPC split is Linux-only for this release; Windows keeps the in-process engine (exiting the GUI stops proxying). `proxyone.service` does not stop a legacy `proxyone-headless.service` automatically (follow the printed migration steps)
 
 ## License
 

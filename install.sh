@@ -15,7 +15,9 @@
 #   - 安装后用 ldd 冒烟检查缺失动态库（本程序需 glibc >= 2.35 与 OpenSSL 3）；
 #   - 同时写入 XDG 桌面项（默认 ~/.local/share/applications/proxyone.desktop），
 #     应用启动器（KRunner / rofi / wofi 等，Alt+Space 呼出）即可搜索到 proxyone；
-#   - 自动尝试 setcap cap_net_admin+eip 授予 TUN 模式所需权限（失败会提示手动命令）。
+#   - 自动尝试 setcap cap_net_admin+eip 授予 TUN 模式所需权限（失败会提示手动命令）；
+#   - 检测到可用的 systemd 用户实例时生成并启用 proxyone.service（--daemon），
+#     --no-service 可跳过；检测到旧 proxyone-headless.service 时只提示迁移，不擅自停机。
 set -euo pipefail
 
 REPO="zhuchentong/proxy-one"
@@ -34,6 +36,7 @@ usage() {
   --prefix DIR   安装到 DIR/bin/proxyone（默认 ~/.local）
   --system       安装到 /usr/local/bin（需要 sudo/root 权限）
   --no-setcap    跳过自动授予 TUN 权限（cap_net_admin）
+  --no-service   跳过 systemd 用户服务（proxyone.service）的生成与启用
   -h, --help     显示本帮助
 
 一键安装:
@@ -45,6 +48,7 @@ EOF
 PREFIX=""
 SYSTEM=0
 SETCAP=1
+SERVICE=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix)
@@ -53,6 +57,7 @@ while [ $# -gt 0 ]; do
       ;;
     --system) SYSTEM=1; shift ;;
     --no-setcap) SETCAP=0; shift ;;
+    --no-service) SERVICE=0; shift ;;
     -h | --help) usage; exit 0 ;;
     *)
       printf '错误: 未知参数 %s\n\n' "$1" >&2
@@ -169,6 +174,59 @@ Keywords=proxy;socks5;http;代理;
 EOF
 install_to "$TMP_DL/proxyone.desktop" "$DESKTOP_DIR" 644 "proxyone.desktop"
 
+# ---------------------------------------------------------------- systemd 用户服务（proxyone.service）
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+if [ "$SERVICE" -eq 0 ]; then
+  log "跳过 systemd 用户服务安装（--no-service）"
+elif ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  printf '警告: 未检测到可用的 systemd 用户实例，跳过 proxyone.service 生成与启用；可稍后手动创建 %s/proxyone.service（ExecStart="%s/proxyone" --daemon）并执行: systemctl --user daemon-reload && systemctl --user enable --now proxyone.service\n' \
+    "$SYSTEMD_USER_DIR" "$INSTALL_DIR" >&2
+else
+  log "安装 systemd 用户服务（proxyone.service）"
+  cat > "$TMP_DL/proxyone.service" <<EOF
+[Unit]
+Description=proxyone background proxy daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart="${INSTALL_DIR}/proxyone" --daemon
+Restart=on-failure
+RestartSec=1
+RuntimeDirectory=proxyone
+RuntimeDirectoryMode=0700
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
+EOF
+  install_to "$TMP_DL/proxyone.service" "$SYSTEMD_USER_DIR" 644 "proxyone.service"
+  OLD_SERVICE=0
+  if [ -f "${SYSTEMD_USER_DIR}/proxyone-headless.service" ] || \
+    systemctl --user is-enabled proxyone-headless.service >/dev/null 2>&1; then
+    OLD_SERVICE=1
+  fi
+  if [ "$OLD_SERVICE" -eq 1 ]; then
+    printf '警告: 检测到旧服务 proxyone-headless.service，未自动停止或启用新服务（避免中断当前代理）。请手动迁移:\n  systemctl --user disable --now proxyone-headless.service\n  systemctl --user daemon-reload\n  systemctl --user enable --now proxyone.service\n' >&2
+  else
+    if systemctl --user daemon-reload >/dev/null 2>&1 && \
+      systemctl --user enable proxyone.service >/dev/null 2>&1 && \
+      systemctl --user restart proxyone.service >/dev/null 2>&1; then
+      log "已启用并启动 proxyone.service（后台 daemon，开机常驻）"
+    else
+      printf '警告: 生成 %s/proxyone.service 成功，但启用/启动失败；请手动执行: systemctl --user daemon-reload && systemctl --user enable --now proxyone.service\n' \
+        "$SYSTEMD_USER_DIR" >&2
+    fi
+  fi
+  if command -v loginctl >/dev/null 2>&1; then
+    LINGER="$(loginctl show-user "${USER:-$(id -un)}" -p Linger 2>/dev/null || true)"
+    if [ "$LINGER" = "Linger=no" ]; then
+      printf '提示: 当前用户未开启 lingering，未登录桌面时后台服务不会随开机启动；可执行: loginctl enable-linger %s\n' "${USER:-$(id -un)}"
+    fi
+  fi
+fi
+
 # ---------------------------------------------------------------- 安装后检查
 log "检查动态库依赖"
 if command -v ldd >/dev/null 2>&1; then
@@ -189,6 +247,9 @@ case ":$PATH:" in
 esac
 
 log "安装完成: ${INSTALL_DIR}/proxyone"
-printf '启动: %s/proxyone（GUI）或 %s/proxyone --headless（无界面常驻）\n' "$INSTALL_DIR" "$INSTALL_DIR"
+printf '后台服务: systemctl --user status proxyone.service（默认启用；安装时用 --no-service 可跳过）\n'
+printf '启动界面: %s/proxyone（GUI）\n' "$INSTALL_DIR"
+printf '后台守护: %s/proxyone --daemon（兼容旧参数 --headless）\n' "$INSTALL_DIR"
 printf 'TUN 权限自检: %s/proxyone --check-tun-cap\n' "$INSTALL_DIR"
-printf '卸载: rm %s/proxyone %s/proxyone.desktop\n' "$INSTALL_DIR" "$DESKTOP_DIR"
+printf '卸载: systemctl --user disable --now proxyone.service 2>/dev/null; rm -f %s/proxyone %s/proxyone.desktop %s/proxyone.service\n' \
+  "$INSTALL_DIR" "$DESKTOP_DIR" "$SYSTEMD_USER_DIR"

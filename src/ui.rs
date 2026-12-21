@@ -20,9 +20,13 @@ pub(crate) mod window_state;
 
 use eframe::egui;
 
+use crate::client::{
+    Backend, BackendEvent, IncidentalChange, RuntimeSummary, SaveError, SaveOutcome,
+};
 use crate::config;
 use crate::engine::{EngineHandle, Phase};
 use crate::platform::tray::{TrayHandle, TrayMsg};
+use crate::protocol::{DaemonNoticeKind, StateResponse, ToastTone, UpdateUiWire};
 
 pub use theme::{apply_theme, install_fonts};
 
@@ -53,11 +57,6 @@ pub(crate) enum ClosePrompt {
     },
 }
 
-enum SaveFailure {
-    NeedsConfirm,
-    Message(String),
-}
-
 /// 需要二次确认的破坏性操作：删除/清空类操作先弹确认框，再真正执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfirmAction {
@@ -77,6 +76,117 @@ pub(crate) struct ApplyWait {
     pub(crate) backup_note: String,
     /// 开始重启的时刻，用于超时兜底。
     pub(crate) started: std::time::Instant,
+}
+
+fn update_ui_from_wire(w: UpdateUiWire) -> UpdateUi {
+    match w {
+        UpdateUiWire::Idle => UpdateUi::Idle,
+        UpdateUiWire::Checking => UpdateUi::Checking,
+        UpdateUiWire::Downloading => UpdateUi::Downloading,
+        UpdateUiWire::Ready => UpdateUi::Ready,
+    }
+}
+
+fn merge_val<T: PartialEq + Clone>(draft: &mut T, old: &T, new: &T, conflict: &mut bool) {
+    if draft == old {
+        if new != old {
+            *draft = new.clone();
+        }
+    } else if new != old {
+        *conflict = true;
+    }
+}
+
+/// 三路合并：daemon/外部配置变化只覆盖本地未编辑字段，保留草稿并标记冲突。
+fn merge_config(draft: &mut config::Config, old: &config::Config, new: &config::Config) -> bool {
+    let mut conflict = false;
+    merge_val(
+        &mut draft.general.listen,
+        &old.general.listen,
+        &new.general.listen,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.general.theme,
+        &old.general.theme,
+        &new.general.theme,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.general.forward_log,
+        &old.general.forward_log,
+        &new.general.forward_log,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.general.sysproxy,
+        &old.general.sysproxy,
+        &new.general.sysproxy,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.general.bypass_hosts,
+        &old.general.bypass_hosts,
+        &new.general.bypass_hosts,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.general.close_hint_shown,
+        &old.general.close_hint_shown,
+        &new.general.close_hint_shown,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.health.interval_secs,
+        &old.health.interval_secs,
+        &new.health.interval_secs,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.health.timeout_secs,
+        &old.health.timeout_secs,
+        &new.health.timeout_secs,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.health.test_url,
+        &old.health.test_url,
+        &new.health.test_url,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.health.fail_threshold,
+        &old.health.fail_threshold,
+        &new.health.fail_threshold,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.health.success_threshold,
+        &old.health.success_threshold,
+        &new.health.success_threshold,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.update.auto_check,
+        &old.update.auto_check,
+        &new.update.auto_check,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.upstreams,
+        &old.upstreams,
+        &new.upstreams,
+        &mut conflict,
+    );
+    merge_val(&mut draft.routes, &old.routes, &new.routes, &mut conflict);
+    merge_val(
+        &mut draft.cf_pool,
+        &old.cf_pool,
+        &new.cf_pool,
+        &mut conflict,
+    );
+    merge_val(&mut draft.tun, &old.tun, &new.tun, &mut conflict);
+    conflict
 }
 
 /// 关闭决策纯函数：托盘可用性 × 未保存修改 × 是否已提示 × 退出/隐藏。
@@ -109,6 +219,7 @@ fn close_action(tray: bool, dirty: bool, hint_shown: bool, quit: bool) -> CloseA
 }
 
 /// 即时保存的配置快照：从已落盘基线克隆，只应用目标字段。
+#[cfg(test)]
 fn incidental_snapshot(
     persisted: &config::Config,
     update: &impl Fn(&mut config::Config),
@@ -139,7 +250,7 @@ impl Page {
 }
 
 pub struct App {
-    pub(crate) engine: EngineHandle,
+    pub(crate) engine: Backend,
     /// 当前编辑中的配置（可能含未保存修改）。
     pub(crate) cfg: config::Config,
     /// 最近一次成功落盘的配置：主题/系统代理等即时保存只改这一份的指定字段。
@@ -218,24 +329,56 @@ pub struct App {
     pub(crate) win_dirty_at: Option<std::time::Instant>,
     /// CF 池已完成任务的序号基线：跨页提示刷新结果
     pub(crate) pool_job_seen: u64,
+    /// 已落盘配置 revision（远程后端冲突检测基线）。
+    pub(crate) config_revision: u64,
+    /// 后台协议/版本不兼容时的只读提示。
+    pub(crate) version_error: Option<String>,
+    /// 保存冲突（后台或外部修改后 revision 过期）。
+    pub(crate) config_conflict: Option<String>,
+    /// 后台更新/重启后提示重启 GUI。
+    pub(crate) daemon_prompt: Option<String>,
+    /// 已见到的 daemon 实例/版本（检测更新与重启）。
+    pub(crate) daemon_instance_seen: u64,
+    pub(crate) daemon_version_seen: String,
+    /// 远程后端待下载更新的版本标签。
+    pub(crate) remote_update_tag: Option<String>,
+    /// 远程后端连接状态（断线错误页）。
+    pub(crate) backend_online: bool,
+    /// 启动时缓存的安装路径（规避二进制替换后 current_exe 的 deleted 路径）。
+    pub(crate) exe_path: std::path::PathBuf,
+    /// GUI 单实例激活通道（`%t/proxyone-gui.sock`）事件接收端。
+    pub(crate) activation_rx: Option<std::sync::mpsc::Receiver<()>>,
+    /// `--minimized` 启动后延迟隐藏（等待 Wayland 窗口映射到 sway 后再移到 scratchpad）。
+    pub(crate) startup_hide_at: Option<std::time::Instant>,
+    pub(crate) startup_hide_tries: u8,
 }
 
 impl App {
-    pub fn new(loaded: config::LoadedConfig) -> Self {
-        let dark = loaded.config.general.theme != "light";
-        let sysproxy_on = loaded.config.general.sysproxy;
+    #[allow(clippy::too_many_arguments)]
+    fn base(
+        engine: Backend,
+        cfg: config::Config,
+        persisted_cfg: config::Config,
+        cfg_path: std::path::PathBuf,
+        parse_error: Option<config::LoadError>,
+        warnings: Vec<String>,
+        dark: bool,
+        backend_online: bool,
+        config_revision: u64,
+        exe_path: std::path::PathBuf,
+    ) -> Self {
+        let sysproxy_on = cfg.general.sysproxy;
         let tun_cap = crate::platform::tun_embed::has_cap_net_admin();
         let tun_cap_disk = crate::platform::tun_auth::binary_has_tun_cap();
-        let warnings = loaded.warnings.clone();
-        let persisted_cfg = loaded.config.clone();
-        let engine = EngineHandle::new(&loaded.config);
+        let autostart = crate::platform::autostart::is_enabled();
         let (update_tx, update_rx) = std::sync::mpsc::channel();
-        let mut app = App {
+        let show_warnings = !warnings.is_empty();
+        App {
             engine,
-            cfg: loaded.config,
+            cfg,
             persisted_cfg,
-            cfg_path: loaded.path,
-            parse_error: loaded.parse_error,
+            cfg_path,
+            parse_error,
             confirm_overwrite: false,
             parse_backup: None,
             dark,
@@ -254,7 +397,7 @@ impl App {
             rule_edit: None,
             new_rule: rules::RuleEdit::blank(),
             show_add_rule: false,
-            autostart: crate::platform::autostart::is_enabled(),
+            autostart,
             log_search: String::new(),
             log_levels: logs::LevelFilter::default(),
             log_follow: true,
@@ -264,8 +407,8 @@ impl App {
             dirty: false,
             msg: None,
             msg_until: None,
-            load_warnings: warnings.clone(),
-            show_warnings: !warnings.is_empty(),
+            load_warnings: warnings,
+            show_warnings,
             close_prompt: ClosePrompt::None,
             close_hint_dont_show: false,
             tray: None,
@@ -284,7 +427,47 @@ impl App {
             win_state: window_state::load(),
             win_dirty_at: None,
             pool_job_seen: 0,
-        };
+            config_revision,
+            version_error: None,
+            config_conflict: None,
+            daemon_prompt: None,
+            daemon_instance_seen: 0,
+            daemon_version_seen: String::new(),
+            remote_update_tag: None,
+            backend_online,
+            exe_path,
+            activation_rx: None,
+            startup_hide_at: None,
+            startup_hide_tries: 0,
+        }
+    }
+
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn new(loaded: config::LoadedConfig) -> Self {
+        let dark = loaded.config.general.theme != "light";
+        let warnings = loaded.warnings.clone();
+        let persisted_cfg = loaded.config.clone();
+        let engine = EngineHandle::new(&loaded.config);
+        let backend = Backend::local(
+            engine,
+            loaded.path.clone(),
+            persisted_cfg.clone(),
+            loaded.parse_error.clone(),
+        );
+        let exe_path =
+            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("proxyone"));
+        let mut app = Self::base(
+            backend,
+            loaded.config,
+            persisted_cfg,
+            loaded.path,
+            loaded.parse_error,
+            warnings.clone(),
+            dark,
+            true,
+            0,
+            exe_path,
+        );
         // 上次异常退出可能留下指向自己的系统代理：先恢复，再由同步逻辑按意图重开
         crate::platform::sysproxy::restore_pending(&app.cfg.general.listen);
         app.engine.start(app.cfg.clone());
@@ -293,6 +476,7 @@ impl App {
         if crate::platform::autostart::is_enabled() && crate::platform::autostart::stale() {
             let _ = crate::platform::autostart::set_enabled(true);
         }
+        app.autostart = crate::platform::autostart::is_enabled();
         // 上一代替换残留（.old/.new）清理；版本变化则提示「已更新」
         crate::update::cleanup_stale();
         if !warnings.is_empty() {
@@ -324,6 +508,282 @@ impl App {
             app.check_updates(false);
         }
         app
+    }
+
+    /// Linux 桌面 GUI：连接 `proxyone --daemon` 的远程后端。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn new_remote(backend: Backend, _minimized: bool, exe_path: std::path::PathBuf) -> Self {
+        let initial = backend.initial_state();
+        let summary = backend.runtime_summary();
+        let (cfg, cfg_path, parse_error, warnings, revision) = match &initial {
+            Some(st) => (
+                st.config.clone(),
+                std::path::PathBuf::from(&st.cfg_path),
+                st.parse_error.clone(),
+                st.warnings.clone(),
+                st.config_revision,
+            ),
+            None => (
+                config::Config::default(),
+                config::default_config_path(),
+                None,
+                Vec::new(),
+                0,
+            ),
+        };
+        let dark = cfg.general.theme != "light";
+        let persisted = cfg.clone();
+        let online = backend.connected();
+        let mut app = Self::base(
+            backend,
+            cfg,
+            persisted,
+            cfg_path,
+            parse_error,
+            warnings,
+            dark,
+            online,
+            revision,
+            exe_path,
+        );
+        app.version_error = app.engine.version_mismatch();
+        if let Some(st) = initial {
+            app.apply_state_snapshot(&st, true, None);
+            if !st.warnings.is_empty() {
+                app.notify((
+                    format!("配置已自动修正 {} 项，详情见弹窗", st.warnings.len()),
+                    palette(dark).tone(theme::Tone::Warning).fg,
+                ));
+            }
+        }
+        if let Some(sum) = summary {
+            app.apply_remote_summary_values(&sum);
+            app.daemon_instance_seen = sum.daemon_instance;
+            app.daemon_version_seen = sum.daemon_version.clone();
+            if online && app.cfg.tun.enabled && !app.tun_cap {
+                let text = if app.tun_cap_disk {
+                    "TUN 已启用：cap_net_admin 已写入可执行文件，请重启后台服务后生效"
+                } else {
+                    "TUN 已启用但后台缺少 cap_net_admin：请在「设置 → TUN 权限」授权并重启后台服务"
+                };
+                app.notify((
+                    text.to_string(),
+                    palette(dark).tone(theme::Tone::Warning).fg,
+                ));
+            }
+        }
+        app
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_activation_rx(&mut self, rx: std::sync::mpsc::Receiver<()>) {
+        self.activation_rx = Some(rx);
+    }
+
+    /// 调度 `--minimized` 启动隐藏：首个帧后尝试移入托盘/scratchpad。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn schedule_startup_hide(&mut self) {
+        self.startup_hide_at =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+        self.startup_hide_tries = 0;
+    }
+
+    /// 合并远程状态快照：保留本地未保存草稿，只更新未编辑字段。
+    fn apply_state_snapshot(
+        &mut self,
+        st: &StateResponse,
+        first: bool,
+        ctx: Option<&egui::Context>,
+    ) {
+        self.version_error = self.engine.version_mismatch();
+        self.config_revision = st.config_revision;
+        self.cfg_path = std::path::PathBuf::from(&st.cfg_path);
+        self.parse_error = st.parse_error.clone();
+        self.load_warnings = st.warnings.clone();
+        if !st.warnings.is_empty() {
+            self.show_warnings = true;
+        }
+        if first || !self.dirty {
+            self.cfg = st.config.clone();
+            self.persisted_cfg = st.config.clone();
+            self.dirty = false;
+        } else {
+            let old = self.persisted_cfg.clone();
+            let conflict = merge_config(&mut self.cfg, &old, &st.config);
+            self.persisted_cfg = st.config.clone();
+            if conflict {
+                self.dirty = true;
+                self.config_conflict = Some(
+                    "后台配置已发生变化，并与本地草稿修改了同一字段。请重新加载后台配置或覆盖保存草稿。"
+                        .into(),
+                );
+                self.notify((
+                    "后台配置已变化，已保留你的未保存修改".into(),
+                    palette(self.dark).tone(theme::Tone::Warning).fg,
+                ));
+            }
+        }
+        self.sysproxy_on = st.runtime_view.sysproxy_on;
+        self.tun_cap = st.runtime_view.tun_cap;
+        self.tun_cap_disk = st.runtime_view.tun_cap_disk;
+        self.autostart = st.runtime_view.autostart;
+        self.update_ui = update_ui_from_wire(st.runtime_view.update.state);
+        self.remote_update_tag = st.runtime_view.update.pending_tag.clone();
+        let new_dark = self.cfg.general.theme != "light";
+        if new_dark != self.dark {
+            self.dark = new_dark;
+            if let Some(ctx) = ctx {
+                apply_theme(ctx, new_dark);
+            }
+        }
+    }
+
+    fn apply_remote_summary_values(&mut self, sum: &RuntimeSummary) {
+        self.tun_cap = sum.tun_cap;
+        self.tun_cap_disk = sum.tun_cap_disk;
+        self.autostart = sum.autostart;
+        self.sysproxy_on = sum.sysproxy_on;
+        self.update_ui = update_ui_from_wire(sum.update.state);
+        self.remote_update_tag = sum.update.pending_tag.clone();
+        self.version_error = self.engine.version_mismatch();
+    }
+
+    fn handle_backend_events(&mut self, ctx: &egui::Context, events: Vec<BackendEvent>) {
+        for ev in events {
+            match ev {
+                BackendEvent::Connected {
+                    first,
+                    version_mismatch,
+                    state,
+                } => {
+                    let was_online = self.backend_online;
+                    self.backend_online = true;
+                    self.version_error = version_mismatch;
+                    self.apply_state_snapshot(&state, first, Some(ctx));
+                    if !was_online {
+                        self.notify((
+                            "已连接后台代理服务".into(),
+                            palette(self.dark).tone(theme::Tone::Success).fg,
+                        ));
+                    }
+                }
+                BackendEvent::Disconnected => {
+                    if self.backend_online {
+                        self.notify((
+                            "后台代理服务连接断开，正在重连…".into(),
+                            palette(self.dark).tone(theme::Tone::Warning).fg,
+                        ));
+                    }
+                    self.backend_online = false;
+                    self.show_window(ctx);
+                }
+                BackendEvent::ConfigChanged {
+                    revision,
+                    config,
+                    cfg_path,
+                    warnings,
+                    parse_error,
+                } => {
+                    let old = self.persisted_cfg.clone();
+                    let conflict = merge_config(&mut self.cfg, &old, &config);
+                    self.persisted_cfg = config;
+                    self.config_revision = revision;
+                    self.cfg_path = std::path::PathBuf::from(cfg_path);
+                    self.parse_error = parse_error.clone();
+                    self.load_warnings = warnings.clone();
+                    if !warnings.is_empty() {
+                        self.show_warnings = true;
+                    }
+                    if conflict {
+                        self.dirty = true;
+                        self.config_conflict = Some(
+                            "后台配置已发生变化，并与本地草稿修改了同一字段。请重新加载后台配置或覆盖保存草稿。"
+                                .into(),
+                        );
+                        self.notify((
+                            "后台配置已变化，已保留你的未保存修改".into(),
+                            palette(self.dark).tone(theme::Tone::Warning).fg,
+                        ));
+                    }
+                    if let Some(pe) = &parse_error {
+                        self.notify((
+                            format!("后台配置加载失败：{}", pe.message),
+                            palette(self.dark).tone(theme::Tone::Danger).fg,
+                        ));
+                    }
+                    let new_dark = self.cfg.general.theme != "light";
+                    if new_dark != self.dark {
+                        self.dark = new_dark;
+                        apply_theme(ctx, new_dark);
+                    }
+                    self.version_error = self.engine.version_mismatch();
+                }
+                BackendEvent::Toast { tone, message } => {
+                    let color = match tone {
+                        ToastTone::Info => palette(self.dark).text_muted,
+                        ToastTone::Ok => palette(self.dark).tone(theme::Tone::Success).fg,
+                        ToastTone::Warn => palette(self.dark).tone(theme::Tone::Warning).fg,
+                        ToastTone::Error => palette(self.dark).tone(theme::Tone::Danger).fg,
+                    };
+                    self.notify((message, color));
+                }
+                BackendEvent::DaemonNotice { kind, message } => {
+                    let color = match kind {
+                        DaemonNoticeKind::Updated => {
+                            palette(self.dark).tone(theme::Tone::Success).fg
+                        }
+                        DaemonNoticeKind::Restarting => {
+                            palette(self.dark).tone(theme::Tone::Accent).fg
+                        }
+                        DaemonNoticeKind::ConfigReloaded => {
+                            palette(self.dark).tone(theme::Tone::Success).fg
+                        }
+                        DaemonNoticeKind::UpdateError => {
+                            palette(self.dark).tone(theme::Tone::Warning).fg
+                        }
+                    };
+                    self.notify((message, color));
+                }
+            }
+        }
+    }
+
+    /// 远程后端每帧同步运行时摘要与后台实例/版本变化提示。
+    fn sync_remote_summary(&mut self) {
+        let Some(sum) = self.engine.runtime_summary() else {
+            return;
+        };
+        self.apply_remote_summary_values(&sum);
+        if self.daemon_instance_seen == 0 {
+            self.daemon_instance_seen = sum.daemon_instance;
+            self.daemon_version_seen = sum.daemon_version.clone();
+            return;
+        }
+        if self.daemon_instance_seen != sum.daemon_instance {
+            let version_changed = self.daemon_version_seen != sum.daemon_version;
+            if self.daemon_version_seen.is_empty() {
+                self.daemon_version_seen = sum.daemon_version.clone();
+            } else if version_changed {
+                let prompt = format!(
+                    "后台服务已更新到 v{}，界面已重新连接。请重启界面以保持一致。",
+                    sum.daemon_version
+                );
+                self.daemon_prompt = Some(prompt);
+                self.notify((
+                    format!("后台服务已更新到 v{}，建议重启界面", sum.daemon_version),
+                    palette(self.dark).tone(theme::Tone::Warning).fg,
+                ));
+            } else {
+                let prompt = "后台服务已重启，界面已重新连接。请重启界面以保持一致。".to_string();
+                self.daemon_prompt = Some(prompt);
+                self.notify((
+                    "后台服务已重启，已重新连接".into(),
+                    palette(self.dark).tone(theme::Tone::Warning).fg,
+                ));
+            }
+            self.daemon_instance_seen = sum.daemon_instance;
+            self.daemon_version_seen = sum.daemon_version;
+        }
     }
 
     pub fn set_tray(&mut self, tray: TrayHandle) {
@@ -375,15 +835,14 @@ impl App {
             ));
             return false;
         }
-        match self.save_config_inner() {
-            Ok(backup) => {
-                let backup_note = backup
+        match self.save_config_inner(true) {
+            Ok(outcome) => {
+                let backup_note = outcome
+                    .backup
+                    .as_ref()
                     .map(|path| format!("（原文件备份到 {}）", path.display()))
                     .unwrap_or_default();
-                if self.engine.is_running() {
-                    self.engine.stop();
-                    let cfg = self.cfg.clone();
-                    self.engine.start(cfg);
+                if outcome.restarted {
                     self.apply_wait = Some(ApplyWait {
                         backup_note: backup_note.clone(),
                         started: std::time::Instant::now(),
@@ -400,8 +859,23 @@ impl App {
                 }
                 true
             }
-            Err(SaveFailure::NeedsConfirm) => false,
-            Err(SaveFailure::Message(e)) => {
+            Err(SaveError::NeedsConfirm) => false,
+            Err(SaveError::Conflict(_)) => {
+                self.notify((
+                    "保存冲突：配置已在后台或外部修改，请选择重新加载或覆盖保存".into(),
+                    palette(self.dark).tone(theme::Tone::Warning).fg,
+                ));
+                false
+            }
+            Err(SaveError::VersionMismatch(msg)) => {
+                self.version_error = Some(msg.clone());
+                self.notify((
+                    format!("后台服务版本不兼容，已禁止写入: {msg}"),
+                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
+                false
+            }
+            Err(SaveError::Message(e)) => {
                 self.notify((
                     format!("保存失败: {e}"),
                     palette(self.dark).tone(theme::Tone::Danger).fg,
@@ -414,17 +888,32 @@ impl App {
     /// 只写配置、不重启引擎；用于关闭/退出前的「保存」。
     /// 返回 true 表示已成功落盘；需要覆盖确认或失败时返回 false。
     pub(crate) fn save_config(&mut self) -> bool {
-        match self.save_config_inner() {
-            Ok(backup) => {
+        match self.save_config_inner(false) {
+            Ok(outcome) => {
                 let mut msg = "已保存 config.toml".to_string();
-                if let Some(path) = backup {
+                if let Some(path) = outcome.backup {
                     msg.push_str(&format!("（原文件备份到 {}）", path.display()));
                 }
                 self.notify((msg, palette(self.dark).tone(theme::Tone::Success).fg));
                 true
             }
-            Err(SaveFailure::NeedsConfirm) => false,
-            Err(SaveFailure::Message(e)) => {
+            Err(SaveError::NeedsConfirm) => false,
+            Err(SaveError::Conflict(_)) => {
+                self.notify((
+                    "保存冲突：配置已在后台或外部修改".into(),
+                    palette(self.dark).tone(theme::Tone::Warning).fg,
+                ));
+                false
+            }
+            Err(SaveError::VersionMismatch(msg)) => {
+                self.version_error = Some(msg.clone());
+                self.notify((
+                    format!("后台服务版本不兼容，已禁止写入: {msg}"),
+                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
+                false
+            }
+            Err(SaveError::Message(e)) => {
                 self.notify((
                     format!("保存失败: {e}"),
                     palette(self.dark).tone(theme::Tone::Danger).fg,
@@ -434,40 +923,43 @@ impl App {
         }
     }
 
-    fn save_config_inner(&mut self) -> Result<Option<std::path::PathBuf>, SaveFailure> {
-        if self.parse_error.is_some() && !self.confirm_overwrite {
-            self.confirm_overwrite = true;
-            return Err(SaveFailure::NeedsConfirm);
+    fn save_config_inner(&mut self, restart_if_running: bool) -> Result<SaveOutcome, SaveError> {
+        if let Some(msg) = self.version_error.clone() {
+            return Err(SaveError::VersionMismatch(msg));
         }
-        let mut backup = None;
-        if self
-            .parse_error
-            .as_ref()
-            .is_some_and(|e| e.kind == config::LoadErrorKind::Parse)
-            && self.parse_backup.is_none()
-            && self.cfg_path.exists()
+        match self
+            .engine
+            .save_config(&self.cfg, self.confirm_overwrite, restart_if_running)
         {
-            match config::backup_file(&self.cfg_path) {
-                Ok(path) => {
-                    self.parse_backup = Some(path.clone());
-                    backup = Some(path);
-                }
-                Err(e) => return Err(SaveFailure::Message(format!("备份原配置失败: {e:#}"))),
+            Ok(outcome) => {
+                self.persisted_cfg = self.cfg.clone();
+                self.dirty = false;
+                self.parse_error = None;
+                self.confirm_overwrite = false;
+                self.parse_backup = None;
+                self.config_revision = outcome.revision;
+                Ok(outcome)
             }
+            Err(SaveError::NeedsConfirm) => {
+                self.confirm_overwrite = true;
+                Err(SaveError::NeedsConfirm)
+            }
+            Err(SaveError::Conflict(msg)) => {
+                self.dirty = true;
+                self.config_conflict = Some(msg.clone());
+                Err(SaveError::Conflict(msg))
+            }
+            Err(SaveError::VersionMismatch(msg)) => {
+                self.version_error = Some(msg.clone());
+                Err(SaveError::VersionMismatch(msg))
+            }
+            Err(e @ SaveError::Message(_)) => Err(e),
         }
-        config::save(&self.cfg_path, &self.cfg)
-            .map_err(|e| SaveFailure::Message(format!("{e:#}")))?;
-        self.persisted_cfg = self.cfg.clone();
-        self.dirty = false;
-        self.parse_error = None;
-        self.confirm_overwrite = false;
-        self.parse_backup = None;
-        Ok(backup)
     }
 
     /// 即时保存单个配置字段：从已落盘基线克隆，避免把规则/上游草稿一起写盘。
     /// 配置尚未修复时拒绝写盘，必须先经「保存并应用」完成覆盖确认与备份。
-    pub(crate) fn persist_incidental(&mut self, update: impl Fn(&mut config::Config)) -> bool {
+    pub(crate) fn persist_incidental(&mut self, change: IncidentalChange) -> bool {
         if self.parse_error.is_some() {
             self.dirty = true;
             self.notify((
@@ -476,17 +968,17 @@ impl App {
             ));
             return false;
         }
-        let snapshot = incidental_snapshot(&self.persisted_cfg, &update);
-        match config::save(&self.cfg_path, &snapshot) {
-            Ok(()) => {
-                update(&mut self.cfg);
-                self.persisted_cfg = snapshot;
+        match self.engine.persist_incidental(&change) {
+            Ok(revision) => {
+                change.apply_to(&mut self.cfg);
+                change.apply_to(&mut self.persisted_cfg);
+                self.config_revision = revision;
                 true
             }
             Err(e) => {
                 self.dirty = true;
                 self.notify((
-                    format!("保存设置失败: {e:#}"),
+                    format!("保存设置失败: {e}"),
                     palette(self.dark).tone(theme::Tone::Danger).fg,
                 ));
                 false
@@ -499,10 +991,32 @@ impl App {
         let theme_name = if self.dark { "dark" } else { "light" };
         self.cfg.general.theme = theme_name.into();
         apply_theme(ctx, self.dark);
-        self.persist_incidental(|c| c.general.theme = theme_name.into());
+        self.persist_incidental(IncidentalChange::Theme(theme_name.into()));
     }
 
     pub(crate) fn set_autostart(&mut self, enable: bool) {
+        if self.engine.is_remote() {
+            match self.engine.set_autostart(enable) {
+                Ok(()) => {
+                    self.autostart = enable;
+                    self.notify((
+                        if enable {
+                            "已开启开机启动".into()
+                        } else {
+                            "已关闭开机启动".into()
+                        },
+                        palette(self.dark).tone(theme::Tone::Success).fg,
+                    ));
+                }
+                Err(e) => {
+                    self.notify((
+                        format!("开机启动设置失败: {e}"),
+                        palette(self.dark).tone(theme::Tone::Danger).fg,
+                    ));
+                }
+            }
+            return;
+        }
         match crate::platform::autostart::set_enabled(enable) {
             Ok(()) => {
                 self.autostart = enable;
@@ -548,25 +1062,47 @@ impl App {
 
     /// 显示主窗口（托盘唤起或关闭确认需要用户操作时）。
     pub(crate) fn show_window(&self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        crate::platform::window_control::show(ctx);
     }
 
     pub(crate) fn hide_window(&mut self, ctx: &egui::Context) {
         self.close_prompt = ClosePrompt::None;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        crate::platform::window_control::set_gui_dirty(self.dirty);
+        crate::platform::window_control::hide(ctx);
     }
 
-    /// 统一退出：恢复系统代理、停止引擎、关闭窗口。
+    /// 统一退出：远程模式仅退出 GUI（后台 daemon 继续运行）；
+    /// 本地模式恢复系统代理、停止引擎、关闭窗口。
     pub(crate) fn exit_app(&mut self, ctx: &egui::Context) {
         self.exiting = true;
         self.close_prompt = ClosePrompt::None;
         window_state::save(&self.win_state);
-        if let Err(e) = crate::platform::sysproxy::disable(&self.cfg.general.listen) {
-            eprintln!("退出恢复系统代理失败: {e:#}");
+        if !self.engine.is_remote() {
+            if let Err(e) = crate::platform::sysproxy::disable(&self.cfg.general.listen) {
+                eprintln!("退出恢复系统代理失败: {e:#}");
+            }
+            self.engine.stop();
         }
-        self.engine.stop();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// 用启动时缓存的安装路径拉起新 GUI 并退出当前界面（不动后台 daemon）。
+    pub(crate) fn restart_gui(&mut self, ctx: &egui::Context) {
+        let exe = self.exe_path.clone();
+        match std::process::Command::new(&exe).arg("--updated").spawn() {
+            Ok(_) => {
+                self.exiting = true;
+                self.close_prompt = ClosePrompt::None;
+                window_state::save(&self.win_state);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.notify((
+                    format!("重启界面失败: {e}"),
+                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
+            }
+        }
     }
 
     /// 窗口尺寸跟踪：变化时记录草稿并刷新时间戳；稳定 1s 后落盘。
@@ -640,6 +1176,35 @@ pub(crate) fn renumber_priorities(rows: &mut [config::UpstreamConfig]) {
 impl eframe::App for App {
     /// 窗口隐藏时依然被调用的回调：处理托盘消息与关闭拦截。
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(at) = self.startup_hide_at
+            && std::time::Instant::now() >= at
+        {
+            let handled = crate::platform::window_control::hide(ctx);
+            if crate::platform::window_control::is_sway()
+                && !handled
+                && self.startup_hide_tries < 20
+            {
+                self.startup_hide_tries += 1;
+                self.startup_hide_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+            } else {
+                self.startup_hide_at = None;
+            }
+        }
+        if self.engine.is_remote() {
+            let events = self.engine.poll();
+            self.handle_backend_events(ctx, events);
+            self.sync_remote_summary();
+            if let Some(rx) = &self.activation_rx {
+                let mut show = false;
+                while rx.try_recv().is_ok() {
+                    show = true;
+                }
+                if show {
+                    self.show_window(ctx);
+                }
+            }
+        }
         let mut msgs = Vec::new();
         if let Some(tray) = &self.tray {
             while let Some(m) = tray.try_recv() {
@@ -649,8 +1214,7 @@ impl eframe::App for App {
         for m in msgs {
             match m {
                 TrayMsg::ShowWindow => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    crate::platform::window_control::show(ctx);
                 }
                 TrayMsg::ToggleEngine => {
                     if self.engine.is_running() {
@@ -690,6 +1254,29 @@ impl eframe::App for App {
                         ));
                     }
                 }
+                TrayMsg::StopDaemon => {
+                    if self.engine.is_remote() {
+                        match self.engine.stop_daemon() {
+                            Ok(()) => {
+                                self.notify((
+                                    "已停止后台代理服务".into(),
+                                    palette(self.dark).tone(theme::Tone::Success).fg,
+                                ));
+                            }
+                            Err(e) => {
+                                self.notify((
+                                    format!("停止后台代理服务失败: {e}"),
+                                    palette(self.dark).tone(theme::Tone::Danger).fg,
+                                ));
+                            }
+                        }
+                    } else {
+                        self.notify((
+                            "本地模式没有独立后台服务".into(),
+                            palette(self.dark).tone(theme::Tone::Warning).fg,
+                        ));
+                    }
+                }
                 TrayMsg::Quit => {
                     self.request_close(ctx, true);
                 }
@@ -719,15 +1306,17 @@ impl eframe::App for App {
             tray.set_sysproxy_checked(self.sysproxy_on);
             tray.set_tun_checked(self.cfg.tun.enabled);
         }
-        // 系统代理声明式同步（1s 节流）：意图与实际注册表状态对齐
-        let now = std::time::Instant::now();
-        let due = self
-            .sysproxy_last
-            .is_none_or(|t| now.duration_since(t).as_millis() >= 1000);
-        if self.sysproxy_resync || due {
-            self.sysproxy_resync = false;
-            self.sysproxy_last = Some(now);
-            self.sync_sysproxy();
+        // 系统代理声明式同步（1s 节流）：仅本地模式；远程由 daemon 后台循环对齐
+        if !self.engine.is_remote() {
+            let now = std::time::Instant::now();
+            let due = self
+                .sysproxy_last
+                .is_none_or(|t| now.duration_since(t).as_millis() >= 1000);
+            if self.sysproxy_resync || due {
+                self.sysproxy_resync = false;
+                self.sysproxy_last = Some(now);
+                self.sync_sysproxy();
+            }
         }
         // 更新事件：Checked 只在手动检查时提示失败/无更新，自动检查保持静默
         self.drain_update_events();
@@ -787,6 +1376,7 @@ impl eframe::App for App {
                 self.notify((msg, palette(self.dark).tone(tone).fg));
             }
         }
+        crate::platform::window_control::set_gui_dirty(self.dirty);
         let spinning = self.apply_wait.is_some()
             || busy_snap.pool.busy
             || busy_snap.upstreams.iter().any(|u| u.testing)
@@ -801,6 +1391,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.engine.is_remote() && !self.engine.connected() {
+            self.connection_error_view(ui);
+            self.global_toast(&ctx);
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
         let snap = self.engine.snapshot();
         // 每帧采样与页面开关无关：保证统计页热力图始终是真正的「最近 15 分钟」
         self.sample_rates(&snap);
@@ -845,6 +1441,8 @@ impl eframe::App for App {
         self.global_toast(&ctx);
         self.warnings_window(&ctx);
         self.overwrite_window(&ctx);
+        self.config_conflict_window(&ctx);
+        self.daemon_prompt_window(&ctx);
         self.close_window(&ctx);
         self.confirm_window(&ctx);
 
@@ -853,6 +1451,91 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// 远程后端连接失败时的可见错误页（即使 --minimized 也保持窗口可见）。
+    fn connection_error_view(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let dark = self.dark;
+        let p = palette(dark);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(egui::Margin::same(24)),
+            )
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(60.0);
+                    ui.label(
+                        egui::RichText::new("后台服务未连接")
+                            .size(22.0)
+                            .strong()
+                            .color(p.danger),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "无法连接本地控制通道：{}",
+                            crate::client::control_socket_path().display()
+                        ))
+                        .size(13.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "后台代理服务可能尚未启动、已停止或正在重启。界面每秒自动重连。",
+                        )
+                        .size(13.0),
+                    );
+                    if let Some(msg) = &self.version_error {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!("版本不兼容：{msg}"))
+                                .size(13.0)
+                                .color(p.danger),
+                        );
+                    }
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("重试连接").clicked() {
+                            let events = self.engine.poll();
+                            self.handle_backend_events(&ctx, events);
+                            self.sync_remote_summary();
+                            if self.engine.connected() {
+                                self.notify((
+                                    "已连接后台代理服务".into(),
+                                    p.tone(theme::Tone::Success).fg,
+                                ));
+                            } else {
+                                self.notify((
+                                    "仍未连接后台服务，请确认 proxyone.service 已启动".into(),
+                                    p.tone(theme::Tone::Warning).fg,
+                                ));
+                            }
+                        }
+                        if ui.button("启动后台服务").clicked() {
+                            match std::process::Command::new("systemctl")
+                                .args(["--user", "start", "proxyone.service"])
+                                .spawn()
+                            {
+                                Ok(_) => self.notify((
+                                    "已请求启动后台服务，等待连接…".into(),
+                                    p.tone(theme::Tone::Accent).fg,
+                                )),
+                                Err(e) => self.notify((
+                                    format!("启动后台服务失败: {e}"),
+                                    p.tone(theme::Tone::Danger).fg,
+                                )),
+                            }
+                        }
+                        if ui.button("退出界面").clicked() {
+                            self.exit_app(&ctx);
+                        }
+                    });
+                });
+            });
+    }
+
     /// 页脚预算高度：按钮 26 + footer 自带底部留白 8 + 富余 2。
     /// main_view 与 settings_view 共用，保证按钮与窗口下边缘保持呼吸空间。
     pub(crate) const FOOTER_H: f32 = theme::FOOTER_H;
@@ -870,6 +1553,32 @@ impl App {
         if on && self.cfg.tun.enabled && !self.set_tun(false) {
             return false;
         }
+        if self.engine.is_remote() {
+            return match self.engine.set_sysproxy(on) {
+                Ok(outcome) => {
+                    self.sysproxy_on = on;
+                    self.cfg.general.sysproxy = on;
+                    self.persisted_cfg.general.sysproxy = on;
+                    self.config_revision = outcome.revision;
+                    let msg = outcome.message.unwrap_or_else(|| {
+                        if on {
+                            "系统代理已指向本网关".into()
+                        } else {
+                            "系统代理已恢复原状".into()
+                        }
+                    });
+                    self.notify((msg, palette(self.dark).tone(theme::Tone::Success).fg));
+                    true
+                }
+                Err(e) => {
+                    self.notify((
+                        format!("系统代理设置失败: {e}"),
+                        palette(self.dark).tone(theme::Tone::Danger).fg,
+                    ));
+                    false
+                }
+            };
+        }
         let listen = self.cfg.general.listen.clone();
         let result = if on {
             crate::platform::sysproxy::enable(&listen)
@@ -880,7 +1589,7 @@ impl App {
             Ok(()) => {
                 self.sysproxy_on = on;
                 self.cfg.general.sysproxy = on;
-                let saved = self.persist_incidental(|c| c.general.sysproxy = on);
+                let saved = self.persist_incidental(IncidentalChange::Sysproxy(on));
                 self.sysproxy_resync = true;
                 if saved {
                     self.notify((
@@ -904,7 +1613,7 @@ impl App {
         }
     }
 
-    /// TUN 模式开关：需要当前进程具备 `cap_net_admin`；与系统代理互斥。
+    /// TUN 模式开关：需要具备 `cap_net_admin`；与系统代理互斥。
     /// 持久化 `tun.enabled` 并在引擎运行时重启以应用；返回是否成功。
     pub(crate) fn set_tun(&mut self, on: bool) -> bool {
         if self.cfg.tun.enabled == on {
@@ -918,7 +1627,18 @@ impl App {
                 ));
                 return false;
             }
-            if !self.tun_cap {
+            if self.engine.is_remote() {
+                // 远程模式以 daemon 上报的 tun_cap 为准，不在 GUI 进程重新探测
+                if !self.tun_cap {
+                    let msg = if self.tun_cap_disk {
+                        "已授予 cap_net_admin，请先重启后台服务再开启 TUN 模式"
+                    } else {
+                        "后台服务缺少 cap_net_admin：请先在本页授权 TUN 权限并重启后台服务"
+                    };
+                    self.notify((msg.into(), palette(self.dark).tone(theme::Tone::Warning).fg));
+                    return false;
+                }
+            } else if !self.tun_cap {
                 // 重新探测一次（可执行文件可能在应用外刚被 setcap）
                 self.tun_cap = crate::platform::tun_embed::has_cap_net_admin();
                 self.tun_cap_disk = crate::platform::tun_auth::binary_has_tun_cap();
@@ -936,7 +1656,45 @@ impl App {
                 return false;
             }
         }
-        if !self.persist_incidental(|c| c.tun.enabled = on) {
+        if self.engine.is_remote() {
+            return match self.engine.set_tun(on) {
+                Ok(outcome) => {
+                    self.cfg.tun.enabled = on;
+                    self.persisted_cfg.tun.enabled = on;
+                    self.config_revision = outcome.revision;
+                    let fallback = if on {
+                        if outcome.restarted {
+                            "正在启用 TUN 模式，引擎重启中…"
+                        } else {
+                            "TUN 模式已开启（引擎未运行，下次启动生效）"
+                        }
+                    } else if outcome.restarted {
+                        "正在关闭 TUN 模式，引擎重启中…"
+                    } else {
+                        "TUN 模式已关闭"
+                    };
+                    let msg = outcome.message.unwrap_or_else(|| fallback.into());
+                    if outcome.restarted {
+                        self.apply_wait = Some(ApplyWait {
+                            backup_note: String::new(),
+                            started: std::time::Instant::now(),
+                        });
+                        self.notify((msg, palette(self.dark).tone(theme::Tone::Accent).fg));
+                    } else {
+                        self.notify((msg, palette(self.dark).tone(theme::Tone::Success).fg));
+                    }
+                    true
+                }
+                Err(e) => {
+                    self.notify((
+                        format!("TUN 模式切换失败: {e}"),
+                        palette(self.dark).tone(theme::Tone::Danger).fg,
+                    ));
+                    false
+                }
+            };
+        }
+        if !self.persist_incidental(IncidentalChange::Tun(on)) {
             return false;
         }
         if self.engine.is_running() {
@@ -984,7 +1742,7 @@ impl App {
                 if crate::platform::sysproxy::has_snapshot() {
                     self.sysproxy_on = false;
                     self.cfg.general.sysproxy = false;
-                    let saved = self.persist_incidental(|c| c.general.sysproxy = false);
+                    let saved = self.persist_incidental(IncidentalChange::Sysproxy(false));
                     if saved {
                         self.notify((
                             "系统代理已被其他程序接管，已自动关闭系统代理开关".into(),
@@ -1118,6 +1876,37 @@ mod tests {
             close_action(true, true, true, true),
             CloseAction::PromptDirty { quit: true }
         );
+    }
+
+    #[test]
+    fn merge_config_keeps_dirty_fields_and_applies_backend_changes() {
+        use super::merge_config;
+        let old = Config::default();
+        let mut draft = old.clone();
+        draft.routes.push(RouteRule {
+            host: "draft.example".into(),
+            action: RouteAction::Direct,
+            ..RouteRule::default()
+        });
+        let mut new = old.clone();
+        new.general.theme = "light".into();
+        let conflict = merge_config(&mut draft, &old, &new);
+        assert!(!conflict);
+        assert_eq!(draft.general.theme, "light");
+        assert_eq!(draft.routes.len(), 1, "本地未保存草稿必须保留");
+    }
+
+    #[test]
+    fn merge_config_flags_same_field_conflict_without_overwriting_draft() {
+        use super::merge_config;
+        let old = Config::default();
+        let mut draft = old.clone();
+        draft.cf_pool.max_candidates = 99;
+        let mut new = old.clone();
+        new.cf_pool.max_candidates = 42;
+        let conflict = merge_config(&mut draft, &old, &new);
+        assert!(conflict);
+        assert_eq!(draft.cf_pool.max_candidates, 99);
     }
 
     #[test]

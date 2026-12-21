@@ -33,8 +33,45 @@ impl App {
         }
     }
 
+    pub(crate) fn pending_update_tag(&self) -> Option<String> {
+        if self.engine.is_remote() {
+            self.remote_update_tag.clone()
+        } else {
+            self.update_pending.as_ref().map(|r| r.tag.clone())
+        }
+    }
+
+    pub(crate) fn update_downloaded_total(&self) -> (u64, u64) {
+        if self.engine.is_remote() {
+            let st = self.engine.update_status();
+            (st.downloaded, st.total)
+        } else {
+            use std::sync::atomic::Ordering;
+            (
+                self.update_progress.downloaded.load(Ordering::Relaxed),
+                self.update_progress.total.load(Ordering::Relaxed),
+            )
+        }
+    }
+
     /// 触发一次版本检查（manual=false 为启动静默检查，失败不打扰用户）
     pub(crate) fn check_updates(&mut self, manual: bool) {
+        if self.engine.is_remote() {
+            if let Some(msg) = self.version_error.clone() {
+                self.notify((
+                    format!("后台服务版本不兼容，禁止检查更新: {msg}"),
+                    theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
+                return;
+            }
+            if let Err(e) = self.engine.check_update(manual) {
+                self.notify((
+                    format!("检查更新失败: {e}"),
+                    theme::palette(self.dark).tone(theme::Tone::Warning).fg,
+                ));
+            }
+            return;
+        }
         if self.update_ui == UpdateUi::Checking || self.update_ui == UpdateUi::Downloading {
             return;
         }
@@ -63,6 +100,22 @@ impl App {
 
     /// 下载已发现的新版本：经网关优先，失败自动回退直连
     pub(crate) fn start_download(&mut self) {
+        if self.engine.is_remote() {
+            if let Some(msg) = self.version_error.clone() {
+                self.notify((
+                    format!("后台服务版本不兼容，禁止下载更新: {msg}"),
+                    theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
+                return;
+            }
+            if let Err(e) = self.engine.download_update() {
+                self.notify((
+                    format!("下载更新失败: {e}"),
+                    theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
+            }
+            return;
+        }
         let Some(rel) = self.update_pending.clone() else {
             return;
         };
@@ -95,6 +148,30 @@ impl App {
     /// 应用更新：恢复系统代理 → 停引擎 → 原子替换并分离启动新版本 → 退出。
     /// 新实例带 --updated 延迟绑定端口；系统代理与引擎由新实例按持久化意图恢复。
     pub(crate) fn finish_update(&mut self, ctx: &egui::Context) {
+        if self.engine.is_remote() {
+            if let Some(msg) = self.version_error.clone() {
+                self.notify((
+                    format!("后台服务版本不兼容，禁止安装更新: {msg}"),
+                    theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+                ));
+                return;
+            }
+            match self.engine.install_update() {
+                Ok(()) => {
+                    self.notify((
+                        "正在应用更新，后台服务将重启并自动重连…".into(),
+                        theme::palette(self.dark).tone(theme::Tone::Accent).fg,
+                    ));
+                }
+                Err(e) => {
+                    self.notify((
+                        format!("应用更新失败: {e}"),
+                        theme::palette(self.dark).tone(theme::Tone::Danger).fg,
+                    ));
+                }
+            }
+            return;
+        }
         if let Err(e) = crate::platform::sysproxy::disable(&self.cfg.general.listen) {
             eprintln!("更新前恢复系统代理失败: {e:#}");
         }
@@ -116,6 +193,9 @@ impl App {
     /// 回收后台线程事件并推进状态机。
     /// Checked 只在手动检查时提示失败/无更新，自动检查保持静默。
     pub(crate) fn drain_update_events(&mut self) {
+        if self.engine.is_remote() {
+            return;
+        }
         while let Ok(m) = self.update_rx.try_recv() {
             let manual = self.update_manual;
             match m {

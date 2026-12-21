@@ -16,7 +16,7 @@ pub fn grant_hint() -> String {
     String::new()
 }
 
-pub fn grant_tun_cap() -> Result<(), String> {
+pub fn grant_tun_cap_at(_exe: &std::path::Path) -> Result<(), String> {
     Err("TUN 模式仅支持 Linux".to_string())
 }
 

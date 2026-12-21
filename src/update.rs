@@ -251,9 +251,13 @@ fn replace_exe(cur: &std::path::Path, new_path: &std::path::Path) -> Result<()> 
     Ok(())
 }
 
-/// 原子替换并分离启动新版本（新实例带 `--updated` 延迟启动，避开监听端口
-/// 交接竞态）。成功返回后调用方应尽快退出本进程。
-pub(crate) fn install() -> Result<()> {
+/// 仅原子替换当前可执行文件（不启动新进程），返回安装路径 `cur`。
+///
+/// Linux 允许对运行中的二进制做 rename 原子替换（旧 inode 由运行中的进程
+/// 保活）；自动更新会换成没有 filecap 的新文件，原先有 `cap_net_admin`
+/// 时尝试非交互重新授予（失败不阻断更新，新实例可在设置页内授权）。
+/// Windows 先改名腾出目标名，再换入新版，任一步失败回滚改名。
+pub(crate) fn install_replace() -> Result<std::path::PathBuf> {
     let cur = exe_path()?;
     let new_path = exe_sibling(".new")?;
     if !new_path.exists() {
@@ -261,8 +265,6 @@ pub(crate) fn install() -> Result<()> {
     }
     #[cfg(windows)]
     {
-        // Windows 锁定运行中的 exe：先改名腾出目标名，再换入新版；
-        // 任一步失败都回滚改名，保住当前进程对应的可执行文件。
         let old_path = exe_sibling(".old")?;
         let _ = std::fs::remove_file(&old_path);
         std::fs::rename(&cur, &old_path).with_context(|| format!("改名 {} 失败", cur.display()))?;
@@ -273,12 +275,15 @@ pub(crate) fn install() -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        // Linux 允许对运行中的二进制做 rename 原子替换（旧 inode 由运行中的
-        // 进程保活），无需改名舞步；自动更新会换成没有 filecap 的新文件，
-        // 原先有 cap_net_admin 时尝试非交互重新授予（失败不阻断更新，
-        // 新实例可在设置页内授权）。
         replace_exe(&cur, &new_path)?;
     }
+    Ok(cur)
+}
+
+/// 原子替换并分离启动新版本（新实例带 `--updated` 延迟启动，避开监听端口
+/// 交接竞态）。成功返回后调用方应尽快退出本进程。
+pub(crate) fn install() -> Result<()> {
+    let cur = install_replace()?;
     std::process::Command::new(&cur)
         .arg("--updated")
         .spawn()

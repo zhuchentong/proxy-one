@@ -64,7 +64,7 @@
 - **日志页**：整页日志浏览，关键字过滤 + 级别筛选（INFO / OK / WARN / ERR）。
 - **统计页**：按上游汇总健康状态、累计流量、实时速率与峰值（每秒采样）。
 - **单文件便携**：Rust 单二进制，egui 原生 GUI；数据面为纯 TCP 隧道盲转发。
-- **深浅主题**与 `--headless` 无界面常驻模式。
+- **深浅主题**与 Linux 后台守护进程（`--daemon`，由 systemd 用户服务托管；`--headless` 为兼容别名）。
 
 ## 平台支持
 
@@ -73,11 +73,12 @@
 | 代理引擎（混合入口、故障切换、健康检查） | ✅ | ✅ |
 | GUI | ✅ | ✅（Wayland / X11） |
 | 托盘图标 | ✅ | ✅（KSNI/D-Bus，需托盘宿主如 waybar） |
-| 系统代理接管 | WinINet 注册表，快照/恢复/冲突保护 | 写 `~/.config/environment.d/proxyone.conf` 并即时刷新 systemd 用户环境，新启动的桌面/服务应用重启即生效，关闭即删除恢复 |
+| 系统代理接管 | WinINet 注册表，快照/恢复/冲突保护 | 由 daemon 写 `~/.config/environment.d/proxyone.conf` 并即时刷新 systemd 用户环境，新启动的桌面/服务应用重启即生效，关闭即删除恢复 |
 | 开机启动 | HKCU Run 注册表 | XDG autostart `~/.config/autostart/proxyone.desktop`（sway 需会话内有 `dex -a`） |
 | 自动更新 | ✅ | ✅（Linux 侧为 rename 原子替换，更新后自动重授 TUN 文件能力） |
 | TUN 模式 | — | ✅（IPv4 全局透明代理，需 `cap_net_admin`；见下文） |
-| 无界面模式 | ✅ | ✅（推荐 systemd user 服务常驻） |
+| 后台常驻 | 进程内引擎（GUI 退出即停） | ✅ 拆分 `proxyone --daemon` + 桌面 GUI，由 `proxyone.service` 托管 |
+| 无界面模式 | ✅（`--headless`） | ✅（`--daemon`，`--headless` 兼容别名） |
 
 ## 快速开始
 
@@ -91,10 +92,11 @@ curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.
 
 - 默认安装到 `~/.local/bin/proxyone`；`--system` 安装到 `/usr/local/bin`（需 sudo），`--prefix DIR` 自定义位置；
 - 同时写入桌面项（`~/.local/share/applications/proxyone.desktop`），安装后即可在应用启动器（KRunner / rofi / wofi 等，如 Alt+Space 呼出）中搜索 `proxyone`；
-- 安装后自动尝试 `setcap cap_net_admin+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；自动更新替换可执行文件后需重新授权（应用内「设置 → TUN 权限」可一键授权）；
+- 检测到可用的 systemd 用户实例时，安装脚本会生成并启用 `~/.config/systemd/user/proxyone.service`（`--no-service` 可跳过），让 `proxyone --daemon` 随用户管理器常驻（不依赖桌面登录）；启用 `Linger` 后未登录桌面也可代理，未启用时脚本会提示 `loginctl enable-linger`；检测到旧 `proxyone-headless.service` 时不会擅自停止，会打印迁移命令；
+- 安装后自动尝试 `setcap cap_net_admin+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；更新后需重新授权（应用内「设置 → TUN 权限」可一键授权并重启后台服务）；
 - 自动下载 GitHub Releases 最新版并校验 sha256；下载遵循 `https_proxy` 环境变量，网络受限时设置代理后重试即可；
 - 需较新发行版（glibc ≥ 2.35、OpenSSL 3），安装后自动检查缺失动态库并提示；
-- 卸载：`rm ~/.local/bin/proxyone ~/.local/share/applications/proxyone.desktop`。
+- 卸载：`systemctl --user disable --now proxyone.service`，删除安装的可执行文件、桌面项与 `~/.config/systemd/user/proxyone.service`。
 
 **方式二：手动下载**
 
@@ -113,10 +115,21 @@ cargo build --release
 | 参数 | 说明 |
 | --- | --- |
 | （无参数） | 打开 GUI，启动即自动开始代理 |
-| `--headless` | 无界面常驻模式，日志打印到控制台，`Ctrl+C` 优雅退出 |
+| `--daemon` | Linux 后台常驻守护进程：持有代理引擎、配置、日志、系统代理、TUN 与自动更新；推荐由 `proxyone.service` 托管 |
+| `--headless` | 兼容别名，等同 `--daemon` |
 | `--minimized` | 启动后最小化到托盘（开机启动项使用；无托盘宿主时保持窗口可见并记录日志） |
 | `--updated` | 内部参数：自动更新替换完成后延迟启动，等待旧进程释放监听端口 |
-| `--check-tun-cap` | 检查当前二进制是否具备 TUN 权限（`cap_net_admin`）：可用退出码 0，否则 1 并打印授权命令 |
+| `--check-tun-cap` | 检查当前二进制/文件是否具备 TUN 权限（`cap_net_admin`）：可用退出码 0，否则 1 并打印授权命令；运行中守护进程是否生效以 GUI 内状态为准 |
+| `--no-service` | `install.sh` 选项：跳过 systemd 用户服务安装与启用 |
+
+### Linux 后台服务与桌面界面拆分
+
+- **后台守护进程**：`proxyone --daemon`，通常由 `systemctl --user` 服务 `proxyone.service` 在开机时启动（`Restart=on-failure`、`RuntimeDirectory=proxyone`），不依赖 Wayland/桌面会话；承载 8888 引擎、配置持久化、日志、系统代理同步、TUN 运行态与自动更新。
+- **桌面 GUI**：`proxyone`（登录后由 `~/.config/autostart/proxyone.desktop` 以 `--minimized` 拉起），负责窗口、托盘与本地草稿，经本地 Unix socket JSON Lines IPC（`%t/proxyone/control.sock`，`SO_PEERCRED` 校验 UID）控制守护进程。GUI 重启或退出不影响 8888 继续代理。
+- **单实例与唤起**：GUI 使用独立锁 `proxyone-gui` 与激活通道 `%t/proxyone-gui.sock`（独立于 daemon 的 `RuntimeDirectory`）；再次启动只唤起已有窗口。守护进程未运行时 GUI 会显示可见的「后台服务未连接」页面（即使带 `--minimized`），可重试或启动服务。
+- **托盘退出语义**：托盘「退出」仅关闭 GUI，守护进程继续运行；需要停止代理时使用托盘「停止代理服务」（daemon 优雅停止引擎、恢复系统代理/TUN 路由后退出 0，`Restart=on-failure` 不会拉起）。
+- **配置与日志**：daemon 是唯一配置写入者，GUI 保存带 `base_revision`，冲突时提示重新加载或覆盖；外部修改 `config.toml` 会被 daemon 轮询检测并重载。日志按 `log_epoch` 增量同步，引擎重启/清空日志/daemon 重启后自动重置。
+- **Windows**：首版保持进程内 `LocalBackend` 模式（GUI 持有引擎与锁），不引入 Windows daemon。
 
 ### 验证
 
@@ -174,7 +187,7 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 
 - 状态图标（多路汇流标）：绿 = 运行中，橙 = 运行中但有上游故障，灰 = 已停止，红 = 端口绑定失败；悬停显示当前状态与监听地址。
 - **左键单击**：显示 / 隐藏主窗口（隐藏后引擎继续在后台代理，不受影响）。
-- **右键菜单**：显示主窗口 / 引擎运行中（勾选 = 启动，点击切换）/ 系统代理（勾选 = 接管）/ TUN 模式（Linux，勾选 = 启用；与系统代理互斥）/ 测试全部上游 / 上游状态（各上游健康/延迟/流量）/ 打开配置文件 / 退出。
+- **右键菜单**：显示主窗口 / 引擎运行中（勾选 = 启动，点击切换）/ 系统代理（勾选 = 接管）/ TUN 模式（Linux，勾选 = 启用；与系统代理互斥）/ 测试全部上游 / 上游状态（各上游健康/延迟/流量）/ 打开配置文件 / 退出 / 停止代理服务（Linux，仅停止后台 daemon）。托盘「退出」仅退出 GUI，后台代理继续运行。
 - 点击窗口 ✕ 首次会提示「最小化到托盘」并支持「不再提示」；无托盘宿主时直接退出，并恢复系统代理、停止引擎。彻底退出请使用托盘菜单「退出」。
 
 > Linux 托盘基于 KSNI（D-Bus StatusNotifierItem）：左键单击显示/隐藏主窗口，右键菜单由托盘宿主（waybar、KDE 等）渲染；tooltip 呈现方式以宿主为准。无托盘宿主的极简会话中会降级为无托盘并记录日志，不影响代理。
@@ -207,11 +220,11 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 
 TUN 模式通过内核虚拟网卡全局接管本机 IPv4 流量（TCP 与 DNS），无需逐个应用配置代理；**默认关闭**。它与系统代理互斥：开启 TUN 时会自动关闭系统代理，反之亦然（配置加载时也会强制互斥并在日志/告警中说明）。
 
-- **开关**：设置页「TUN 模式」卡片或托盘右键菜单「TUN 模式」；切换后自动重启引擎生效。引擎以 `--headless` 启动时以配置中的 `[tun].enabled` 为准。
+- **开关**：设置页「TUN 模式」卡片或托盘右键菜单「TUN 模式」；切换后自动重启引擎生效。daemon 以持久化配置中的 `[tun].enabled` 为准。
 - **权限（`cap_net_admin`）**：创建 TUN 设备与写入路由/nft 规则需要该能力。二选一：
   - `install.sh` 安装时自动执行 `setcap cap_net_admin+eip <可执行文件>`；
-  - 设置页「授权 TUN 权限」按钮调用 `grant_tun_cap()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin+eip <路径>`）。
-  - 自检：`proxyone --check-tun-cap`（可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启程序**。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时保留旧行为并提示，可手动重授）。AUR 包在 `post_install`/`post_upgrade` 中执行 setcap。
+  - 设置页「授权 TUN 权限」按钮在桌面 GUI 会话中调用 `grant_tun_cap_at()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin+eip <路径>`），成功后自动重启后台服务使新 filecap 生效。
+  - 自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。AUR 包在 `post_install`/`post_upgrade` 中执行 setcap。
 - **环境要求与提示**：需要 `/dev/net/tun`（缺失时拒绝启用并提示 `modprobe tun`）；启动时若检测到 systemd-resolved stub（`127.0.0.53`）或存在全局 IPv6 默认路由，会分别记录 WARN 提示。当前实现仅接管 IPv4，IPv6 与 QUIC/非 DNS UDP 绕过 TUN。
 - **上游豁免（防环路）**：TUN 开启后本机回环上游的出站也必须绕过 TUN，否则会形成环路。引擎自动识别上游监听端口对应进程并写入 nft 表 `inet proxyone_tun`（chain `output`，标记后走旁路表）：
   - root 上游：按 `meta skuid 0` 豁免；
@@ -248,7 +261,7 @@ drain_secs = 10
 - **路径自愈**：exe 移动位置、应用改名后，下次启动自动修正已保存路径（曾用名残留会被清理，开机启动意图自动迁移）。
 - **状态以系统为准**：GUI 每次启动读取真实状态，不凭记忆显示。
 
-> sway 注意：sway 本体不解析 XDG autostart 目录，需在 sway config 中加入 `exec dex -a`（或使用 systemd user 服务运行 `proxyone --headless`）。
+> sway 注意：sway 本体不解析 XDG autostart 目录，需在 sway config 中加入 `exec dex -a` 以启动桌面 GUI；后台代理由 systemd 用户服务 `proxyone.service`（`proxyone --daemon`）独立常驻。
 
 ## 自动更新
 
@@ -257,8 +270,9 @@ drain_secs = 10
 - **更新源**：GitHub Releases（仓库取自 `Cargo.toml` 的 `repository` 字段），仅使用 latest release，预发布版本不会推送给用户。
 - **下载通道**：引擎运行时优先经本网关自身转发下载，享受上游故障切换保护；失败自动回退直连。
 - **完整性校验**：Content-Length 长度、`sha256` 校验和、PE 文件头三重校验全部通过后才落盘。
-- **原子替换**：Windows 利用「允许改名运行中的 exe」完成 `当前 exe → .old`、`.new → 当前名` 的原子交换，Linux 为 rename 覆盖；Linux 替换前若旧可执行文件带 `cap_net_admin`，替换后自动重新 `setcap` 恢复 TUN 权限（失败不阻断更新，可在应用内重新授权）；随即分离启动新版本并退出，系统代理先恢复原值，新实例按持久化意图自动重新接管。
+- **原子替换**：Windows 利用「允许改名运行中的 exe」完成 `当前 exe → .old`、`.new → 当前名` 的原子交换，Linux 为 rename 覆盖；Linux 替换前若旧可执行文件带 `cap_net_admin`，替换后自动重新 `setcap` 恢复 TUN 权限（失败不阻断更新，可在应用内重新授权）。Linux 后台 daemon 在替换后以约定非零退出码退出，由 `proxyone.service` 的 `Restart=on-failure` 拉起新二进制（手动模式保留 `--updated` 交接）；替换前先恢复系统代理、停止引擎/TUN，新实例按持久化意图自动重新接管。桌面 GUI 会检测后台版本/实例变化并提示一键重启界面，保留未保存草稿。
 - **回滚**：`.old` 保留上一版本；exe 目录只读等异常时更新中止并给出提示，也可手动将 `.old` 改回。
+- **协议握手**：GUI 与 daemon 建立 IPC 时校验协议版本；不兼容时显示错误并禁止写入配置，提示重启界面。
 - 检查 / 下载失败仅轻提示或静默处理，不影响代理主功能。
 
 ## 配置文件
@@ -371,7 +385,10 @@ strategy = "latency"       # 全局默认排序：latency | throughput
 
 ```text
 src/
-  main.rs            入口：CLI 参数（--headless / --minimized / --updated / --check-tun-cap）、单实例锁、GUI 与 headless 启动
+  main.rs            入口：CLI 参数（--daemon / --headless / --minimized / --updated / --check-tun-cap）、单实例锁、GUI/daemon 启动
+  protocol.rs        本地 IPC 协议：JSON Lines 请求/响应/事件、RuntimeView、日志 epoch 与时间线 wire DTO
+  daemon.rs          Linux 后台守护进程：配置/引擎/系统代理/TUN/更新、Unix socket 服务与动作 worker
+  client/            统一 Backend 接口：Linux RemoteBackend（IPC 重连/事件缓存）与 Windows LocalBackend（进程内引擎）
   config.rs          TOML 配置模型与加载/保存（带默认值回退与单元测试）
   httpc.rs           最小 HTTPS 客户端（native-tls，支持经网关 CONNECT 隧道）
   util.rs            通用小工具（字节数人性化展示、监听地址校验等）
@@ -386,7 +403,8 @@ src/
     sysproxy_linux.rs     系统代理（Linux）：environment.d 片段写入
     instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\proxyone
     instance_linux.rs     单实例锁（Linux）：data_dir 锁文件 + flock
-    tray.rs           托盘：状态图标/右键菜单（Windows 原生，Linux KSNI/D-Bus）
+    tray.rs           托盘：状态图标/右键菜单（Windows 原生，Linux KSNI/D-Bus，含停止代理服务）
+    gui_activation.rs Linux GUI 单实例本地激活通道（%t/proxyone-gui.sock，SO_PEERCRED）
     tun_auth_linux.rs / tun_auth_stub.rs  TUN 权限（cap_net_admin）检测、按需授权与更新后重授
     tun_embed.rs      tun2proxy 数据面嵌入（TUN 转发内核会话生命周期）
     tun_routes_linux.rs / tun_routes_spec.rs / tun_routes_stub.rs  TUN 拆分路由规格与 Linux rtnetlink 安装/回滚
@@ -471,6 +489,8 @@ GUI 依赖 Wayland 或 X11 会话；中文字体建议安装 `noto-fonts-cjk`。
 - Linux 系统代理为 environment.d 片段，切换后新启动的桌面/服务应用即生效（终端内应用需重登），不支持已运行程序的即时接管
 - 默认 8s 间隔的健康检查对每个上游每天约 1 万次 204 探测，量级无害；如需调整可在 GUI 修改检查间隔
 - **TUN 模式**：仅 Linux、仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）；回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin` 权限，更新后自动重授失败时需手动重授；不提供 root 后台服务
+- **单二进制 filecap 边界**：当前 Linux 首版 GUI 与 daemon 共用同一可执行文件，文件级 `cap_net_admin` 也会被 GUI 进程继承（受信任本地程序，不含远程内容）；后续可拆出无 GUI 的 daemon 专用二进制收敛边界
+- **Linux 拆分范围**：首版后台 daemon + IPC 仅 Linux；Windows 仍为进程内引擎，GUI 退出即停止代理；`proxyone.service` 不会自动停止旧 `proxyone-headless.service`（需按提示手动迁移）
 
 ## 许可证
 

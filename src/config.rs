@@ -772,7 +772,7 @@ pub struct LoadedConfig {
 }
 
 /// 配置加载失败的类型：只有 [`LoadErrorKind::Parse`] 适合在覆盖前备份原文件。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoadErrorKind {
     Parse,
     Read,
@@ -781,14 +781,14 @@ pub enum LoadErrorKind {
 }
 
 /// 配置加载错误：类型用于保存策略，消息用于 UI 展示。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadError {
     pub kind: LoadErrorKind,
     pub message: String,
 }
 
 impl LoadError {
-    fn new(kind: LoadErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: LoadErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -981,6 +981,24 @@ pub fn load_or_create() -> LoadedConfig {
         parse_error: None,
         warnings: Vec::new(),
     }
+}
+
+/// GUI 在未连接 daemon 时用于展示/提示的默认配置路径（不落盘、不创建文件）。
+pub fn default_config_path() -> PathBuf {
+    let preferred = {
+        #[cfg(windows)]
+        {
+            crate::platform::dirs::data_dir()
+        }
+        #[cfg(not(windows))]
+        {
+            crate::platform::dirs::config_dir().or_else(crate::platform::dirs::data_dir)
+        }
+    };
+    preferred
+        .map(|d| d.join("config.toml"))
+        .or_else(|| candidate_paths().into_iter().next())
+        .unwrap_or_else(|| PathBuf::from("config.toml"))
 }
 
 pub fn save(path: &Path, cfg: &Config) -> Result<()> {

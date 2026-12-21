@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
+use serde::{Deserialize, Serialize};
 
 use super::cf::{PoolRuntime, PoolStatus};
 use super::filelog::FileLogger;
@@ -52,7 +53,7 @@ pub enum CellKind {
     Mixed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
     Info,
     Ok,
@@ -72,7 +73,7 @@ impl std::fmt::Display for LogLevel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HealthStatus {
     Unknown,
     Up,
@@ -89,7 +90,7 @@ impl HealthStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     Stopped,
     Starting,
@@ -98,7 +99,7 @@ pub enum Phase {
     Stopping,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamState {
     pub name: String,
     pub status: HealthStatus,
@@ -126,7 +127,7 @@ pub struct UpstreamState {
 }
 
 /// 单条转发规则的运行态统计（引擎本次启动内有效，重启清零）。
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuleRuntime {
     /// 命中该规则并进入路由分支的连接次数。
     pub hits: u64,
@@ -148,7 +149,7 @@ pub struct UpstreamStats {
     checks_failed: AtomicU64,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     pub time: String,
     pub level: LogLevel,
@@ -162,7 +163,7 @@ impl LogEntry {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub phase: Phase,
     pub listen: String,

@@ -60,10 +60,6 @@ fn xattr_has_tun_cap(buf: &[u8]) -> bool {
     permitted & (1 << CAP_NET_ADMIN_BIT) != 0
 }
 
-fn current_exe() -> Result<PathBuf, String> {
-    std::env::current_exe().map_err(|e| format!("定位当前可执行文件失败: {e}"))
-}
-
 /// 用户可复制的授权命令。
 pub fn grant_hint() -> String {
     let exe = std::env::current_exe()
@@ -136,12 +132,10 @@ fn verify(exe: &Path) -> Result<(), String> {
     }
 }
 
-/// 应用内授权：对当前可执行文件授予 `cap_net_admin+eip`，成功后校验 xattr。
-///
-/// 注意：filecap 只在新进程 exec 时生效，正在运行的进程仍需重启后才能启用 TUN。
-pub fn grant_tun_cap() -> Result<(), String> {
-    let exe = current_exe()?;
-    if file_has_tun_cap(&exe) {
+/// 对指定安装路径授权（GUI 启动时缓存路径，避免二进制被替换后
+/// `current_exe()` 返回带 ` (deleted)` 的失效路径）。
+pub fn grant_tun_cap_at(exe: &Path) -> Result<(), String> {
+    if file_has_tun_cap(exe) {
         return Ok(());
     }
     let setcap = find_setcap().ok_or_else(|| {
@@ -149,8 +143,8 @@ pub fn grant_tun_cap() -> Result<(), String> {
     })?;
 
     if unsafe { libc::geteuid() } == 0 {
-        grant_direct(&setcap, &exe)?;
-        return verify(&exe);
+        grant_direct(&setcap, exe)?;
+        return verify(exe);
     }
 
     let mut errors: Vec<String> = Vec::new();
@@ -158,10 +152,10 @@ pub fn grant_tun_cap() -> Result<(), String> {
     // 1) 免密 sudo（不弹窗，最小打扰）
     if let Some(sudo) = find_in_path("sudo", &["/usr/bin/sudo", "/bin/sudo"]) {
         let mut cmd = Command::new(sudo);
-        cmd.args(["-n"]).arg(&setcap).arg(CAP_SPEC).arg(&exe);
+        cmd.args(["-n"]).arg(&setcap).arg(CAP_SPEC).arg(exe);
         clean_env(&mut cmd);
         match run_capture(&mut cmd, "sudo -n setcap") {
-            Ok(()) => return verify(&exe),
+            Ok(()) => return verify(exe),
             Err(e) => errors.push(e),
         }
     }
@@ -171,10 +165,10 @@ pub fn grant_tun_cap() -> Result<(), String> {
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     if graphical && let Some(pkexec) = find_pkexec() {
         let mut cmd = Command::new(pkexec);
-        cmd.arg(&setcap).arg(CAP_SPEC).arg(&exe);
+        cmd.arg(&setcap).arg(CAP_SPEC).arg(exe);
         clean_env(&mut cmd);
         match run_capture(&mut cmd, "pkexec setcap") {
-            Ok(()) => return verify(&exe),
+            Ok(()) => return verify(exe),
             Err(e) => errors.push(e),
         }
     }

@@ -1,4 +1,5 @@
 post_install() {
+  echo "proxyone: 后台守护进程服务已安装，可执行 systemctl --user enable --now proxyone.service 启用"
   if setcap cap_net_admin+eip /usr/bin/proxyone 2>/dev/null; then
     echo "proxyone: 已授予 TUN 权限（cap_net_admin）"
   else

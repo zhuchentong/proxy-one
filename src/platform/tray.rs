@@ -25,6 +25,7 @@ pub enum TrayMsg {
     ToggleEngine,
     ToggleSysProxy,
     ToggleTun,
+    StopDaemon,
     TestAll,
     OpenConfig,
     Quit,
@@ -266,6 +267,8 @@ impl TrayHandle {
         let tun_item = CheckMenuItem::new("TUN 模式", cfg!(target_os = "linux"), false, None);
         let test_item = MenuItem::new("测试全部上游", true, None);
         let open_cfg_item = MenuItem::new("打开配置文件", true, None);
+        #[cfg(unix)]
+        let stop_daemon_item = MenuItem::new("停止代理服务", true, None);
         let quit_item = MenuItem::new("退出", true, None);
         let upstream_menu = Submenu::new("上游状态", true);
         menu.append(&title_item)?;
@@ -278,6 +281,8 @@ impl TrayHandle {
         menu.append(&tun_item)?;
         menu.append(&test_item)?;
         menu.append(&open_cfg_item)?;
+        #[cfg(unix)]
+        menu.append(&stop_daemon_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&upstream_menu)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -298,6 +303,8 @@ impl TrayHandle {
         let tun_id = tun_item.id().clone();
         let test_id = test_item.id().clone();
         let open_cfg_id = open_cfg_item.id().clone();
+        #[cfg(unix)]
+        let stop_daemon_id = stop_daemon_item.id().clone();
         let quit_id = quit_item.id().clone();
 
         let ctx_click = ctx.clone();
@@ -308,6 +315,7 @@ impl TrayHandle {
                 ..
             } = ev
             {
+                crate::platform::window_control::show(&ctx_click);
                 let _ = tx_click.send(TrayMsg::ShowWindow);
                 ctx_click.request_repaint();
             }
@@ -315,6 +323,10 @@ impl TrayHandle {
 
         let ctx_menu = ctx.clone();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
+            #[cfg(unix)]
+            let stop_match = ev.id == stop_daemon_id;
+            #[cfg(not(unix))]
+            let stop_match = false;
             let msg = if ev.id == show_id {
                 Some(TrayMsg::ShowWindow)
             } else if ev.id == engine_id {
@@ -327,12 +339,54 @@ impl TrayHandle {
                 Some(TrayMsg::TestAll)
             } else if ev.id == open_cfg_id {
                 Some(TrayMsg::OpenConfig)
+            } else if stop_match {
+                Some(TrayMsg::StopDaemon)
             } else if ev.id == quit_id {
                 Some(TrayMsg::Quit)
             } else {
                 None
             };
             if let Some(m) = msg {
+                if matches!(m, TrayMsg::ShowWindow) {
+                    crate::platform::window_control::show(&ctx_menu);
+                    let _ = tx.send(m);
+                    ctx_menu.request_repaint();
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if crate::platform::window_control::window_hidden() {
+                    match m {
+                        TrayMsg::ToggleEngine => {
+                            let _ = crate::client::tray_toggle_engine_direct();
+                        }
+                        TrayMsg::ToggleSysProxy => {
+                            let _ = crate::client::tray_toggle_sysproxy_direct();
+                        }
+                        TrayMsg::ToggleTun => {
+                            let _ = crate::client::tray_toggle_tun_direct();
+                        }
+                        TrayMsg::TestAll => {
+                            let _ = crate::client::tray_test_all_direct();
+                        }
+                        TrayMsg::OpenConfig => {
+                            let _ = crate::client::tray_open_config_direct();
+                        }
+                        TrayMsg::StopDaemon => {
+                            let _ = crate::client::stop_daemon_direct();
+                        }
+                        TrayMsg::Quit => {
+                            if !crate::platform::window_control::gui_dirty() {
+                                crate::platform::gui_activation::cleanup_socket();
+                                std::process::exit(0);
+                            }
+                            crate::platform::window_control::show(&ctx_menu);
+                            let _ = tx.send(TrayMsg::Quit);
+                            ctx_menu.request_repaint();
+                        }
+                        TrayMsg::ShowWindow => {}
+                    }
+                    return;
+                }
                 let _ = tx.send(m);
                 ctx_menu.request_repaint();
             }

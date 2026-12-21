@@ -161,7 +161,7 @@ impl JobKind {
 }
 
 /// 单类任务最近一次的统计。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JobStats {
     pub bytes: u64,
     pub elapsed_ms: u64,
@@ -171,7 +171,7 @@ pub struct JobStats {
 }
 
 /// 进行中的任务进度（采集/粗筛/探测/吞吐各阶段计数）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JobProgress {
     /// 采集阶段：按来源分项命中数。
     pub collected_cleanip: usize,
@@ -231,7 +231,7 @@ impl JobProgress {
 }
 
 /// UI 展示用的池状态快照。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PoolStatus {
     pub enabled: bool,
     pub busy: bool,
@@ -282,7 +282,7 @@ impl PoolStatus {
 }
 
 /// 展示用候选摘要：按池策略排序后的存活候选项。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CandidateView {
     pub ip: String,
     pub latency_ms: u64,
@@ -291,7 +291,7 @@ pub struct CandidateView {
     pub checked: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostStatus {
     pub host: String,
     pub port: u16,

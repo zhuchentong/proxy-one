@@ -7,8 +7,33 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/install.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/proxyone-install-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-# 隔离 XDG 数据目录，避免测试污染真实的 ~/.local/share/applications
+# 隔离 HOME/XDG 目录与 systemctl/loginctl，避免测试触碰真实用户服务与配置
+export HOME="$WORK/home"
+export XDG_CONFIG_HOME="$WORK/xdg-config"
 export XDG_DATA_HOME="$WORK/xdg"
+export XDG_RUNTIME_DIR="$WORK/runtime"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+export FAKE_SYSTEMCTL_LOG="$WORK/systemctl.log"
+: > "$FAKE_SYSTEMCTL_LOG"
+common_bin="$WORK/common-bin"
+mkdir -p "$common_bin"
+cat > "$common_bin/systemctl" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${FAKE_SYSTEMCTL_LOG:-/dev/null}"
+case " $* " in
+  *" is-enabled proxyone-headless.service "*) exit 1 ;;
+esac
+exit 0
+FAKE
+cat > "$common_bin/loginctl" <<'FAKE'
+#!/usr/bin/env bash
+case " $* " in
+  *" -p Linger "*) printf '%s\n' "${FAKE_LINGER:-Linger=yes}" ;;
+esac
+exit 0
+FAKE
+chmod +x "$common_bin/systemctl" "$common_bin/loginctl"
+export PATH="$common_bin:$PATH"
 
 pass=0
 fail=0
@@ -63,6 +88,16 @@ check "桌面项 Exec 为安装绝对路径" grep -qF "$dest/bin/proxyone" "$des
 check "桌面项含 Keywords 关键字" grep -q "^Keywords=" "$desktop"
 check "卸载提示包含桌面项" grep -q "proxyone.desktop" "$WORK/out1"
 
+check "默认生成 systemd 用户服务 unit" test -f "$XDG_CONFIG_HOME/systemd/user/proxyone.service"
+unit1="$XDG_CONFIG_HOME/systemd/user/proxyone.service"
+check "unit ExecStart 指向安装路径并带 --daemon" grep -qF "ExecStart=\"$dest/bin/proxyone\" --daemon" "$unit1"
+check "unit 使用 Restart=on-failure" grep -q "^Restart=on-failure$" "$unit1"
+check "unit 设置 RuntimeDirectory=proxyone" grep -q "^RuntimeDirectory=proxyone$" "$unit1"
+check "unit WantedBy=default.target" grep -q "^WantedBy=default.target$" "$unit1"
+check "默认启用并启动 proxyone.service" grep -q "enable proxyone.service" "$FAKE_SYSTEMCTL_LOG"
+check "默认重启 proxyone.service 应用新版本" grep -q "restart proxyone.service" "$FAKE_SYSTEMCTL_LOG"
+check "输出包含已启用 proxyone.service" grep -q "已启用并启动 proxyone.service" "$WORK/out1"
+
 # ---------------------------------------------------------------- 用例 1c: TUN 权限自动授予
 dir="$WORK/fixture-setcap"; dest="$WORK/dest-setcap"; make_fixture "$dir"
 fakebin="$WORK/fakebin"; mkdir -p "$fakebin"
@@ -110,11 +145,42 @@ bash "$SCRIPT" --help > "$WORK/out6" 2>&1
 check "--help 退出码 0" test $? -eq 0
 check "--help 说明 --prefix" grep -q -- "--prefix" "$WORK/out6"
 check "--help 说明 --no-setcap" grep -q -- "--no-setcap" "$WORK/out6"
+check "--help 说明 --no-service" grep -q -- "--no-service" "$WORK/out6"
 
 # ---------------------------------------------------------------- 用例 5: 管道模式（模拟 curl | bash）
 dir="$WORK/fixture1"; dest="$WORK/dest5"
 PROXYONE_DOWNLOAD_BASE="file://$dir" bash -s -- --prefix "$dest" --no-setcap < "$SCRIPT" > "$WORK/out7" 2>&1
 check "管道模式（stdin 执行 + 传参）安装成功" test -x "$dest/bin/proxyone"
+
+# ---------------------------------------------------------------- 用例 5b: --no-service 跳过服务安装
+rm -rf "$XDG_CONFIG_HOME/systemd"
+: > "$FAKE_SYSTEMCTL_LOG"
+dir="$WORK/fixture1"; dest="$WORK/dest5b"
+PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" --no-setcap --no-service > "$WORK/out5b" 2>&1
+check "--no-service 安装成功" test $? -eq 0
+check "--no-service 不写 proxyone.service" test ! -e "$XDG_CONFIG_HOME/systemd/user/proxyone.service"
+check "--no-service 不调用 systemctl 启用服务" bash -c "! grep -q 'enable proxyone.service' '$FAKE_SYSTEMCTL_LOG'"
+check "输出说明跳过服务安装" grep -q "跳过 systemd 用户服务安装" "$WORK/out5b"
+
+# ---------------------------------------------------------------- 用例 5c: 旧 proxyone-headless.service 迁移提示（不擅自停机）
+mkdir -p "$XDG_CONFIG_HOME/systemd/user"
+echo "[Unit]" > "$XDG_CONFIG_HOME/systemd/user/proxyone-headless.service"
+: > "$FAKE_SYSTEMCTL_LOG"
+dir="$WORK/fixture1"; dest="$WORK/dest5c"
+PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" --no-setcap > "$WORK/out5c" 2>&1
+rc=$?
+check "检测旧服务时安装仍退出 0" test "$rc" -eq 0
+check "输出提示旧 proxyone-headless.service 迁移" grep -q "proxyone-headless.service" "$WORK/out5c"
+check "旧服务存在时不自动 enable 新服务" bash -c "! grep -q 'enable proxyone.service' '$FAKE_SYSTEMCTL_LOG'"
+check "旧服务存在时不自动 restart 新服务" bash -c "! grep -q 'restart proxyone.service' '$FAKE_SYSTEMCTL_LOG'"
+check "旧服务存在时仍生成新 unit" grep -qF "ExecStart=\"$dest/bin/proxyone\" --daemon" "$XDG_CONFIG_HOME/systemd/user/proxyone.service"
+rm -f "$XDG_CONFIG_HOME/systemd/user/proxyone-headless.service"
+
+# ---------------------------------------------------------------- 用例 5d: 未开启 lingering 时给出提示
+: > "$FAKE_SYSTEMCTL_LOG"
+dir="$WORK/fixture1"; dest="$WORK/dest5d"
+FAKE_LINGER="Linger=no" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" --no-setcap > "$WORK/out5d" 2>&1
+check "Linger=no 时输出 enable-linger 提示" grep -q "enable-linger" "$WORK/out5d"
 
 # ---------------------------------------------------------------- 用例 6: 真实 GitHub latest 下载（可达时执行）
 if [ "${SKIP_NETWORK:-0}" = "1" ]; then

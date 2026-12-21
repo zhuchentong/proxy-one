@@ -110,6 +110,15 @@ impl App {
     }
 
     pub(crate) fn error_banner(&mut self, ui: &mut egui::Ui) {
+        if let Some(msg) = self.version_error.clone() {
+            banner(
+                ui,
+                &format!("后台服务版本不兼容（已限制写操作，请重启界面）：{msg}"),
+                Tone::Danger,
+                self.dark,
+            );
+            ui.add_space(SPACE_SM);
+        }
         let Some(pe) = &self.parse_error else { return };
         banner(
             ui,
