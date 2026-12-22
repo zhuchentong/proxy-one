@@ -6,7 +6,8 @@
 #[cfg(not(target_os = "linux"))]
 use proxyone_core::store::Boot;
 
-/// 桌面模式（非 Linux 本地进程内后端）：加载中文字体与主题后进入 GUI。
+/// 桌面模式（本地进程内引擎后端）：加载中文字体与主题后进入 GUI。
+/// Windows 上仅作 `--local-backend` 紧急回退路径；默认走 [`run_gui_remote`]。
 #[cfg(not(target_os = "linux"))]
 pub fn run_gui_local(boot: Boot, dark: bool, minimized: bool) -> eframe::Result<()> {
     let win = crate::ui::window_state::load();
@@ -53,14 +54,14 @@ pub fn run_gui_local(boot: Boot, dark: bool, minimized: bool) -> eframe::Result<
     )
 }
 
-/// Linux 桌面 GUI：连接后台 daemon；daemon 不可用时保持窗口可见显示连接错误页。
-#[cfg(target_os = "linux")]
+/// 桌面 GUI：连接后台 daemon；daemon 不可用时保持窗口可见显示连接错误页。
+#[cfg(any(target_os = "linux", windows))]
 pub fn run_gui_remote(
     backend: proxyone_client::Backend,
     dark: bool,
     minimized: bool,
     exe_path: std::path::PathBuf,
-    activation_listener: Option<std::os::unix::net::UnixListener>,
+    activation_listener: Option<proxyone_ipc::transport::LocalListener>,
 ) -> eframe::Result<()> {
     let win = crate::ui::window_state::load();
     let options = eframe::NativeOptions {

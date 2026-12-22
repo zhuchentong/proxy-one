@@ -1,4 +1,5 @@
-//! Linux 后台常驻 daemon：`proxyone --daemon` 由 systemd 用户服务托管。
+//! 后台常驻 daemon：`proxyone --daemon`。Linux 由 systemd 用户服务托管；
+//! Windows 作为每用户后台进程运行（无控制台窗口，由 GUI/安装脚本拉起）。
 //!
 //! 架构：
 //! - [`DaemonCore`] 独占配置、引擎、系统代理、TUN 运行态、日志代次与更新流程；
@@ -7,13 +8,14 @@
 //!   `GetLogs` / `GetTimeline`，不因 `EngineHandle::stop()` 最长 8 秒阻塞；
 //! - 广播线程向已订阅 GUI 推送 1Hz `StateEvent` 与动作后的即时状态。
 //!
-//! 仅 Linux：其余平台整 crate 为空（不提供 daemon），根二进制也只在 Linux 依赖本 crate。
-#![cfg(target_os = "linux")]
+//! 传输层见 `proxyone_ipc::transport`：Unix socket（SO_PEERCRED 同用户校验、
+//! 文件权限 0600）或 Windows 命名管道（DACL 仅当前用户 SID）。
+//! 其余平台整 crate 为空（不提供 daemon）。
+#![cfg(any(target_os = "linux", windows))]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -25,6 +27,7 @@ use proxyone_core::config::{self, Config, RouteAction, RouteRule};
 use proxyone_core::engine::{EngineHandle, LogEntry, Phase, RoutePlan, Snapshot, plan_route};
 use proxyone_core::store::{self, Boot, Updated};
 use proxyone_core::update;
+use proxyone_ipc::transport::{LocalListener, LocalStream};
 use proxyone_protocol::{
     Action, ActionOutcomeWire, ClientMessage, DaemonNoticeKind, ErrorCode, NoticeWire,
     PROTO_VERSION, ProtocolError, RuleLookupWire, RuntimeView, SaveOutcomeWire, ServerMessage,
@@ -35,8 +38,39 @@ use proxyone_protocol::{
 pub const RESTART_EXIT_CODE: i32 = 42;
 
 static SHUTDOWN_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 extern "C" fn on_shutdown_signal(_: libc::c_int) {
     SHUTDOWN_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+/// Windows：主循环完成清理后置位，让控制台事件处理函数（关闭/注销时系统
+/// 会等它返回）尽快放行。
+#[cfg(windows)]
+static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
+
+/// Windows 控制台事件：Ctrl+C / 关闭 / 注销 → 请求优雅退出。关闭/注销事件
+/// 系统只给处理函数约 5 秒，这里最多等 4 秒让主循环完成清理。
+#[cfg(windows)]
+extern "system" fn on_console_event(ctrl_type: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    SHUTDOWN_SIGNAL.store(true, Ordering::SeqCst);
+    if matches!(
+        ctrl_type,
+        CTRL_C_EVENT
+            | CTRL_BREAK_EVENT
+            | CTRL_CLOSE_EVENT
+            | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !SHUTDOWN_COMPLETE.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    1
 }
 
 #[derive(Default)]
@@ -72,7 +106,7 @@ impl UpdateRuntime {
 
 struct Subscriber {
     id: u64,
-    writer: Arc<Mutex<UnixStream>>,
+    writer: Arc<Mutex<LocalStream>>,
 }
 
 struct Shared {
@@ -153,7 +187,7 @@ impl Shared {
             return;
         };
         line.push('\n');
-        let targets: Vec<(u64, Arc<Mutex<UnixStream>>)> = self
+        let targets: Vec<(u64, Arc<Mutex<LocalStream>>)> = self
             .subscribers
             .lock()
             .unwrap()
@@ -175,14 +209,14 @@ impl Shared {
     }
 }
 
-fn write_line(writer: &Arc<Mutex<UnixStream>>, line: &str) -> bool {
+fn write_line(writer: &Arc<Mutex<LocalStream>>, line: &str) -> bool {
     let Ok(mut w) = writer.lock() else {
         return false;
     };
     w.write_all(line.as_bytes()).and_then(|_| w.flush()).is_ok()
 }
 
-fn send_msg(writer: &Arc<Mutex<UnixStream>>, msg: &ServerMessage) -> bool {
+fn send_msg(writer: &Arc<Mutex<LocalStream>>, msg: &ServerMessage) -> bool {
     let Ok(mut line) = serde_json::to_string(msg) else {
         return false;
     };
@@ -1458,28 +1492,15 @@ fn broadcast_loop(shared: Arc<Shared>) {
     }
 }
 
-fn peer_uid_allowed(stream: &UnixStream) -> bool {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let ret = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if ret != 0 {
-        return false;
-    }
-    let my_uid = unsafe { libc::geteuid() };
-    cred.uid == my_uid
+/// 对端校验：Linux 走 SO_PEERCRED 同 UID；Windows 由管道 DACL（仅当前用户
+/// SID）保证，传输层直接返回 true。
+fn peer_uid_allowed(stream: &LocalStream) -> bool {
+    stream.peer_is_same_user()
 }
 
 fn handle_connection(
-    read_stream: UnixStream,
-    writer: Arc<Mutex<UnixStream>>,
+    read_stream: LocalStream,
+    writer: Arc<Mutex<LocalStream>>,
     shared: Arc<Shared>,
     jobs: Sender<Job>,
 ) {
@@ -1670,13 +1691,13 @@ fn handle_connection(
     }
 }
 
-fn accept_loop(listener: UnixListener, shared: Arc<Shared>, jobs: Sender<Job>) {
+fn accept_loop(listener: LocalListener, shared: Arc<Shared>, jobs: Sender<Job>) {
     loop {
         if shared.exit_requested.load(Ordering::SeqCst) {
             break;
         }
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok(stream) => {
                 if !peer_uid_allowed(&stream) {
                     eprintln!("[WARN] 拒绝来自其他 UID 的 IPC 连接");
                     continue;
@@ -1705,6 +1726,7 @@ fn accept_loop(listener: UnixListener, shared: Arc<Shared>, jobs: Sender<Job>) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn install_signal_handlers() {
     unsafe {
         libc::signal(
@@ -1715,6 +1737,15 @@ fn install_signal_handlers() {
             libc::SIGINT,
             on_shutdown_signal as *const () as libc::sighandler_t,
         );
+    }
+}
+
+/// Windows：注册控制台控制事件处理（进程无控制台时注册失败是正常的，
+/// 停止主要靠 IPC `StopDaemon`）。
+#[cfg(windows)]
+fn install_signal_handlers() {
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_event), 1);
     }
 }
 
@@ -1749,23 +1780,29 @@ pub fn run(boot: Boot, is_systemd: bool) -> i32 {
         .spawn(move || broadcast_loop(broadcast_shared));
 
     let sock_path = proxyone_ipc::control_socket_path();
-    if let Some(parent) = sock_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            eprintln!("[ERROR] 创建 IPC 目录 {} 失败: {e}", parent.display());
-            shared.set_exit(1);
-            return 1;
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(parent) = sock_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("[ERROR] 创建 IPC 目录 {} 失败: {e}", parent.display());
+                shared.set_exit(1);
+                return 1;
+            }
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_file(&sock_path);
     }
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = match UnixListener::bind(&sock_path) {
+    // Windows：管道名已按用户 SID 隔离，首个实例带 FILE_FLAG_FIRST_PIPE_INSTANCE，
+    // 已有 daemon 在监听时绑定直接失败（与单实例锁互为兜底）。
+    let listener = match LocalListener::bind(&sock_path) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[ERROR] 绑定 IPC socket {} 失败: {e}", sock_path.display());
+            eprintln!("[ERROR] 绑定 IPC 通道 {} 失败: {e}", sock_path.display());
             shared.set_exit(1);
             return 1;
         }
     };
+    #[cfg(target_os = "linux")]
     if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)) {
         eprintln!(
             "[WARN] 设置 IPC socket 权限失败 {}: {e}",
@@ -1796,7 +1833,10 @@ pub fn run(boot: Boot, is_systemd: bool) -> i32 {
     // 给连接线程留出时间把最终响应（StopDaemon/RestartDaemon/InstallUpdate）
     // 写回客户端后再退出进程。
     std::thread::sleep(Duration::from_millis(120));
+    #[cfg(target_os = "linux")]
     let _ = std::fs::remove_file(&sock_path);
+    #[cfg(windows)]
+    SHUTDOWN_COMPLETE.store(true, Ordering::SeqCst);
     code
 }
 

@@ -45,9 +45,9 @@ proxyone-client.workspace = true
 proxyone-core.workspace = true
 proxyone-gui.workspace = true
 
-# daemon 仅 Linux（见 crates/proxyone-daemon）；GUI 后端（eframe / tray-icon）的
-# 平台声明在 crates/proxyone-gui。
-[target.'cfg(target_os = "linux")'.dependencies]
+# daemon：Linux（systemd 用户服务）与 Windows（每用户后台进程）；
+# GUI 后端（eframe / tray-icon）的平台声明在 crates/proxyone-gui。
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 proxyone-daemon = { workspace = true }
 
 # 体积优化：opt-level "z" + fat LTO 实测 13.6MB → 9.8MB（-28%）。

@@ -86,7 +86,10 @@ fn origin_check_and_manifest_generation() {
         id
     ));
 
+    #[cfg(unix)]
     let path = Path::new("/home/u/.local/bin/proxyone-nmh");
+    #[cfg(windows)]
+    let path = Path::new(r"C:\Users\u\AppData\Local\Programs\proxyone\proxyone-nmh.exe");
     let manifest = manifest_json(path, id).unwrap();
     assert_eq!(manifest["name"], HOST_NAME);
     assert_eq!(manifest["type"], "stdio");
@@ -174,10 +177,19 @@ fn endpoint_override_validation_and_default() {
     assert_eq!(default_endpoint(), proxyone_ipc::control_socket_path());
 
     // 合法绝对路径原样保存（不要求路径已存在，daemon 可能稍后才启动）。
+    #[cfg(unix)]
     let path = "/tmp/proxyone-nmh-test/runtime/proxyone/control.sock";
+    #[cfg(windows)]
+    let path = r"\\.\pipe\proxyone-nmh-test";
     assert_eq!(
         validate_endpoint_override(path).unwrap(),
         Some(PathBuf::from(path))
+    );
+    // Windows 下盘符绝对路径同样合法。
+    #[cfg(windows)]
+    assert_eq!(
+        validate_endpoint_override(r"C:\pipe\control.sock").unwrap(),
+        Some(PathBuf::from(r"C:\pipe\control.sock"))
     );
 
     // 相对路径、NUL 与超长地址被拒绝。
@@ -190,16 +202,30 @@ fn endpoint_override_validation_and_default() {
         );
     }
     assert!(
-        validate_endpoint_override("/tmp/bad\0path")
+        validate_endpoint_override(&format!("{path}/bad\0path"))
             .unwrap_err()
             .contains("NUL")
     );
-    let too_long = format!("/{}", "a".repeat(MAX_ENDPOINT_LEN));
+    let too_long = format!("{path}/{}", "a".repeat(MAX_ENDPOINT_LEN));
     assert!(
         validate_endpoint_override(&too_long)
             .unwrap_err()
             .contains("过长")
     );
+}
+
+#[test]
+fn extra_browser_arguments_such_as_parent_window_are_tolerated() {
+    // Windows 上的 Chrome 启动 Host 时会在 origin 之后追加 `--parent-window=<hwnd>`；
+    // 只按 args[1] 取 origin，多余参数必须被忽略而不是拒绝。
+    let id = effective_extension_id();
+    let origin = format!("chrome-extension://{id}/");
+    let args = vec![
+        "proxyone-nmh".to_string(),
+        origin.clone(),
+        "--parent-window=0".to_string(),
+    ];
+    assert_eq!(frame_from_args(&args).unwrap(), Some(origin.as_str()));
 }
 
 #[test]

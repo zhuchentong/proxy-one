@@ -18,6 +18,7 @@ import {
   shouldProcessDuringEndpointSwitch,
   showToast,
   unsupportedState,
+  isSupportedPlatform,
   type EndpointSwitchPhase,
   type PanelState,
 } from './panel';
@@ -297,7 +298,7 @@ export function useHostSession(hooks: HostSessionHooks = {}) {
       // 读取失败时按支持平台处理，后续连接错误会给出对应提示。
     }
     if (disposed) return;
-    if (os !== 'linux') {
+    if (!isSupportedPlatform(os)) {
       state.value = unsupportedState(state.value);
       return;
     }

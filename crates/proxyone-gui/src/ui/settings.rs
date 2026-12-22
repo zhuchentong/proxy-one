@@ -311,7 +311,8 @@ impl App {
                                 if let Err(e) = self.engine.restart_daemon() {
                                     self.notify((
                                         format!(
-                                            "授权成功，但重启后台服务失败: {e}；请手动执行 systemctl --user restart proxyone.service"
+                                            "授权成功，但重启后台服务失败: {e}；请手动重启后台代理服务（{}）",
+                                            proxyone_core::platform::daemon_launch::SERVICE_HINT
                                         ),
                                         p.tone(Tone::Warning).fg,
                                     ));

@@ -1,9 +1,10 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 //! ProxyOne 的 Chrome Native Messaging Host：`proxyone-nmh`。
 //!
-//! 浏览器端口（stdin/stdout，4 字节原生字节序长度前缀的 JSON 帧）与
-//! daemon 的 Unix socket 控制通道之间的桥。日志一律写 stderr；stdout 只写协议帧。
+//! 浏览器端口（stdin/stdout，4 字节原生字节序长度前缀的 JSON 帧）与 daemon 的
+//! 本地控制通道（Unix socket / Windows 命名管道）之间的桥。日志一律写 stderr；
+//! stdout 只写协议帧。
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -238,7 +239,8 @@ impl HostState {
     }
 }
 
-/// 默认控制通道地址：Linux 下为 `$XDG_RUNTIME_DIR/proxyone/control.sock`。
+/// 默认控制通道地址：Linux 为 `$XDG_RUNTIME_DIR/proxyone/control.sock`，
+/// Windows 为 `\\.\pipe\proxyone-<用户SID>`。
 pub fn default_endpoint() -> PathBuf {
     proxyone_ipc::control_socket_path()
 }
@@ -270,19 +272,45 @@ fn resolved_endpoint(override_path: Option<&Path>) -> PathBuf {
 type CommandRunner = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
 
 fn default_start_service() -> Result<String, String> {
-    let output = std::process::Command::new("systemctl")
-        .args(["--user", "start", "proxyone.service"])
-        .output()
-        .map_err(|e| format!("启动后台服务失败: {e}"))?;
-    if output.status.success() {
-        Ok("已请求启动后台服务".into())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if stderr.is_empty() {
-            format!("启动后台服务失败（退出码 {}）", output.status)
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("systemctl")
+            .args(["--user", "start", "proxyone.service"])
+            .output()
+            .map_err(|e| format!("启动后台服务失败: {e}"))?;
+        if output.status.success() {
+            Ok("已请求启动后台服务".into())
         } else {
-            format!("启动后台服务失败: {stderr}")
-        })
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                format!("启动后台服务失败（退出码 {}）", output.status)
+            } else {
+                format!("启动后台服务失败: {stderr}")
+            })
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // 与本 Host 同目录安装的 proxyone.exe（安装脚本约定）。
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("proxyone.exe")))
+            .ok_or_else(|| "无法定位 proxyone.exe".to_string())?;
+        if !exe.is_file() {
+            return Err(format!("未找到桌面端程序 {}，请重新安装", exe.display()));
+        }
+        std::process::Command::new(exe)
+            .arg("--daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            // CREATE_NO_WINDOW：不弹控制台窗口。
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("启动后台服务失败: {e}"))?;
+        Ok("已请求启动后台服务".into())
     }
 }
 

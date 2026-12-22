@@ -28,6 +28,14 @@ pub mod instance;
 #[path = "instance_linux.rs"]
 pub mod instance;
 
+/// 拉起后台 daemon（GUI 启动时 / 断线页按钮 / 浏览器扩展 Host 共用）。
+#[cfg(windows)]
+#[path = "daemon_launch_windows.rs"]
+pub mod daemon_launch;
+#[cfg(not(windows))]
+#[path = "daemon_launch_linux.rs"]
+pub mod daemon_launch;
+
 // TUN 仅 Linux 实现。跨平台纯逻辑模块在其余平台没有调用方，这里对非 Linux
 // 豁免 dead_code 以通过 `clippy -D warnings`；Linux 侧保持严格，未使用项必须清理。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

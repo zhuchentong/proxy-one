@@ -81,7 +81,7 @@ fn local_import(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn import_config_at(from: &Path) -> Result<ImportReport, String> {
     use proxyone_ipc::DirectClient;
     use proxyone_protocol::{ClientMessage, ServerMessage};
@@ -94,11 +94,8 @@ fn import_config_at(from: &Path) -> Result<ImportReport, String> {
     }
 
     // 后台服务在跑：只有它能让新配置生效，连不上或没确认结果都不退回直接写库。
-    let mut client = DirectClient::connect().map_err(|e| {
-        format!(
-            "后台服务正在运行但无法通信，没有导入：{e}；请重启后台服务后重试（systemctl --user restart proxyone.service）"
-        )
-    })?;
+    let mut client = DirectClient::connect()
+        .map_err(|e| format!("后台服务正在运行但无法通信，没有导入：{e}；请重启后台服务后重试"))?;
     let db_path = client
         .state()
         .map(|s| PathBuf::from(s.cfg_path))
@@ -120,12 +117,12 @@ fn import_config_at(from: &Path) -> Result<ImportReport, String> {
     }
 }
 
-#[cfg(unix)]
-fn daemon_is_listening() -> bool {
-    std::os::unix::net::UnixStream::connect(proxyone_ipc::control_socket_path()).is_ok()
+#[cfg(any(unix, windows))]
+pub fn daemon_is_listening() -> bool {
+    proxyone_ipc::transport::LocalStream::connect(&proxyone_ipc::control_socket_path()).is_ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn import_config_at(from: &Path) -> Result<ImportReport, String> {
     // 界面程序与无界面模式共用 `proxyone` 单实例锁：拿不到说明有实例在运行。
     let _lock = proxyone_core::platform::instance::acquire("proxyone")

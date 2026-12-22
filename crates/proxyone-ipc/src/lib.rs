@@ -1,35 +1,41 @@
-//! 本地 IPC 的客户端侧底座：daemon 控制 socket 的路径约定与一次性直连客户端。
+//! 本地 IPC 的客户端侧底座：daemon 控制通道的路径约定与一次性直连客户端。
 //!
-//! - [`control_socket_path`]：`$XDG_RUNTIME_DIR/proxyone/control.sock`，没有运行时目录时
-//!   回退数据目录；daemon 监听与 GUI 连接必须使用同一约定；
+//! - [`control_socket_path`]：Unix 为 `$XDG_RUNTIME_DIR/proxyone/control.sock`
+//!   （没有运行时目录时回退数据目录）；Windows 为
+//!   `\\.\pipe\proxyone-<用户SID>`（按用户隔离）。daemon 监听与 GUI 连接
+//!   必须使用同一约定；
 //! - [`DirectClient`]：每次建立一条短连接，完成握手后执行一两个请求即断开，
 //!   供托盘等不依赖 GUI 事件循环的调用方使用。
 //!
 //! 长连接、事件订阅与断线重连属于应用层（`proxyone-client` 的 `RemoteBackend`）；
-//! 服务端验收（SO_PEERCRED 同用户校验）留在各自监听方。本 crate 只依赖 wire 协议
-//! （`proxyone-protocol`）与数据类型（`proxyone-types`）。
+//! 服务端验收（Unix SO_PEERCRED 同用户校验 / Windows 管道 DACL）留在各自监听方。
+//! 本 crate 只依赖 wire 协议（`proxyone-protocol`）与数据类型（`proxyone-types`）。
 
 use std::path::PathBuf;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub mod transport;
+
+#[cfg(any(unix, windows))]
 mod session;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use session::{
     ConnectError, DEFAULT_REQUEST_TIMEOUT, EventReceiver, Incoming, RequestError, Session,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+use crate::transport::LocalStream;
+#[cfg(any(unix, windows))]
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use proxyone_protocol::{Action, ActionOutcomeWire, ClientMessage, ServerMessage, StateResponse};
 
-/// daemon 控制 socket 路径：`$XDG_RUNTIME_DIR/proxyone/control.sock`；
-/// 无 `XDG_RUNTIME_DIR` 时回退数据目录。
+/// daemon 控制通道路径：
+/// - Unix：`$XDG_RUNTIME_DIR/proxyone/control.sock`，无 `XDG_RUNTIME_DIR` 时回退数据目录；
+/// - Windows：`\\.\pipe\proxyone-<用户SID>`（按用户隔离）。
 #[cfg(unix)]
 pub fn control_socket_path() -> PathBuf {
     if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
@@ -40,8 +46,14 @@ pub fn control_socket_path() -> PathBuf {
         .join("control.sock")
 }
 
-/// 非 Unix 平台没有 daemon 控制 socket：返回配置文件旁的占位路径，仅供界面展示。
-#[cfg(not(unix))]
+/// Windows：命名管道路径，按当前用户 SID 隔离。
+#[cfg(windows)]
+pub fn control_socket_path() -> PathBuf {
+    transport::control_pipe_path()
+}
+
+/// 其它平台没有 daemon 控制通道：返回配置文件旁的占位路径，仅供界面展示。
+#[cfg(not(any(unix, windows)))]
 pub fn control_socket_path() -> PathBuf {
     proxyone_types::config::default_config_path()
         .parent()
@@ -53,17 +65,17 @@ pub fn control_socket_path() -> PathBuf {
 ///
 /// Sway/Wayland 下窗口隐藏到 scratchpad 后 compositor 不再送帧回调，eframe 的
 /// 事件循环会暂停；托盘菜单动作通过本客户端直接完成，不依赖隐藏窗口的 egui 循环。
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct DirectClient {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    reader: BufReader<LocalStream>,
+    writer: LocalStream,
     next_id: u64,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl DirectClient {
     pub fn connect() -> Result<Self, String> {
-        let stream = UnixStream::connect(control_socket_path())
+        let stream = LocalStream::connect(&control_socket_path())
             .map_err(|e| format!("连接后台服务失败: {e}"))?;
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))

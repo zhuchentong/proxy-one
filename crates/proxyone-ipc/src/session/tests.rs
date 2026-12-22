@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::transport::{LocalListener, LocalStream};
+
 fn stopped_snapshot() -> Snapshot {
     Snapshot {
         phase: Phase::Stopped,
@@ -53,14 +55,14 @@ fn sample_log(msg: &str) -> LogEntry {
     }
 }
 
-fn write_msg(writer: &mut UnixStream, msg: &ServerMessage) {
+fn write_msg(writer: &mut LocalStream, msg: &ServerMessage) {
     let mut line = serde_json::to_string(msg).unwrap();
     line.push('\n');
     writer.write_all(line.as_bytes()).unwrap();
     writer.flush().unwrap();
 }
 
-fn write_raw(writer: &mut UnixStream, line: &str) {
+fn write_raw(writer: &mut LocalStream, line: &str) {
     writer.write_all(line.as_bytes()).unwrap();
     writer.flush().unwrap();
 }
@@ -75,7 +77,7 @@ struct TestDaemon {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.path);
+        let _ = LocalStream::connect(&self.path);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -85,7 +87,7 @@ impl Drop for TestDaemon {
 
 fn spawn_daemon<F>(handler: F) -> TestDaemon
 where
-    F: Fn(UnixStream) + Send + 'static,
+    F: Fn(LocalStream) + Send + 'static,
 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -99,16 +101,24 @@ where
         nanos,
         seq
     ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("control.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    #[cfg(unix)]
+    let path = {
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("control.sock")
+    };
+    #[cfg(windows)]
+    let path = PathBuf::from(format!(
+        r"\\.\pipe\proxyone-ipc-session-{}-{}-{seq}",
+        std::process::id(),
+        nanos
+    ));
+    let listener = LocalListener::bind(&path).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let handle = std::thread::spawn(move || {
         while !stop2.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _)) => handler(stream),
+                Ok(stream) => handler(stream),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -127,7 +137,7 @@ where
 fn handshake_responder(
     received: Arc<Mutex<Vec<ClientMessage>>>,
     proto_version: u32,
-) -> impl Fn(UnixStream) + Send + 'static {
+) -> impl Fn(LocalStream) + Send + 'static {
     move |stream| {
         let mut writer = stream.try_clone().unwrap();
         let reader = BufReader::new(stream);
@@ -256,20 +266,30 @@ fn connect_reports_version_mismatch() {
 fn connect_reports_daemon_not_running() {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "proxyone-ipc-no-daemon-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        seq
+    #[cfg(windows)]
+    let missing = PathBuf::from(format!(
+        r"\\.\pipe\proxyone-ipc-no-daemon-{}-{seq}",
+        std::process::id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let err = Session::connect_at(&dir.join("missing.sock"), "extension")
-        .err()
-        .unwrap();
+    #[cfg(unix)]
+    let missing = {
+        let dir = std::env::temp_dir().join(format!(
+            "proxyone-ipc-no-daemon-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("missing.sock")
+    };
+    let err = Session::connect_at(&missing, "extension").err().unwrap();
     assert!(matches!(err, ConnectError::DaemonNotRunning));
+    #[cfg(unix)]
+    let dir = missing.parent().unwrap().to_path_buf();
+    #[cfg(unix)]
     let _ = std::fs::remove_dir_all(&dir);
 }
 

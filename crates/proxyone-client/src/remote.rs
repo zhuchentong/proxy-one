@@ -1,4 +1,5 @@
-//! Linux 桌面 GUI 的本地 IPC 客户端：连接 `proxyone --daemon` 的 Unix socket。
+//! 桌面 GUI 的本地 IPC 客户端：连接 `proxyone --daemon` 的本地控制通道
+//! （Unix socket / Windows 命名管道，见 `proxyone_ipc::transport`）。
 //!
 //! - 缓存 daemon 推送的 [`RuntimeView`]、配置 revision、日志与时间线；
 //! - 断线后每秒重连，并重新拉取状态/日志/时间线；
@@ -7,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -49,7 +49,9 @@ struct ClientData {
 
 struct Shared {
     data: Mutex<ClientData>,
-    writer: Mutex<Option<UnixStream>>,
+    writer: Mutex<Option<LocalStream>>,
+    /// 当前连接的取消凭据：断开时唤醒阻塞在旧连接上的 reader 线程。
+    canceller: Mutex<Option<Canceller>>,
     pending: Mutex<HashMap<u64, mpsc::Sender<ServerMessage>>>,
     events: Mutex<Vec<BackendEvent>>,
     next_id: AtomicU64,
@@ -73,6 +75,9 @@ impl Shared {
             was
         };
         *self.writer.lock().unwrap() = None;
+        if let Some(c) = self.canceller.lock().unwrap().take() {
+            c.cancel();
+        }
         if was_connected {
             let pending = std::mem::take(&mut *self.pending.lock().unwrap());
             drop(pending);
@@ -205,6 +210,7 @@ impl RemoteBackend {
         let shared = Arc::new(Shared {
             data: Mutex::new(ClientData::default()),
             writer: Mutex::new(None),
+            canceller: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
@@ -355,8 +361,12 @@ impl RemoteBackend {
             return true;
         }
         let path = control_socket_path();
-        let stream = match UnixStream::connect(&path) {
+        let stream = match LocalStream::connect(&path) {
             Ok(s) => s,
+            Err(_) => return false,
+        };
+        let canceller = match stream.canceller() {
+            Ok(c) => c,
             Err(_) => return false,
         };
         let read_stream = match stream.try_clone() {
@@ -368,6 +378,7 @@ impl RemoteBackend {
         {
             let mut w = self.shared.writer.lock().unwrap();
             *w = Some(stream);
+            *self.shared.canceller.lock().unwrap() = Some(canceller);
             let mut d = self.shared.data.lock().unwrap();
             d.connected = true;
             d.version_mismatch = None;
@@ -662,7 +673,7 @@ fn request_error_message(e: RequestError) -> String {
     }
 }
 
-fn reader_loop(stream: UnixStream, shared: Arc<Shared>, conn_id: u64) {
+fn reader_loop(stream: LocalStream, shared: Arc<Shared>, conn_id: u64) {
     let reader = BufReader::new(stream);
     for line in reader.lines() {
         match line {
@@ -730,3 +741,4 @@ pub fn tray_open_config_direct() -> Result<(), String> {
     let path = PathBuf::from(client.state()?.cfg_path);
     proxyone_core::platform::desktop::reveal_path(&path).map_err(|e| format!("{e:#}"))
 }
+use proxyone_ipc::transport::{Canceller, LocalStream};

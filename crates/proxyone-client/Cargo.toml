@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "proxyone GUI 后端抽象：Linux 的 daemon IPC 客户端（RemoteBackend）与进程内引擎后端（LocalBackend）"
+description = "proxyone GUI 后端抽象：daemon IPC 客户端（RemoteBackend，Linux/Windows）与进程内引擎后端（LocalBackend，兼容/回退路径）"
 publish = false
 
 [dependencies]
@@ -13,6 +13,6 @@ proxyone-ipc = { workspace = true }
 proxyone-protocol = { workspace = true }
 proxyone-types = { workspace = true }
 
-# RemoteBackend（Unix socket 长连接与事件订阅）只在类 Unix 平台编译。
-[target.'cfg(unix)'.dependencies]
+# RemoteBackend（本地控制通道长连接与事件订阅）在 Linux 与 Windows 编译。
+[target.'cfg(any(unix, windows))'.dependencies]
 serde_json = { workspace = true }

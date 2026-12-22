@@ -49,7 +49,14 @@ export function normalizeEndpointInput(raw: string): string {
   return raw.trim();
 }
 
-/** 与 Host 校验规则一致；空输入合法（表示默认地址）。返回文案或 null。 */
+/** Windows 命名管道前缀（接受反斜杠与正斜杠两种写法）。 */
+const WINDOWS_PIPE_PREFIX = /^(\\\\\.\\pipe\\|\/\/\.\/pipe\/)/i;
+
+/**
+ * 与 Host 校验规则一致：Linux 必须是以 / 开头的绝对路径，Windows 允许
+ * `\\.\pipe\...`（Rust `Path::is_absolute` 对该前缀返回 true）。
+ * 空输入合法（表示默认地址）。返回文案或 null。
+ */
 export function validateEndpointInput(raw: string): string | null {
   const value = normalizeEndpointInput(raw);
   if (!value) return null;
@@ -57,6 +64,8 @@ export function validateEndpointInput(raw: string): string | null {
   if (new TextEncoder().encode(value).length > MAX_ENDPOINT_LEN) {
     return COPY.endpoint.errorTooLong;
   }
-  if (!value.startsWith('/')) return COPY.endpoint.errorAbsolute;
+  if (!value.startsWith('/') && !WINDOWS_PIPE_PREFIX.test(value)) {
+    return COPY.endpoint.errorAbsolute;
+  }
   return null;
 }

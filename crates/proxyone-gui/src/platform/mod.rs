@@ -5,7 +5,7 @@
 //! 托盘（tray.rs）是单文件形态：tray-icon 各平台 API 统一，无需按平台拆分
 //! （详见该文件头说明）。
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod gui_activation;
 pub mod tray;
 pub mod window_control;

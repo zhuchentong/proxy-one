@@ -10,6 +10,15 @@ publish = false
 [dependencies]
 serde.workspace = true
 
+# Windows：当前用户 SID（命名管道 / 单实例锁按用户隔离的命名依据）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 serde_json.workspace = true
 toml.workspace = true

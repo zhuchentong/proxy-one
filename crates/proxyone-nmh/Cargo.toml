@@ -12,6 +12,6 @@ proxyone-protocol = { workspace = true }
 proxyone-ipc = { workspace = true }
 proxyone-types = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(any(unix, windows))'.dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

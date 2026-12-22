@@ -135,6 +135,11 @@ export function beginConnecting(state: PanelState): PanelState {
   };
 }
 
+/** 桌面端支持插件的操作系统（`runtime.getPlatformInfo().os` 取值）。 */
+export function isSupportedPlatform(os: string): boolean {
+  return os === 'linux' || os === 'win';
+}
+
 export function unsupportedState(state: PanelState): PanelState {
   return {
     ...state,

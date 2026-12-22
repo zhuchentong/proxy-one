@@ -73,6 +73,14 @@ describe('控制通道地址输入校验', () => {
     expect(validateEndpointInput('/tmp/a\0b')).toBe(COPY.endpoint.errorNul);
   });
 
+  it('Windows：接受命名管道路径，拒绝普通盘符相对路径', () => {
+    expect(validateEndpointInput('\\\\.\\pipe\\proxyone-S-1-5-21-1')).toBeNull();
+    expect(validateEndpointInput('//./pipe/proxyone-S-1-5-21-1')).toBeNull();
+    expect(validateEndpointInput('pipe\\proxyone')).toBe(COPY.endpoint.errorAbsolute);
+    expect(validateEndpointInput('C:relative')).toBe(COPY.endpoint.errorAbsolute);
+    expect(validateEndpointInput('\\\\.\\pipe\\a\0b')).toBe(COPY.endpoint.errorNul);
+  });
+
   it('拒绝超过 4096 字节的地址', () => {
     const longPath = `/${'a'.repeat(MAX_ENDPOINT_LEN)}`;
     expect(validateEndpointInput(longPath)).toBe(COPY.endpoint.errorTooLong);

@@ -1,7 +1,6 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -10,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use proxyone_ipc::transport::{LocalListener, LocalStream};
 use proxyone_protocol::{
     Action, ActionOutcomeWire, ClientMessage, ErrorCode, PROTO_VERSION, ProtocolError,
     RuleLookupWire, RuntimeView, SaveOutcomeWire, ServerMessage, StateResponse, ToastTone,
@@ -112,20 +112,25 @@ fn read_frame_bytes<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
-fn write_line(writer: &Arc<Mutex<UnixStream>>, line: &str) {
+fn write_line(writer: &Arc<Mutex<LocalStream>>, line: &str) {
     let mut w = writer.lock().unwrap();
     let _ = w.write_all(line.as_bytes());
     let _ = w.write_all(b"\n");
     let _ = w.flush();
 }
 
-fn send_protocol(writer: &Arc<Mutex<UnixStream>>, msg: &ServerMessage) {
+fn send_protocol(writer: &Arc<Mutex<LocalStream>>, msg: &ServerMessage) {
     let line = serde_json::to_string(msg).unwrap();
     write_line(writer, &line);
 }
 
 struct TestDaemon {
     xdg_dir: PathBuf,
+    /// 控制通道端点：Unix 为 socket 文件，Windows 为 `\\.\pipe\<name>`。
+    endpoint: PathBuf,
+    /// 让 Host 子进程把默认端点指向本假 daemon 的环境变量 (key, value)：
+    /// Unix `XDG_RUNTIME_DIR=<dir>`；Windows `PROXYONE_PIPE_NAME=<name>`（测试专用）。
+    endpoint_env: (String, String),
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -133,7 +138,7 @@ struct TestDaemon {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(self.xdg_dir.join("proxyone").join("control.sock"));
+        let _ = LocalStream::connect(&self.endpoint);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -158,14 +163,33 @@ fn temp_dir(prefix: &str) -> PathBuf {
 
 fn spawn_daemon<F>(handler: F) -> TestDaemon
 where
-    F: Fn(UnixStream, usize) + Send + Sync + 'static,
+    F: Fn(LocalStream, usize) + Send + Sync + 'static,
 {
     let xdg_dir = temp_dir("daemon");
-    let sock_dir = xdg_dir.join("proxyone");
-    std::fs::create_dir_all(&sock_dir).unwrap();
-    let path = sock_dir.join("control.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    #[cfg(unix)]
+    let (endpoint, endpoint_env) = {
+        let sock_dir = xdg_dir.join("proxyone");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        (
+            sock_dir.join("control.sock"),
+            (
+                "XDG_RUNTIME_DIR".to_string(),
+                xdg_dir.to_string_lossy().into_owned(),
+            ),
+        )
+    };
+    #[cfg(windows)]
+    let (endpoint, endpoint_env) = {
+        let name = format!(
+            "proxyone-nmh-test-{}",
+            xdg_dir.file_name().unwrap().to_string_lossy()
+        );
+        (
+            PathBuf::from(format!(r"\\.\pipe\{name}")),
+            ("PROXYONE_PIPE_NAME".to_string(), name),
+        )
+    };
+    let listener = LocalListener::bind(&endpoint).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let handler = Arc::new(handler);
@@ -173,12 +197,9 @@ where
         let mut conn_index = 0usize;
         while !stop2.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok(stream) => {
                     conn_index += 1;
                     handler(stream, conn_index);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => break,
             }
@@ -186,6 +207,8 @@ where
     });
     TestDaemon {
         xdg_dir,
+        endpoint,
+        endpoint_env,
         stop,
         handle: Some(handle),
     }
@@ -198,18 +221,19 @@ struct HostChild {
 }
 
 impl HostChild {
-    fn spawn(xdg_dir: &Path, extra_path: Option<&Path>) -> Self {
+    fn spawn(endpoint_env: &(String, String), extra_path: Option<&Path>) -> Self {
         let bin = env!("CARGO_BIN_EXE_proxyone-nmh");
         let mut cmd = Command::new(bin);
         cmd.arg(format!("chrome-extension://{}/", test_id()))
-            .env("XDG_RUNTIME_DIR", xdg_dir)
+            .env(&endpoint_env.0, &endpoint_env.1)
             .env("PROXYONE_NMH_EXTENSION_ID", test_id())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(dir) = extra_path {
             let old = std::env::var_os("PATH").unwrap_or_default();
-            let joined = format!("{}:{}", dir.display(), old.to_string_lossy());
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let joined = format!("{}{sep}{}", dir.display(), old.to_string_lossy());
             cmd.env("PATH", joined);
         }
         let mut child = cmd.spawn().unwrap();
@@ -444,23 +468,34 @@ fn host_flows_messages_and_respects_compatibility_contract() {
         drop(event_thread);
     });
 
-    let fakebin = temp_dir("fakebin");
-    let systemctl_log = fakebin.join("systemctl.log");
-    let systemctl = fakebin.join("systemctl");
-    std::fs::write(
-        &systemctl,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
-            systemctl_log.display()
-        ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Linux：用假 systemctl 记录「启动后台服务」的命令行。
+    // Windows：启动方式是拉起同目录的 proxyone.exe，测试不得真的拉起 daemon，
+    // 因此不设置 PATH、不断言 start_service 的结果。
+    #[cfg(unix)]
+    let (fakebin, systemctl_log) = {
+        let fakebin = temp_dir("fakebin");
+        let systemctl_log = fakebin.join("systemctl.log");
+        let systemctl = fakebin.join("systemctl");
+        std::fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                systemctl_log.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (fakebin, systemctl_log)
+    };
+    #[cfg(unix)]
+    let extra_path: Option<&Path> = Some(fakebin.as_path());
+    #[cfg(windows)]
+    let extra_path: Option<&Path> = None;
 
-    let mut host = HostChild::spawn(&daemon.xdg_dir, Some(&fakebin));
+    let mut host = HostChild::spawn(&daemon.endpoint_env, extra_path);
 
     let hello = host.recv(Duration::from_secs(2));
     assert_eq!(hello["kind"], "hello");
@@ -564,15 +599,18 @@ fn host_flows_messages_and_respects_compatibility_contract() {
     assert_eq!(res["ok"], false);
     assert_eq!(res["error"]["code"], "unknown_request");
 
-    host.send(&json!({"kind":"start_service","id":8}));
-    let res = host.recv(Duration::from_secs(2));
-    assert_eq!(res["id"], 8);
-    assert_eq!(res["ok"], true);
-    assert!(res["result"]["message"].is_string());
-    assert_eq!(
-        std::fs::read_to_string(&systemctl_log).unwrap().trim(),
-        "--user start proxyone.service"
-    );
+    #[cfg(unix)]
+    {
+        host.send(&json!({"kind":"start_service","id":8}));
+        let res = host.recv(Duration::from_secs(2));
+        assert_eq!(res["id"], 8);
+        assert_eq!(res["ok"], true);
+        assert!(res["result"]["message"].is_string());
+        assert_eq!(
+            std::fs::read_to_string(&systemctl_log).unwrap().trim(),
+            "--user start proxyone.service"
+        );
+    }
 
     host.send(&json!({"kind":"get_rules","id":9}));
     let res = host.recv(Duration::from_secs(2));
@@ -722,6 +760,7 @@ fn host_flows_messages_and_respects_compatibility_contract() {
     assert_eq!(code, 0);
     drop(ev_tx);
     drop(daemon);
+    #[cfg(unix)]
     let _ = std::fs::remove_dir_all(&fakebin);
 }
 
@@ -782,7 +821,7 @@ fn host_reconnects_after_daemon_disconnect() {
             }
         }
     });
-    let mut host = HostChild::spawn(&daemon.xdg_dir, None);
+    let mut host = HostChild::spawn(&daemon.endpoint_env, None);
     let hello = host.recv(Duration::from_secs(2));
     assert_eq!(hello["kind"], "hello");
     let status = host.recv_kind("status", Duration::from_secs(2));
@@ -806,7 +845,20 @@ fn host_reconnects_after_daemon_disconnect() {
 #[test]
 fn host_reports_daemon_not_running_and_rejects_unknown_when_disconnected() {
     let dir = temp_dir("no-daemon");
-    let mut host = HostChild::spawn(&dir, None);
+    #[cfg(unix)]
+    let endpoint_env = (
+        "XDG_RUNTIME_DIR".to_string(),
+        dir.to_string_lossy().into_owned(),
+    );
+    #[cfg(windows)]
+    let endpoint_env = (
+        "PROXYONE_PIPE_NAME".to_string(),
+        format!(
+            "proxyone-nmh-no-daemon-{}",
+            dir.file_name().unwrap().to_string_lossy()
+        ),
+    );
+    let mut host = HostChild::spawn(&endpoint_env, None);
     let hello = host.recv(Duration::from_secs(2));
     assert_eq!(hello["kind"], "hello");
     let status = host.recv_kind("status", Duration::from_secs(2));
@@ -905,7 +957,7 @@ fn labeled_daemon(
 fn host_switches_endpoint_and_isolates_old_session() {
     let (daemon_a, ev_a) = labeled_daemon(101, "0.4.0-a", "from-a");
     let (daemon_b, ev_b) = labeled_daemon(102, "0.4.0-b", "from-b");
-    let mut host = HostChild::spawn(&daemon_a.xdg_dir, None);
+    let mut host = HostChild::spawn(&daemon_a.endpoint_env, None);
 
     let hello = host.recv(Duration::from_secs(2));
     assert_eq!(hello["kind"], "hello");
@@ -954,7 +1006,7 @@ fn host_switches_endpoint_and_isolates_old_session() {
     assert_eq!(res["result"], "pong");
 
     // 切换到 daemon B。
-    let sock_b = daemon_b.xdg_dir.join("proxyone").join("control.sock");
+    let sock_b = daemon_b.endpoint.clone();
     host.send(&json!({
         "kind":"set_endpoint","id":12,
         "endpoint": sock_b.to_str().unwrap()
@@ -988,12 +1040,18 @@ fn host_switches_endpoint_and_isolates_old_session() {
     }
 
     // 切到不存在的地址：接受设置后报告 daemon_not_running。
+    #[cfg(unix)]
     let missing = daemon_a
         .xdg_dir
         .parent()
         .unwrap()
         .join("proxyone-nmh-missing-endpoint")
         .join("control.sock");
+    #[cfg(windows)]
+    let missing = PathBuf::from(format!(
+        r"\\.\pipe\proxyone-nmh-missing-{}",
+        std::process::id()
+    ));
     host.send(&json!({
         "kind":"set_endpoint","id":14,
         "endpoint": missing.to_str().unwrap()
@@ -1008,7 +1066,7 @@ fn host_switches_endpoint_and_isolates_old_session() {
     host.send(&json!({"kind":"set_endpoint","id":15,"endpoint":""}));
     let (res, _) = host.recv_result(15, Duration::from_secs(2));
     assert_eq!(res["ok"], true);
-    let expected_a = daemon_a.xdg_dir.join("proxyone").join("control.sock");
+    let expected_a = daemon_a.endpoint.clone();
     assert_eq!(res["result"]["endpoint"], expected_a.to_str().unwrap());
     let status = host.recv_kind("status", Duration::from_secs(2));
     assert_eq!(status["state"], "connected");

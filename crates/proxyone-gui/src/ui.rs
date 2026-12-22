@@ -1458,16 +1458,13 @@ impl App {
                                 ));
                             } else {
                                 self.notify((
-                                    "仍未连接后台服务，请确认 proxyone.service 已启动".into(),
+                                    "仍未连接后台服务，请确认后台代理服务已启动".into(),
                                     p.tone(theme::Tone::Warning).fg,
                                 ));
                             }
                         }
                         if ui.button("启动后台服务").clicked() {
-                            match std::process::Command::new("systemctl")
-                                .args(["--user", "start", "proxyone.service"])
-                                .spawn()
-                            {
+                            match proxyone_core::platform::daemon_launch::spawn_daemon(&[]) {
                                 Ok(_) => self.notify((
                                     "已请求启动后台服务，等待连接…".into(),
                                     p.tone(theme::Tone::Accent).fg,

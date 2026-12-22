@@ -4,11 +4,11 @@
 export const COPY = {
   appName: 'ProxyOne',
   unsupported: {
-    title: 'proxyone 插件目前仅支持 Linux 桌面端',
+    title: 'proxyone 插件目前仅支持 Linux 与 Windows 桌面端',
   },
   notInstalled: {
     title: '未检测到桌面端的插件支持组件',
-    body: '需要 Linux 桌面端 v0.3.0 及以上（插件支持组件的协议要求）；如果是通过应用内更新升级的，请重新运行 install.sh',
+    body: '需要桌面端 v0.4.0 及以上，并运行安装脚本注册插件支持组件：Windows 执行 install.ps1，Linux 执行 install.sh。如果是通过应用内更新升级的，需要重新运行一次安装脚本',
     installGuide: '安装说明',
     installGuideUrl: 'https://github.com/zhuchentong/proxy-one#chrome-插件',
     retry: '重试',
@@ -21,8 +21,8 @@ export const COPY = {
   },
   banners: {
     versionMismatch:
-      '插件与后台服务版本不兼容：请把桌面端更新到最新版，重新运行 install.sh，再把插件更新到最新版',
-    capabilityMissing: '当前插件支持组件不支持这项功能：请重新运行 install.sh',
+      '插件与后台服务版本不兼容：请把桌面端更新到最新版，重新运行安装脚本（Windows: install.ps1 / Linux: install.sh），再把插件更新到最新版',
+    capabilityMissing: '当前插件支持组件不支持这项功能：请重新运行安装脚本（Windows: install.ps1 / Linux: install.sh）',
     forbidden: '这项操作需要在桌面端进行',
   },
   panel: {
@@ -184,7 +184,7 @@ export const COPY = {
     summaryDefault: '默认地址',
     summaryCustom: '自定义地址',
     placeholder: '留空使用默认控制通道地址',
-    hint: 'Linux 下以 / 开头，填写 Unix socket 的绝对路径；留空使用默认地址。当前地址可在桌面端「设置 → 通用」查看并复制。',
+    hint: '填写本地控制通道的绝对地址：Linux 为以 / 开头的 Unix socket 路径，Windows 为以 \\\\.\\pipe\\ 开头的命名管道路径；留空使用默认地址。当前地址可在桌面端「设置 → 通用」查看并复制。',
     save: '保存并连接',
     reset: '恢复默认',
     saving: '连接中…',
@@ -192,7 +192,7 @@ export const COPY = {
     savedDefault: '已恢复默认控制通道地址',
     show: '设置',
     hide: '收起',
-    errorAbsolute: '控制通道地址必须是绝对路径（以 / 开头）',
+    errorAbsolute: '控制通道地址必须是绝对路径（Linux 以 / 开头；Windows 以 \\\\.\\pipe\\ 开头）',
     errorNul: '控制通道地址不能包含 NUL 字符',
     errorTooLong: '控制通道地址过长（最多 4096 字节）',
   },

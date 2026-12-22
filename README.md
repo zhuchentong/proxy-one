@@ -65,7 +65,7 @@
 - **日志页**：整页日志浏览，关键字过滤 + 级别筛选（INFO / OK / WARN / ERR）。
 - **统计页**：按上游汇总健康状态、累计流量、实时速率与峰值（每秒采样）。
 - **单文件便携**：Rust 单二进制，egui 原生 GUI；数据面为纯 TCP 隧道盲转发。
-- **深浅主题**与 Linux 后台守护进程（`--daemon`，由 systemd 用户服务托管；`--headless` 为兼容别名）。
+- **深浅主题**与 Linux / Windows 后台守护进程（`--daemon`：Linux 由 systemd 用户服务托管，Windows 为 GUI 自动拉起的每用户后台进程；`--headless` 为兼容别名）。
 
 ## 平台支持
 
@@ -78,9 +78,9 @@
 | 开机启动 | HKCU Run 注册表 | XDG autostart `~/.config/autostart/proxyone.desktop`（sway 需会话内有 `dex -a`） |
 | 自动更新 | ✅ | ✅（Linux 侧为 rename 原子替换，更新后自动重授 TUN 文件能力） |
 | TUN 模式 | — | ✅（IPv4 全局透明代理，需 `cap_net_admin`；见下文） |
-| 后台常驻 | 进程内引擎（GUI 退出即停） | ✅ 拆分 `proxyone --daemon` + 桌面 GUI，由 `proxyone.service` 托管 |
-| 无界面模式 | ✅（`--headless`） | ✅（`--daemon`，`--headless` 兼容别名） |
-| Chrome 插件（需 `install.sh` 安装支持组件） | — | ✅（弹窗查看状态与开关操作） |
+| 后台常驻 | ✅ 每用户后台进程 `proxyone --daemon`（命名管道 IPC，GUI 启动时自动拉起，GUI 退出代理继续） | ✅ 拆分 `proxyone --daemon` + 桌面 GUI，由 `proxyone.service` 托管 |
+| 无界面模式 | ✅（`--daemon`，`--headless` 兼容别名） | ✅（`--daemon`，`--headless` 兼容别名） |
+| Chrome 插件（需安装脚本安装支持组件） | ✅（`install.ps1`） | ✅（`install.sh`，弹窗查看状态与开关操作） |
 
 ## 快速开始
 
@@ -91,6 +91,19 @@
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.sh | bash
 ```
+
+**方式一（Windows）：安装脚本（PowerShell 5.1 / 7，用户级，无需管理员）**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+- 从 [Releases](https://github.com/zhuchentong/proxy-one/releases) 下载 `install.ps1` 后运行；默认安装到 `%LOCALAPPDATA%\Programs\proxyone\`，`-InstallDir DIR` 自定义位置；
+- 同时安装 Chrome 插件支持组件 `proxyone-nmh.exe` 并写入 Chrome Host 注册表项（`HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone`，`-NoBrowser` 可跳过），创建开始菜单快捷方式；
+- `-Autostart` 同时写入开机启动项（与桌面端「设置 → 开机启动」是同一个 HKCU Run 值）；默认不改动现有启动项，指向旧路径时会提示；
+- 安装前会停止从安装目录运行的 proxyone 进程（Windows 不允许覆盖运行中的 exe）；后台服务下次启动会自愈恢复系统代理快照；
+- 卸载：`install.ps1 -Uninstall`（`-Purge` 同时删除 `%LOCALAPPDATA%\proxyone` 配置库与日志）；
+- 从 v0.3.x 升级：直接安装即可，配置库位置不变；若旧版 GUI 仍在运行，新版后台服务会提示先退出旧版（避免两个引擎抢端口）。
 
 - 默认安装到 `~/.local/bin/proxyone`；`--system` 安装到 `/usr/local/bin`（需 sudo），`--prefix DIR` 自定义位置；
 - 同时写入桌面项（`~/.local/share/applications/proxyone.desktop`），安装后即可在应用启动器（KRunner / rofi / wofi 等，如 Alt+Space 呼出）中搜索 `proxyone`；
@@ -118,24 +131,30 @@ cargo build --release
 | 参数 | 说明 |
 | --- | --- |
 | （无参数） | 打开 GUI，启动即自动开始代理 |
-| `--daemon` | Linux 后台常驻守护进程：持有代理引擎、配置、日志、系统代理、TUN 与自动更新；推荐由 `proxyone.service` 托管 |
+| `--daemon` | 后台常驻守护进程：持有代理引擎、配置、日志、系统代理、TUN 与自动更新；Linux 推荐由 `proxyone.service` 托管，Windows 由 GUI 自动拉起（每用户一个实例，无窗口） |
 | `--headless` | 兼容别名，等同 `--daemon` |
+| `--local-backend` | 仅 Windows：紧急回退路径，GUI 内嵌引擎（v0.3 行为），不使用后台服务 |
 | `--minimized` | 启动后最小化到托盘（开机启动项使用；无托盘宿主时保持窗口可见并记录日志） |
 | `--updated` | 内部参数：自动更新替换完成后延迟启动，等待旧进程释放监听端口 |
 | `--check-tun-cap` | 检查当前二进制/文件是否具备 TUN 权限（`cap_net_admin`）：可用退出码 0，否则 1 并打印授权命令；运行中守护进程是否生效以 GUI 内状态为准 |
 | `--export-config <文件>` | 把当前配置导出为 TOML 文本（只读，不改动配置库）；还没有配置库时退出码 1 |
 | `--import-config <文件>` | 从 TOML 文本导入配置（导入前自动备份配置库）；文件有误时退出码 1 且不改动任何内容 |
 | `--no-service` | `install.sh` 选项：跳过 systemd 用户服务安装与启用 |
-| `--no-browser` | `install.sh` 选项：跳过 Chrome 插件支持组件（`proxyone-nmh`）与 Chrome Host 清单安装 |
+| `--no-browser` / `-NoBrowser` | 安装脚本选项：跳过 Chrome 插件支持组件（`proxyone-nmh`）与 Chrome Host 注册 |
 
-### Linux 后台服务与桌面界面拆分
+### 后台服务与桌面界面拆分（Linux / Windows）
 
 - **后台守护进程**：`proxyone --daemon`，通常由 `systemctl --user` 服务 `proxyone.service` 在开机时启动（`Restart=on-failure`、`RuntimeDirectory=proxyone`），不依赖 Wayland/桌面会话；承载 8888 引擎、配置持久化、日志、系统代理同步、TUN 运行态与自动更新。
 - **桌面 GUI**：`proxyone`（登录后由 `~/.config/autostart/proxyone.desktop` 以 `--minimized` 拉起），负责窗口、托盘与本地草稿，经本地 Unix socket JSON Lines IPC（`%t/proxyone/control.sock`，`SO_PEERCRED` 校验 UID）控制守护进程。GUI 重启或退出不影响 8888 继续代理。
 - **单实例与唤起**：GUI 使用独立锁 `proxyone-gui` 与激活通道 `%t/proxyone-gui.sock`（独立于 daemon 的 `RuntimeDirectory`）；再次启动只唤起已有窗口。守护进程未运行时 GUI 会显示可见的「后台服务未连接」页面（即使带 `--minimized`），可重试或启动服务。
 - **托盘退出语义**：托盘「退出」仅关闭 GUI，守护进程继续运行；需要停止代理时使用托盘「停止代理服务」（daemon 优雅停止引擎、恢复系统代理/TUN 路由后退出 0，`Restart=on-failure` 不会拉起）。
 - **配置与日志**：配置保存在 SQLite 配置库 `config.db` 中（位置与迁移见「配置存放位置」），daemon 是唯一写入者；GUI 保存带 `base_revision`，版本过期时提示重新加载。日志按 `log_epoch` 增量同步，引擎重启/清空日志/daemon 重启后自动重置。
-- **Windows**：首版保持进程内 `LocalBackend` 模式（GUI 持有引擎与锁），不引入 Windows daemon。
+- **Windows**：同样的拆分，差异在承载方式与传输层——
+  - 后台进程 `proxyone.exe --daemon` 作为**每用户**后台进程运行（无窗口、无需管理员），由桌面 GUI 启动时自动拉起并等待就绪（也可由安装脚本/计划任务拉起）；不需要 Windows 服务（系统代理、开机启动、配置库都是用户级 HKCU / `%LOCALAPPDATA%`，LocalSystem 服务不适用）；
+  - 控制通道为命名管道 `\\.\pipe\proxyone-<用户 SID>`，DACL 仅授予当前用户，拒绝远程客户端；overlapped I/O 支持读写并发与写超时；
+  - 单实例锁按用户隔离（`Global\proxyone-<SID>`），启动时同时占用旧版的机器级锁 `Global\proxyone`，避免与仍在运行的 v0.3 形成双引擎；
+  - GUI 激活通道 `\\.\pipe\proxyone-gui-<SID>`，再次启动只唤起已有窗口；托盘「退出」仅关闭 GUI；
+  - daemon 更新：替换 exe 后以 `--updated --daemon` 自行重启（不走 systemd）；`--headless` 等同 `--daemon`；`--local-backend` 可临时回退到进程内引擎模式。
 
 ### 验证
 
@@ -213,20 +232,22 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 
 ## Chrome 插件
 
-ProxyOne 提供 Chrome 插件，在浏览器工具栏弹出紧凑面板（仅 Linux 桌面端），主要用来快速查看和编辑本机代理的转发规则，无需打开桌面端：
+ProxyOne 提供 Chrome 插件，在浏览器工具栏弹出紧凑面板（Linux 与 Windows 桌面端），主要用来快速查看和编辑本机代理的转发规则，无需打开桌面端：
 
 - **转发规则快捷编辑**：读取当前标签页域名（点击图标时通过 `activeTab` 读取，失败可手动输入），查看命中的规则和实际线路；一键把当前站点设为「直连 / 代理 / CF 优选」。命中同域名规则时直接改动作；命中父域、通配或未命中时在顶部新增当前域名规则，不修改范围更大的规则。
 - **完整规则管理**：弹窗与选项页支持添加、编辑、删除、启停、排序、单条测试；动作包含 `直连 / 代理 / CF 优选`，可填上游、CF 策略、候选 IP、探活路径，并显示命中次数、最近使用、CF 最近 IP 与最近测试结果。规则修改复用后台热更新，即时生效并同步到桌面端。
 - 查看后台服务版本、引擎阶段、监听地址、系统代理 / TUN 开关状态与上游健康 / 延迟；
 - 一键启动 / 停止引擎、测试全部上游、切换系统代理、切换 TUN 模式、清空日志、启动后台服务；
-- 支持在「连接设置（高级）」中修改 daemon 控制通道地址（Linux Unix socket 绝对路径，留空恢复默认），便于连接隔离测试实例；当前地址可在桌面端「设置 → 通用」查看并复制；
+- 支持在「连接设置（高级）」中修改 daemon 控制通道地址（Linux 为 Unix socket 绝对路径，Windows 为 `\\.\pipe\...` 命名管道路径，留空恢复默认），便于连接隔离测试实例；当前地址可在桌面端「设置 → 通用」查看并复制；
 - 后台服务未运行、未安装插件支持组件或版本不兼容时给出明确提示与重试 / 启动入口。
 
-**前提**：Linux 桌面端 v0.3.0 及以上（规则编辑需要 v0.4.0+ 插件支持组件 `proxyone-nmh`）；插件通过本机消息宿主 `com.zhuchentong.proxyone` 与本机后台服务通信。插件只申请 `nativeMessaging` 与 `activeTab` 权限，不控制浏览器代理，不访问网页内容，不收集任何数据（见[隐私政策](docs/privacy-policy.md)）。
+**前提**：Linux 或 Windows 桌面端 v0.4.0 及以上（含插件支持组件 `proxyone-nmh`）；插件通过本机消息宿主 `com.zhuchentong.proxyone` 与本机后台服务通信。插件只申请 `nativeMessaging` 与 `activeTab` 权限，不控制浏览器代理，不访问网页内容，不收集任何数据（见[隐私政策](docs/privacy-policy.md)）。
 
 **安装**
 
-1. 运行 `install.sh`：默认安装插件支持组件 `proxyone-nmh`，并写入 Chrome Host 清单（默认 `~/.config/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json`；`--no-browser` 可跳过）。如果不存在 `google-chrome` 目录但存在 `google-chrome-beta` / `google-chrome-unstable`，会为每个已存在的通道目录各写一份清单；`--prefix` 使用相对路径时，清单里的 `path` 仍为绝对路径。
+1. 运行安装脚本：
+   - **Windows**：`install.ps1` 安装 `proxyone-nmh.exe` 到安装目录，并写入注册表项 `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone`（默认值指向安装目录内的 `com.zhuchentong.proxyone.json`；`-NoBrowser` 可跳过）。Windows 上 Chrome 按**注册表项**查找用户级 Host，`HKCU\Software` 不区分 32/64 位视图，无需管理员权限。
+   - **Linux**：`install.sh` 默认安装 `proxyone-nmh`，并写入 Chrome Host 清单（默认 `~/.config/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json`；`--no-browser` 可跳过）。如果不存在 `google-chrome` 目录但存在 `google-chrome-beta` / `google-chrome-unstable`，会为每个已存在的通道目录各写一份清单；`--prefix` 使用相对路径时，清单里的 `path` 仍为绝对路径。
 2. 插件上架 Chrome 应用商店后可直接搜索 ProxyOne 安装；上架前可按以下步骤以开发者模式加载：
 
    ```bash
@@ -245,13 +266,13 @@ ProxyOne 提供 Chrome 插件，在浏览器工具栏弹出紧凑面板（仅 Li
 
 **自定义控制通道地址（高级）**
 
-默认连接 `$XDG_RUNTIME_DIR/proxyone/control.sock`。需要连接隔离的测试 daemon 时，打开弹窗底部的「连接设置（高级）」，填写其 `control.sock` 绝对路径并保存；留空保存（或点击「恢复默认」）即回到默认地址。保存后会先清空旧实例的状态与日志并重连，地址不可用时显示「后台服务未运行」，可随时修改或恢复默认。桌面端 Linux GUI 的「设置 → 通用」会显示当前控制通道地址，并提供「复制」按钮。该设置需要新版插件支持组件（v0.4.0+）；旧版 Host 会自动隐藏入口。
+默认地址按平台：Linux 为 `$XDG_RUNTIME_DIR/proxyone/control.sock`，Windows 为 `\\.\pipe\proxyone-<用户 SID>`。需要连接隔离的测试 daemon 时，打开弹窗底部的「连接设置（高级）」，填写其控制通道绝对地址（Linux 以 `/` 开头，Windows 以 `\\.\pipe\` 开头）并保存；留空保存（或点击「恢复默认」）即回到默认地址。保存后会先清空旧实例的状态与日志并重连，地址不可用时显示「后台服务未运行」，可随时修改或恢复默认。桌面端 GUI 的「设置 → 通用」会显示当前控制通道地址，并提供「复制」按钮。该设置需要新版插件支持组件（v0.4.0+）；旧版 Host 会自动隐藏入口。
 
 **常见问题**
 
-- **提示「未检测到桌面端的插件支持组件」**：重新运行 `install.sh`（不要加 `--no-browser`），确认安装目录下存在 `proxyone-nmh` 且 Chrome Host 清单已写入。
-- **提示「后台服务未运行」**：执行 `systemctl --user start proxyone.service`，或在面板中点击「启动后台服务」后重试。
-- **桌面端升级后仍不可用**：应用内自动更新**不会更新**插件支持组件（`proxyone-nmh`）和 Chrome Host 清单；从 v0.2.x 升级上来或之后桌面端有较大版本更新时，请重新运行 `install.sh`。插件本身由 Chrome 应用商店自动更新。
+- **提示「未检测到桌面端的插件支持组件」**：重新运行安装脚本（不要跳过浏览器支持），确认安装目录下存在 `proxyone-nmh`（Windows 为 `proxyone-nmh.exe`）且 Chrome Host 清单 / 注册表项已写入。
+- **提示「后台服务未运行」**：Linux 执行 `systemctl --user start proxyone.service`；Windows 启动一次桌面端（会自动拉起后台服务）。也可以直接在面板中点击「启动后台服务」后重试。
+- **桌面端升级后仍不可用**：应用内自动更新**不会更新**插件支持组件（`proxyone-nmh`）和 Chrome Host 清单 / 注册表项；桌面端有较大版本更新时，请重新运行安装脚本。插件本身由 Chrome 应用商店自动更新。
 - **自定义 Chrome 用户数据目录**：使用 `--user-data-dir` 或 `CHROME_USER_DATA_DIR` 时读不到用户级清单，请手动把 `com.zhuchentong.proxyone.json` 放到该用户数据目录下的 `NativeMessagingHosts/`（或系统级目录）。
 
 ## 系统代理
@@ -462,8 +483,8 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
     version.rs           版本号唯一来源（CURRENT_VERSION）
   proxyone-protocol/     本地 IPC wire 协议（只依赖 types）：JSON Lines 请求/响应/事件、规则行级请求、RuntimeView、日志 epoch 与时间线 wire DTO
   proxyone-store/        配置库（SQLite，内置；只依赖 types）：表结构与版本、事务读写、版本冲突检测、待确认提示
-  proxyone-ipc/          IPC 客户端底座：控制 socket 路径、握手 + SO_PEERCRED 同用户校验的一次性直连客户端（DirectClient），以及长连接事件会话 Session
-  proxyone-nmh/          Chrome 原生消息宿主（仅 Linux）：复用 proxyone-ipc::Session，按白名单转发状态 / 日志 / 动作；不依赖 core / client / GUI
+  proxyone-ipc/          IPC 客户端底座：平台传输层 transport（Unix socket / Windows 命名管道 Overlapped I/O + 仅当前用户 DACL）、控制通道路径、一次性直连客户端（DirectClient），以及长连接事件会话 Session
+  proxyone-nmh/          Chrome 原生消息宿主（Linux / Windows）：复用 proxyone-ipc::Session，按白名单转发状态 / 日志 / 动作；不依赖 core / client / GUI
   proxyone-core/         后台核心：配置持久化、代理引擎、自动更新与系统侧平台能力
     store.rs             配置库引导：定位 config.db、从旧版 config.toml 自动迁移、提示簿记、TOML 导入 / 导出
     config.rs            配置清洗、规则规范化、旧排除名单迁移、备份文件名与即改即存字段
@@ -478,7 +499,8 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
       autostart_linux.rs    开机启动（Linux）：XDG autostart 桌面项
       sysproxy_windows.rs   系统代理（Windows）：WinINet 注册表 + 快照恢复/崩溃自愈/冲突保护
       sysproxy_linux.rs     系统代理（Linux）：environment.d 片段写入
-      instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\proxyone
+      instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\<name>-<用户SID>，另有旧版机器级锁 Global\proxyone 的迁移保护
+      daemon_launch_*.rs    拉起后台 daemon：Linux systemctl --user start；Windows 无窗口 spawn proxyone.exe --daemon
       instance_linux.rs     单实例锁（Linux）：data_dir 锁文件 + flock
       tun_auth_linux.rs / tun_auth_stub.rs  TUN 权限（cap_net_admin）检测、按需授权与更新后重授
       tun_embed.rs      tun2proxy 数据面嵌入（TUN 转发内核会话生命周期）
@@ -509,8 +531,8 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
       b64.rs           标准带填充的 Base64 编码（认证头用）
       stream.rs        隧道流工具：PrefixedStream（前缀回放）、read_head、CountingStream（流量实时记账）
       url.rs           host:port / authority / 探测 URL 解析
-  proxyone-daemon/       Linux 后台守护进程（lib.rs，仅 Linux）：配置/引擎/系统代理/TUN/更新、Unix socket 服务与动作 worker；不依赖 client / GUI
-  proxyone-client/       统一 Backend 接口：Linux RemoteBackend（IPC 重连/事件缓存）与 Windows LocalBackend（进程内引擎）
+  proxyone-daemon/       后台守护进程（lib.rs，Linux / Windows）：配置/引擎/系统代理/TUN/更新、本地控制通道服务（Unix socket / 命名管道）与动作 worker；不依赖 client / GUI
+  proxyone-client/       统一 Backend 接口：RemoteBackend（IPC 重连/事件缓存，Linux / Windows）与 LocalBackend（进程内引擎，Windows --local-backend 回退路径）
     lib.rs              Backend 抽象、事件与结果类型
     local.rs            进程内后端：直接持有引擎与配置库
     config_cmd.rs       命令行导入 / 导出：后台在运行时交给后台执行，否则直接读写配置库
@@ -601,8 +623,8 @@ pnpm zip          # 输出 .output/proxyone-extension-<版本>-chrome.zip
 - 默认 8s 间隔的健康检查对每个上游每天约 1 万次 204 探测，量级无害；如需调整可在 GUI 修改检查间隔
 - **TUN 模式**：仅 Linux、仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）；回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin` 权限，更新后自动重授失败时需手动重授；不提供 root 后台服务
 - **单二进制 filecap 边界**：当前 Linux 首版 GUI 与 daemon 共用同一可执行文件，文件级 `cap_net_admin` 也会被 GUI 进程继承（受信任本地程序，不含远程内容）；后续可拆出无 GUI 的 daemon 专用二进制收敛边界
-- **Linux 拆分范围**：首版后台 daemon + IPC 仅 Linux；Windows 仍为进程内引擎，GUI 退出即停止代理；`proxyone.service` 不会自动停止旧 `proxyone-headless.service`（需按提示手动迁移）
-- **Chrome 插件**：仅支持 Linux 桌面端 v0.3.0+ 与本机后台服务；插件支持组件（`proxyone-nmh`）和 Chrome Host 清单不随应用内自动更新，桌面端升级后需重新运行 `install.sh`；自定义 Chrome 用户数据目录需手动放置清单
+- **Windows 后台服务范围**：每用户后台进程（登录后由 GUI / 开机启动项拉起），不提供 Windows 服务（未登录时常驻）；Windows 不支持 TUN；`proxyone.service` 不会自动停止旧 `proxyone-headless.service`（需按提示手动迁移）
+- **Chrome 插件**：支持 Linux / Windows 桌面端 v0.4.0+ 与本机后台服务；插件支持组件（`proxyone-nmh`）和 Chrome Host 清单 / 注册表项不随应用内自动更新，桌面端升级后需重新运行安装脚本；自定义 Chrome 用户数据目录需手动放置清单
 
 ## 许可证
 

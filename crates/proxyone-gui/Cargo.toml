@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 proxyone-client = { workspace = true }
 proxyone-core = { workspace = true }
+proxyone-ipc = { workspace = true }
 proxyone-protocol = { workspace = true }
 proxyone-types = { workspace = true }
 anyhow.workspace = true
@@ -29,8 +30,7 @@ tray-icon = "0.28"
 # 无需 GTK/libappindicator/libxdo 系统库；ksni 特性自动启用 muda 的
 # snapshot 能力（菜单以线程安全快照经 D-Bus 暴露，点击回调同 Windows 路径）。
 # 菜单运行于 muda noop 后端：无 GTK 主循环，菜单项状态存于 muda 层。
-# libc：GUI 激活通道的 SO_PEERCRED 同用户校验。
+# （GUI 激活通道的 SO_PEERCRED 同用户校验已下沉到 proxyone-ipc 的 transport 层。）
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["x11", "wayland"] }
-libc = { workspace = true }
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }

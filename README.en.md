@@ -59,7 +59,7 @@
 - **Log page**: full-page log browsing with keyword search and per-level filters (INFO / OK / WARN / ERR).
 - **Statistics page**: per-upstream health state, cumulative traffic, live rate and peak (sampled every second).
 - **Single portable file**: one self-contained Rust binary with a native egui/eframe GUI; the data plane is pure TCP tunnel blind forwarding.
-- **Dark & light themes**, plus a Linux background daemon (`--daemon`, managed by a systemd user service; `--headless` remains a compatibility alias).
+- **Dark & light themes**, plus a background daemon on Linux and Windows (`--daemon`: a systemd user service on Linux, a per-user background process started by the GUI on Windows; `--headless` remains a compatibility alias).
 
 ## Platform support
 
@@ -72,9 +72,9 @@
 | Run at login | HKCU Run registry key | XDG autostart `~/.config/autostart/proxyone.desktop` (sway needs `dex -a` in-session) |
 | Auto-update | ✅ | ✅ (atomic rename replacement on Linux; TUN file capability is re-granted after replacement) |
 | TUN mode | — | ✅ (IPv4 transparent capture; requires `cap_net_admin`; see below) |
-| Background daemon | In-process engine (exits with the GUI) | ✅ Split `proxyone --daemon` + desktop GUI, managed by `proxyone.service` |
-| Headless mode | ✅ (`--headless`) | ✅ (`--daemon`; `--headless` is a compatibility alias) |
-| Chrome extension (support host installed by `install.sh`) | — | ✅ (popup status and switch controls) |
+| Background daemon | ✅ Per-user background process `proxyone --daemon` (named-pipe IPC, started automatically by the GUI; proxying continues after the GUI exits) | ✅ Split `proxyone --daemon` + desktop GUI, managed by `proxyone.service` |
+| Headless mode | ✅ (`--daemon`; `--headless` is a compatibility alias) | ✅ (`--daemon`; `--headless` is a compatibility alias) |
+| Chrome extension (support host installed by the install script) | ✅ (`install.ps1`) | ✅ (`install.sh`; popup status and switch controls) |
 
 ## Quick start
 
@@ -85,6 +85,19 @@
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.sh | bash
 ```
+
+**Windows: install script (PowerShell 5.1 / 7, per-user, no administrator rights)**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+- Download `install.ps1` from [Releases](https://github.com/zhuchentong/proxy-one/releases) and run it; installs to `%LOCALAPPDATA%\Programs\proxyone\` by default (`-InstallDir DIR` for a custom location).
+- Also installs the Chrome extension support host `proxyone-nmh.exe` and writes the Chrome Host registry key `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone` (`-NoBrowser` skips it), plus a Start Menu shortcut.
+- `-Autostart` also writes the autostart entry (the same HKCU Run value the desktop "Start at login" setting uses); by default an existing entry pointing elsewhere is left untouched and reported.
+- Running proxyone processes from the install directory are stopped before replacing files (Windows cannot overwrite a running exe); the background service self-heals the system-proxy snapshot on its next start.
+- Uninstall: `install.ps1 -Uninstall` (`-Purge` also removes the config database and logs under `%LOCALAPPDATA%\proxyone`).
+- Upgrading from v0.3.x: just install; the config database location is unchanged. If the old GUI is still running, the new background service asks you to quit it first (so two engines never fight over the port).
 
 - Installs to `~/.local/bin/proxyone` by default; `--system` targets `/usr/local/bin` (sudo), `--prefix DIR` for a custom location.
 - Also writes a desktop entry (`~/.local/share/applications/proxyone.desktop`), so `proxyone` is searchable in app launchers (KRunner / rofi / wofi, e.g. via Alt+Space) right after install.
@@ -112,8 +125,9 @@ cargo build --release
 | Argument | Description |
 | --- | --- |
 | (none) | Opens the GUI; proxying starts automatically |
-| `--daemon` | Linux background daemon: owns the proxy engine, config, logs, system proxy, TUN and auto-update; managed by `proxyone.service` |
+| `--daemon` | Background daemon: owns the proxy engine, config, logs, system proxy, TUN and auto-update; on Linux managed by `proxyone.service`, on Windows started automatically by the GUI (one instance per user, no window) |
 | `--headless` | Compatibility alias for `--daemon` |
+| `--local-backend` | Windows only: emergency fallback that runs the engine inside the GUI (v0.3 behaviour) without the background service |
 | `--minimized` | Starts minimized to the tray (used by the login entry) |
 | `--updated` | Internal: delayed start after an auto-update/manual restart, waiting for the old process to release locks and the listen port |
 | `--check-tun-cap` | Checks whether the current binary/file has `cap_net_admin` (exit 0 if usable, otherwise 1 with grant hint); live daemon capability is shown in the GUI |
@@ -129,7 +143,12 @@ cargo build --release
 - **Single instance**: the GUI uses its own `proxyone-gui` lock and activation socket `%t/proxyone-gui.sock` (independent of the daemon `RuntimeDirectory`); launching again shows the existing window. If the daemon is unavailable, the GUI shows a visible "daemon not connected" page even with `--minimized`, with retry/start-service actions.
 - **Tray semantics**: tray "Quit" exits only the GUI; the daemon keeps running. Use "Stop proxy service" to gracefully stop the daemon (restores system proxy/TUN routes and exits 0, so `Restart=on-failure` does not restart it).
 - **Config & logs**: configuration lives in a SQLite database (`config.db`, see “Where the config lives”) and the daemon is its only writer; GUI saves carry `base_revision`, and a stale save surfaces a reload prompt. Logs sync by `log_epoch`; epoch resets on engine restart, log clear and daemon restart.
-- **Windows**: the first release keeps the in-process `LocalBackend` (the GUI owns the engine and single-instance lock); no Windows daemon yet.
+- **Windows**: the same split, with a different host and transport —
+  - `proxyone.exe --daemon` runs as a **per-user** background process (no window, no administrator rights), started by the desktop GUI on launch (or by the install script / a scheduled task). No Windows service: the system proxy, autostart entry and config database are all per-user (HKCU / `%LOCALAPPDATA%`), which a LocalSystem service cannot manage.
+  - Control channel: named pipe `\\.\pipe\proxyone-<user SID>` with a DACL granting only the current user and remote clients rejected; overlapped I/O allows concurrent read/write and write timeouts.
+  - The single-instance lock is per user (`Global\proxyone-<SID>`); the daemon also takes the legacy machine-wide lock `Global\proxyone` so it cannot run side by side with a v0.3 instance still holding the engine.
+  - GUI activation channel `\\.\pipe\proxyone-gui-<SID>`: a second launch only raises the existing window; tray "Quit" closes just the GUI.
+  - Updates: the daemon restarts itself with `--updated --daemon` (no systemd); `--headless` equals `--daemon`; `--local-backend` temporarily falls back to the in-process engine.
 
 ### Verify
 
@@ -184,7 +203,7 @@ Enter via the "⚙" button in the main window; "← Back" or `Esc` returns:
 
 ## Chrome extension
 
-ProxyOne ships a Chrome extension that opens a compact popup from the browser toolbar (Linux desktop only), primarily for quickly inspecting and editing the local proxy's forwarding rules without opening the desktop app:
+ProxyOne ships a Chrome extension that opens a compact popup from the browser toolbar (Linux and Windows desktop), primarily for quickly inspecting and editing the local proxy's forwarding rules without opening the desktop app:
 
 - **Quick forwarding rule editing**: reads the active tab hostname when the toolbar icon is clicked via `activeTab` (falls back to manual input), shows the matched rule and effective path, and switches the current site to Direct / Proxy / CF optimization in one click. If the matched rule is for the same hostname it updates that rule; if a parent/wildcard/default rule matched it inserts a new rule for the current hostname at the top without touching broader rules.
 - **Full rule management**: add, edit, delete, reorder, enable/disable and test rules in both the popup and the options page. Actions include Direct / Proxy / CF optimization with upstream, CF strategy, candidate IPs and probe path fields, plus hit count, last used time, last CF IP and last test result. Rule changes use the daemon's live update path and stay in sync with the desktop app.
@@ -193,11 +212,13 @@ ProxyOne ships a Chrome extension that opens a compact popup from the browser to
 - Change the daemon control endpoint under "Connection settings (advanced)" (an absolute Linux Unix socket path; leave empty for the default), which is handy for connecting to an isolated test instance; the current endpoint can be viewed and copied in the desktop GUI under "Settings → General".
 - Clear guidance plus retry / start actions when the background service is not running, the support host is missing, or versions are incompatible.
 
-**Requirements**: Linux desktop v0.3.0 or newer (rule editing requires the v0.4.0+ support host `proxyone-nmh`). The extension talks to the local background service through the native messaging host `com.zhuchentong.proxyone`. It requests only `nativeMessaging` and `activeTab` permissions, does not control the browser proxy, does not access web content, and collects no data (see [privacy policy](docs/privacy-policy.md)).
+**Requirements**: Linux or Windows desktop v0.4.0 or newer (including the support host `proxyone-nmh`). The extension talks to the local background service through the native messaging host `com.zhuchentong.proxyone`. It requests only `nativeMessaging` and `activeTab` permissions, does not control the browser proxy, does not access web content, and collects no data (see [privacy policy](docs/privacy-policy.md)).
 
 **Install**
 
-1. Run `install.sh`: by default it installs the support host `proxyone-nmh` and writes the Chrome Host manifest (default `~/.config/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json`; `--no-browser` skips this). If `google-chrome` does not exist but `google-chrome-beta` / `google-chrome-unstable` do, the manifest is written for every existing channel directory; relative `--prefix` paths still produce an absolute `path` in the manifest.
+1. Run the install script:
+   - **Windows**: `install.ps1` installs `proxyone-nmh.exe` into the install directory and writes the registry key `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone` (default value → `com.zhuchentong.proxyone.json` in the install directory; `-NoBrowser` skips it). On Windows Chrome locates user-level hosts through this registry key; `HKCU\Software` is shared by the 32- and 64-bit views, and no administrator rights are needed.
+   - **Linux**: `install.sh` installs the support host `proxyone-nmh` and writes the Chrome Host manifest (default `~/.config/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json`; `--no-browser` skips this). If `google-chrome` does not exist but `google-chrome-beta` / `google-chrome-unstable` do, the manifest is written for every existing channel directory; relative `--prefix` paths still produce an absolute `path` in the manifest.
 2. Once published on the Chrome Web Store, search for ProxyOne and install it directly. Before release, load it in developer mode:
 
    ```bash
@@ -216,13 +237,13 @@ When the desktop app and extension edit rules at the same time, the daemon rejec
 
 **Custom control endpoint (advanced)**
 
-By default the extension connects to `$XDG_RUNTIME_DIR/proxyone/control.sock`. To connect to an isolated test daemon, open "Connection settings (advanced)" at the bottom of the popup, enter the absolute path of its `control.sock`, and save; save an empty value (or click "Restore default") to return to the default endpoint. Switching clears the old instance's state and logs before reconnecting; if the endpoint is unavailable the popup shows "Background service is not running" and the setting can be changed or reset at any time. The Linux desktop GUI under "Settings → General" displays the current control endpoint with a "Copy" button. This setting requires the updated support host (v0.4.0+); older hosts hide the entry automatically.
+The default endpoint is platform-specific: `$XDG_RUNTIME_DIR/proxyone/control.sock` on Linux and `\\.\pipe\proxyone-<user SID>` on Windows. To connect to an isolated test daemon, open "Connection settings (advanced)" at the bottom of the popup, enter the absolute control endpoint (starting with `/` on Linux, `\\.\pipe\` on Windows) and save; save an empty value (or click "Restore default") to return to the default endpoint. Switching clears the old instance's state and logs before reconnecting; if the endpoint is unavailable the popup shows "Background service is not running" and the setting can be changed or reset at any time. The desktop GUI under "Settings → General" displays the current control endpoint with a "Copy" button. This setting requires the updated support host (v0.4.0+); older hosts hide the entry automatically.
 
 **Troubleshooting**
 
-- **"Desktop support host not found"**: re-run `install.sh` without `--no-browser`, and verify `proxyone-nmh` exists in the install directory and the Chrome Host manifest was written.
+- **"Desktop support host not found"**: re-run the install script without skipping browser support, and verify `proxyone-nmh` (`proxyone-nmh.exe` on Windows) exists in the install directory and the Chrome Host manifest / registry key was written.
 - **"Background service is not running"**: run `systemctl --user start proxyone.service`, or click "Start background service" in the popup and retry.
-- **Still unavailable after a desktop update**: in-app auto-update does **not** update the support host (`proxyone-nmh`) or the Chrome Host manifest. If you upgraded from v0.2.x or after a major desktop update, re-run `install.sh`. The extension itself updates automatically via the Chrome Web Store.
+- **Still unavailable after a desktop update**: in-app auto-update does **not** update the support host (`proxyone-nmh`) or the Chrome Host manifest / registry key. After a major desktop update, re-run the install script. The extension itself updates automatically via the Chrome Web Store.
 - **Custom Chrome user data directory**: configurations using `--user-data-dir` or `CHROME_USER_DATA_DIR` do not read the per-user manifest; manually place `com.zhuchentong.proxyone.json` under `NativeMessagingHosts/` in that user data directory (or a system-level directory).
 
 ## System proxy
@@ -367,7 +388,7 @@ crates/                 Dependency direction: types <- protocol <- ipc and types
   proxyone-protocol/     Local IPC wire protocol (depends on types only): JSON Lines requests/responses/events, rule-level requests, RuntimeView, log epoch & timeline wire DTOs
   proxyone-store/        Config database (built-in SQLite; depends on types only): schema & versions, transactional reads/writes, revision conflicts, pending notices
   proxyone-ipc/          IPC client base: control socket path, the one-shot DirectClient (handshake + SO_PEERCRED same-user check), and the long-lived event Session
-  proxyone-nmh/          Chrome native messaging host (Linux only): reuses proxyone-ipc::Session, forwards state / logs / actions via a whitelist; never depends on core / client / GUI
+  proxyone-nmh/          Chrome native messaging host (Linux / Windows): reuses proxyone-ipc::Session, forwards state / logs / actions via a whitelist; never depends on core / client / GUI
   proxyone-core/         Backend core: config persistence, proxy engine, auto-update and system-side platform code
     store.rs             Database bootstrap: locate config.db, automatic migration from the old config.toml, notices, TOML import / export
     config.rs            Config sanitizing, rule normalization, legacy bypass-list migration, backup file names and immediately-persisted fields
@@ -382,7 +403,8 @@ crates/                 Dependency direction: types <- protocol <- ipc and types
       autostart_linux.rs    Run at login (Linux): XDG autostart desktop entry
       sysproxy_windows.rs   System proxy (Windows): WinINet registry + snapshot/crash-healing/conflict protection
       sysproxy_linux.rs     System proxy (Linux): environment.d snippet
-      instance_windows.rs   Single-instance lock (Windows): named mutex Global\proxyone
+      instance_windows.rs   Single-instance lock (Windows): named mutex Global\<name>-<user SID>, plus the legacy machine-wide lock Global\proxyone as a migration guard
+      daemon_launch_*.rs    Start the background daemon: Linux systemctl --user start; Windows windowless spawn of proxyone.exe --daemon
       instance_linux.rs     Single-instance lock (Linux): data_dir lock file + flock
       tun_auth_linux.rs / tun_auth_stub.rs  TUN capability (cap_net_admin) detection, on-demand grant and re-grant after update
       tun_embed.rs      Embedded tun2proxy data plane (TUN forwarding session lifecycle)
@@ -413,8 +435,8 @@ crates/                 Dependency direction: types <- protocol <- ipc and types
       b64.rs             Standard padded Base64 (for auth headers)
       stream.rs          Tunnel stream utilities: PrefixedStream (prefix replay), read_head, CountingStream (live traffic accounting)
       url.rs             host:port / authority / probe-URL parsing
-  proxyone-daemon/       Linux background daemon (lib.rs, Linux only): config/engine/sysproxy/TUN/update, Unix socket server & action worker; never depends on client / GUI
-  proxyone-client/       Unified Backend API: Linux RemoteBackend (IPC reconnect/event cache) & Windows LocalBackend (in-process engine)
+  proxyone-daemon/       Background daemon (lib.rs, Linux / Windows): config/engine/sysproxy/TUN/update, local control channel server (Unix socket / named pipe) & action worker; never depends on client / GUI
+  proxyone-client/       Unified Backend API: RemoteBackend (IPC reconnect/event cache, Linux / Windows) & LocalBackend (in-process engine, Windows --local-backend fallback)
     lib.rs              Backend abstraction, events and result types
     local.rs            In-process backend: owns the engine and the config database directly
     config_cmd.rs       Command-line import / export: delegated to a running daemon, otherwise reads/writes the database directly
@@ -502,8 +524,8 @@ pnpm zip          # outputs .output/proxyone-extension-<version>-chrome.zip
 - The default 8-second health checks amount to ~10k generate_204 probes per upstream per day — harmless by design; adjust the interval in the GUI if desired
 - TUN mode is Linux-only and IPv4-only; chained local proxy upstreams or same-user upstreams with filecap/setuid cannot be exempted and are rejected at enable time; requires `cap_net_admin` (re-granted after update, manual grant as fallback); no root daemon is provided
 - Single-binary filecap boundary: in this first Linux release the GUI and daemon share one executable, so the file-level `cap_net_admin` is inherited by the GUI process too (trusted local code with no remote content); a dedicated GUI-less daemon binary can narrow this later
-- Linux-only split: the daemon + IPC split is Linux-only for this release; Windows keeps the in-process engine (exiting the GUI stops proxying). `proxyone.service` does not stop a legacy `proxyone-headless.service` automatically (follow the printed migration steps)
-- Chrome extension: Linux desktop v0.3.0+ and the local background service only; the support host (`proxyone-nmh`) and Chrome Host manifest are not updated by in-app auto-update, so re-run `install.sh` after desktop upgrades; custom Chrome user data directories require manually placing the manifest
+- Windows background service scope: a per-user background process started after login (by the GUI / the autostart entry); no Windows service (nothing runs before login), no TUN on Windows. `proxyone.service` does not stop a legacy `proxyone-headless.service` automatically (follow the printed migration steps)
+- Chrome extension: Linux / Windows desktop v0.4.0+ and the local background service only; the support host (`proxyone-nmh`) and Chrome Host manifest / registry key are not updated by in-app auto-update, so re-run the install script after desktop upgrades; custom Chrome user data directories require manually placing the manifest
 
 ## License
 

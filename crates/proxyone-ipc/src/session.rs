@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -25,6 +24,7 @@ use proxyone_types::engine::LogEntry;
 use proxyone_types::version::CURRENT_VERSION;
 
 use crate::control_socket_path;
+use crate::transport::{Canceller, LocalStream};
 
 /// 单请求默认等待超时（与 `DirectClient` 的读超时一致）。
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -126,7 +126,10 @@ enum PendingReply {
 }
 
 struct Shared {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<LocalStream>,
+    /// 连接级取消凭据。`close` 时先触发它——既解除读线程的阻塞读，也解除
+    /// 可能卡在写里的线程（它持有 writer 锁，不先取消就拿不到锁）。
+    canceller: Canceller,
     pending: Mutex<HashMap<u64, mpsc::Sender<PendingReply>>>,
     closed: AtomicBool,
     events_tx: Mutex<Option<mpsc::Sender<Incoming>>>,
@@ -137,8 +140,9 @@ impl Shared {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.canceller.cancel();
         if let Ok(writer) = self.writer.lock() {
-            let _ = writer.shutdown(std::net::Shutdown::Both);
+            let _ = writer.shutdown();
         }
         self.pending.lock().unwrap().clear();
         *self.events_tx.lock().unwrap() = None;
@@ -171,7 +175,7 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-fn reader_loop(stream: UnixStream, shared: Arc<Shared>) {
+fn reader_loop(stream: LocalStream, shared: Arc<Shared>) {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
     loop {
@@ -295,7 +299,7 @@ impl Session {
         role: &str,
         request_timeout: Duration,
     ) -> Result<Session, ConnectError> {
-        let stream = match UnixStream::connect(socket_path) {
+        let stream = match LocalStream::connect(socket_path) {
             Ok(s) => s,
             Err(e) => {
                 return Err(match e.kind() {
@@ -315,9 +319,13 @@ impl Session {
         let read_stream = stream
             .try_clone()
             .map_err(|e| ConnectError::Io(format!("复制连接失败: {e}")))?;
+        let canceller = read_stream
+            .canceller()
+            .map_err(|e| ConnectError::Io(format!("创建取消凭据失败: {e}")))?;
         let (events_tx, events_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             writer: Mutex::new(stream),
+            canceller,
             pending: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             events_tx: Mutex::new(Some(events_tx)),

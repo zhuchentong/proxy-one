@@ -3677,7 +3677,9 @@ dependencies = [
  "proxyone-core",
  "proxyone-ipc",
  "proxyone-protocol",
+ "proxyone-types",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3688,9 +3690,9 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
- "libc",
  "proxyone-client",
  "proxyone-core",
+ "proxyone-ipc",
  "proxyone-protocol",
  "proxyone-types",
  "serde",
@@ -3702,9 +3704,11 @@ dependencies = [
 name = "proxyone-ipc"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "proxyone-protocol",
  "proxyone-types",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3743,6 +3747,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

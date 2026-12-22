@@ -3,16 +3,19 @@
 //!
 //! [`IncidentalChange`] / [`ReloadInfo`] 是 daemon 与本 crate 共用的配置变更描述，
 //! 定义在 `proxyone-core`，这里 re-export 以保持 `client::IncidentalChange` 路径不变。
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 
 mod config_cmd;
 mod local;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod remote;
 
+/// 后台 daemon 是否正在监听控制通道（可连接即视为在运行）。
+#[cfg(any(unix, windows))]
+pub use config_cmd::daemon_is_listening;
 pub use config_cmd::{ImportReport, export_config, import_config};
 pub use local::LocalBackend;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use remote::RemoteBackend;
 
 use proxyone_core::config::Config;
@@ -23,7 +26,7 @@ use proxyone_protocol::{
 
 pub use proxyone_core::{IncidentalChange, ReloadInfo};
 pub use proxyone_ipc::control_socket_path;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use remote::{
     stop_daemon_direct, tray_open_config_direct, tray_test_all_direct, tray_toggle_engine_direct,
     tray_toggle_sysproxy_direct, tray_toggle_tun_direct,
@@ -101,15 +104,15 @@ pub enum BackendEvent {
     },
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 #[allow(clippy::large_enum_variant)]
 pub enum Backend {
     Local(LocalBackend),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Remote(RemoteBackend),
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 impl Backend {
     /// 本地模式：本进程同时负责引擎与配置库。`engine` 由调用方创建，
     /// 配置库、当前配置与启动提示都来自 [`proxyone_core::store::Boot`]。
@@ -117,7 +120,7 @@ impl Backend {
         Backend::Local(LocalBackend::new(engine, boot))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn remote() -> Self {
         Backend::Remote(RemoteBackend::new())
     }
@@ -125,7 +128,7 @@ impl Backend {
     pub fn is_remote(&self) -> bool {
         match self {
             Backend::Local(_) => false,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(_) => true,
         }
     }
@@ -133,7 +136,7 @@ impl Backend {
     pub fn connected(&self) -> bool {
         match self {
             Backend::Local(_) => true,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.connected(),
         }
     }
@@ -141,7 +144,7 @@ impl Backend {
     pub fn version_mismatch(&self) -> Option<String> {
         match self {
             Backend::Local(_) => None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.version_mismatch(),
         }
     }
@@ -149,7 +152,7 @@ impl Backend {
     pub fn initial_state(&self) -> Option<StateResponse> {
         match self {
             Backend::Local(_) => None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.initial_state(),
         }
     }
@@ -157,7 +160,7 @@ impl Backend {
     pub fn runtime_summary(&self) -> Option<RuntimeSummary> {
         match self {
             Backend::Local(_) => None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.runtime_summary(),
         }
     }
@@ -165,7 +168,7 @@ impl Backend {
     pub fn update_status(&self) -> UpdateStatusWire {
         match self {
             Backend::Local(_) => UpdateStatusWire::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.update_status(),
         }
     }
@@ -174,7 +177,7 @@ impl Backend {
     pub fn poll(&mut self) -> Vec<BackendEvent> {
         match self {
             Backend::Local(_) => Vec::new(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => {
                 r.poll();
                 r.take_events()
@@ -185,7 +188,7 @@ impl Backend {
     pub fn snapshot(&self) -> Snapshot {
         match self {
             Backend::Local(l) => l.snapshot(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.snapshot(),
         }
     }
@@ -193,7 +196,7 @@ impl Backend {
     pub fn timeline_snapshot(&self) -> Vec<Vec<TimelineCell>> {
         match self {
             Backend::Local(l) => l.timeline_snapshot(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.timeline_snapshot(),
         }
     }
@@ -208,7 +211,7 @@ impl Backend {
     pub fn start(&mut self, cfg: Config) {
         match self {
             Backend::Local(l) => l.start(cfg),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => {
                 let _ = r.action(proxyone_protocol::Action::EngineStart);
             }
@@ -218,7 +221,7 @@ impl Backend {
     pub fn stop(&mut self) {
         match self {
             Backend::Local(l) => l.stop(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => {
                 let _ = r.action(proxyone_protocol::Action::EngineStop);
             }
@@ -228,7 +231,7 @@ impl Backend {
     pub fn test_all(&mut self) {
         match self {
             Backend::Local(l) => l.test_all(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => {
                 let _ = r.action(proxyone_protocol::Action::TestAll);
             }
@@ -238,7 +241,7 @@ impl Backend {
     pub fn test_rule(&mut self, idx: usize) {
         match self {
             Backend::Local(l) => l.test_rule(idx),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => {
                 let _ = r.action(proxyone_protocol::Action::TestRule { idx });
             }
@@ -248,7 +251,7 @@ impl Backend {
     pub fn refresh_pool(&mut self) {
         match self {
             Backend::Local(l) => l.refresh_pool(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => {
                 let _ = r.action(proxyone_protocol::Action::RefreshPool);
             }
@@ -258,7 +261,7 @@ impl Backend {
     pub fn clear_logs(&mut self) {
         match self {
             Backend::Local(l) => l.clear_logs(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => {
                 let _ = r.action(proxyone_protocol::Action::ClearLogs);
             }
@@ -268,7 +271,7 @@ impl Backend {
     pub fn reset_stats(&mut self) {
         match self {
             Backend::Local(l) => l.reset_stats(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => {
                 let _ = r.action(proxyone_protocol::Action::ResetStats);
             }
@@ -282,7 +285,7 @@ impl Backend {
     ) -> Result<SaveOutcome, SaveError> {
         match self {
             Backend::Local(l) => l.save_config(cfg, restart_if_running),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.save_config(cfg, restart_if_running),
         }
     }
@@ -290,7 +293,7 @@ impl Backend {
     pub fn persist_incidental(&mut self, change: &IncidentalChange) -> Result<u64, String> {
         match self {
             Backend::Local(l) => l.persist_incidental(change),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.persist_incidental(change),
         }
     }
@@ -299,7 +302,7 @@ impl Backend {
     pub fn reload_config(&mut self) -> Result<ReloadInfo, String> {
         match self {
             Backend::Local(l) => Ok(l.reload_config()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.reload_config(),
         }
     }
@@ -308,7 +311,7 @@ impl Backend {
     pub fn notices(&self) -> Vec<NoticeWire> {
         match self {
             Backend::Local(l) => l.notices(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.initial_state().map(|s| s.notices).unwrap_or_default(),
         }
     }
@@ -320,7 +323,7 @@ impl Backend {
         }
         match self {
             Backend::Local(l) => l.notice_ack(ids),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.notice_ack(ids),
         }
     }
@@ -329,7 +332,7 @@ impl Backend {
     pub fn db_path(&self) -> Option<std::path::PathBuf> {
         match self {
             Backend::Local(l) => Some(l.db_path().to_path_buf()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r
                 .initial_state()
                 .map(|s| std::path::PathBuf::from(s.cfg_path)),
@@ -339,7 +342,7 @@ impl Backend {
     pub fn set_sysproxy(&mut self, _on: bool) -> Result<ActionOutcome, String> {
         match self {
             Backend::Local(_) => Err("本地模式由界面直接处理系统代理".into()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r
                 .action(Action::SetSysproxy { on: _on })
                 .map(ActionOutcome::from),
@@ -349,7 +352,7 @@ impl Backend {
     pub fn set_tun(&mut self, _on: bool) -> Result<ActionOutcome, String> {
         match self {
             Backend::Local(_) => Err("本地模式由界面直接处理 TUN".into()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r
                 .action(Action::SetTun { on: _on })
                 .map(ActionOutcome::from),
@@ -359,7 +362,7 @@ impl Backend {
     pub fn set_autostart(&mut self, _on: bool) -> Result<(), String> {
         match self {
             Backend::Local(_) => Err("本地模式由界面直接处理开机启动".into()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.action(Action::SetAutostart { on: _on }).map(|_| ()),
         }
     }
@@ -367,7 +370,7 @@ impl Backend {
     pub fn stop_daemon(&mut self) -> Result<(), String> {
         match self {
             Backend::Local(_) => Err("后台服务模式不可用".into()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.action(Action::StopDaemon).map(|_| ()),
         }
     }
@@ -375,7 +378,7 @@ impl Backend {
     pub fn restart_daemon(&mut self) -> Result<(), String> {
         match self {
             Backend::Local(_) => Err("后台服务模式不可用".into()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.action(Action::RestartDaemon).map(|_| ()),
         }
     }
@@ -383,7 +386,7 @@ impl Backend {
     pub fn check_update(&mut self, _manual: bool) -> Result<(), String> {
         match self {
             Backend::Local(_) => Err("本地模式由界面直接检查更新".into()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r
                 .action(Action::CheckUpdate { manual: _manual })
                 .map(|_| ()),
@@ -393,7 +396,7 @@ impl Backend {
     pub fn download_update(&mut self) -> Result<(), String> {
         match self {
             Backend::Local(_) => Err("本地模式由界面直接下载更新".into()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.action(Action::DownloadUpdate).map(|_| ()),
         }
     }
@@ -401,11 +404,11 @@ impl Backend {
     pub fn install_update(&mut self) -> Result<(), String> {
         match self {
             Backend::Local(_) => Err("本地模式由界面直接安装更新".into()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.action(Action::InstallUpdate).map(|_| ()),
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use proxyone_protocol::Action;

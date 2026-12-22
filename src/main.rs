@@ -2,9 +2,12 @@
 
 //! 代理故障切换网关：混合 HTTP/SOCKS5 入口 + 多上游优先级故障切换 + egui GUI。
 //!
-//! 本文件只做 CLI 分发：Linux 后台常驻交给 `proxyone-daemon`，非 Linux 的无界面
-//! 模式与配置库 / 单实例锁来自 `proxyone-core`，桌面界面交给 `proxyone-gui`，
+//! 本文件只做 CLI 分发：后台常驻（Linux 与 Windows）交给 `proxyone-daemon`；
+//! 配置库 / 单实例锁来自 `proxyone-core`，桌面界面交给 `proxyone-gui`，
 //! `--export-config` / `--import-config` 的编排来自 `proxyone-client`。
+//!
+//! Windows：GUI 不再内嵌引擎，启动时确保每用户后台 daemon 在运行后走远程后端；
+//! `--headless` 是 `--daemon` 的别名；`--local-backend` 保留为紧急回退路径。
 
 use std::path::{Path, PathBuf};
 
@@ -82,7 +85,78 @@ fn main() -> proxyone_gui::eframe::Result<()> {
         proxyone_gui::run_gui_remote(backend, dark, minimized, exe_path, activation_listener)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let daemon_mode = args.iter().any(|a| a == "--daemon") || headless;
+        if daemon_mode {
+            // 迁移保护：旧版（v0.3-）GUI 持有机器级锁 `Global\proxyone` 且内嵌引擎；
+            // 它仍在运行时拒绝启动，避免新旧两个引擎抢监听端口。
+            let _legacy = match acquire_legacy_instance(updated) {
+                Some(guard) => guard,
+                None => {
+                    eprintln!(
+                        "[ERROR] 旧版本 proxyone 仍在运行（持有旧单实例锁），请先退出它再启动后台服务"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let _instance = match acquire_instance(updated) {
+                Some(guard) => guard,
+                None => {
+                    eprintln!("[ERROR] proxyone 后台服务已在运行（单实例锁被占用），本次启动退出");
+                    return Ok(());
+                }
+            };
+            let boot = open_config_store();
+            let code = proxyone_daemon::run(boot, false);
+            std::process::exit(code);
+        }
+
+        // 紧急回退：进程内引擎 + 界面（与 v0.3 行为一致，使用旧机器级锁）。
+        if args.iter().any(|a| a == "--local-backend") {
+            let _instance = match acquire_legacy_instance(updated) {
+                Some(guard) => guard,
+                None => {
+                    eprintln!("[ERROR] proxyone 已在运行（单实例锁被占用），本次启动退出");
+                    return Ok(());
+                }
+            };
+            let boot = open_config_store();
+            let dark = boot.config.general.theme != "light";
+            return proxyone_gui::run_gui_local(boot, dark, minimized);
+        }
+
+        // 桌面 GUI：独立单实例锁 + 激活通道；不打开配置库、不启动引擎。
+        let _gui_lock = match acquire_named("proxyone-gui", updated) {
+            Some(guard) => guard,
+            None => {
+                if !proxyone_gui::gui_activation::notify_existing() {
+                    eprintln!("[WARN] 已有 GUI 实例运行，但无法通过激活通道唤起窗口");
+                }
+                return Ok(());
+            }
+        };
+        let activation_listener = match proxyone_gui::gui_activation::bind() {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                eprintln!("[WARN] GUI 激活通道初始化失败: {e}");
+                None
+            }
+        };
+        if let Err(message) = ensure_daemon_running(updated) {
+            eprintln!("[WARN] {message}");
+        }
+        let exe_path =
+            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("proxyone.exe"));
+        let backend = proxyone_client::Backend::remote();
+        let dark = backend
+            .initial_state()
+            .map(|s| s.config.general.theme != "light")
+            .unwrap_or(true);
+        proxyone_gui::run_gui_remote(backend, dark, minimized, exe_path, activation_listener)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _instance = match acquire_instance(updated) {
             Some(guard) => guard,
@@ -99,6 +173,36 @@ fn main() -> proxyone_gui::eframe::Result<()> {
         let dark = boot.config.general.theme != "light";
         proxyone_gui::run_gui_local(boot, dark, minimized)
     }
+}
+
+/// Windows：确保每用户后台 daemon 在运行——没在监听就拉起，最多等 5 秒就绪。
+/// 失败只返回说明（界面会以断线页展示，用户可手动「启动后台服务」）。
+#[cfg(windows)]
+fn ensure_daemon_running(updated: bool) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    if proxyone_client::daemon_is_listening() {
+        return Ok(());
+    }
+    let extra: &[&str] = if updated { &["--updated"] } else { &[] };
+    proxyone_core::platform::daemon_launch::spawn_daemon(extra).map_err(|e| {
+        format!(
+            "启动后台服务失败（{}）: {e}",
+            proxyone_core::platform::daemon_launch::daemon_command_line()
+        )
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if proxyone_client::daemon_is_listening() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if proxyone_core::platform::instance::acquire_legacy_global("proxyone").is_none() {
+        return Err(
+            "旧版本 proxyone 仍在运行（持有旧单实例锁），后台服务未启动；请先退出旧版本".into(),
+        );
+    }
+    Err("后台服务在 5 秒内未就绪，界面将以离线模式打开；可稍后点击「启动后台服务」重试".into())
 }
 
 /// 打开配置库（必要时从 `config.toml` 迁移）；失败时打印原因并以退出码 1 结束。
@@ -211,9 +315,10 @@ fn print_import_report(from: &Path, report: &proxyone_client::ImportReport) {
     } else if report.restarted {
         console::print_line("生效方式：引擎已按新配置重启");
     } else if report.background_running {
-        console::print_line(
-            "生效方式：后台进程正在运行并持有旧配置，重启后才生效（systemctl --user restart proxyone.service）",
-        );
+        console::print_line(&format!(
+            "生效方式：后台进程正在运行并持有旧配置，重启后才生效（{}）",
+            proxyone_core::platform::daemon_launch::SERVICE_HINT
+        ));
     } else {
         console::print_line("生效方式：引擎当前未在运行，下次启动时按新配置运行");
     }
@@ -229,6 +334,23 @@ fn print_import_report(from: &Path, report: &proxyone_client::ImportReport) {
 /// 获取单实例锁；`patient` 为 true 时旧进程尚未退出就轮询等待（更新交接）。
 fn acquire_instance(patient: bool) -> Option<proxyone_core::platform::instance::InstanceGuard> {
     acquire_named("proxyone", patient)
+}
+
+/// 获取旧版（v0.3-）机器级单实例锁 `Global\proxyone`（仅 Windows）。
+#[cfg(windows)]
+fn acquire_legacy_instance(
+    patient: bool,
+) -> Option<proxyone_core::platform::instance::InstanceGuard> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        match proxyone_core::platform::instance::acquire_legacy_global("proxyone") {
+            Some(guard) => return Some(guard),
+            None if patient && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            None => return None,
+        }
+    }
 }
 
 fn acquire_named(

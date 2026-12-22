@@ -14,6 +14,7 @@ import {
   connectionLost,
   engineActionForState,
   hasCapability,
+  isSupportedPlatform,
   initialPanelState,
   isTunEnabled,
   logLevelText,
@@ -552,5 +553,14 @@ describe('自定义控制通道地址切换', () => {
       capabilities: ['state', 'logs', 'action', 'start_service'],
     });
     expect(hasCapability(oldState.hello, 'custom_endpoint')).toBe(false);
+  });
+});
+
+describe('平台支持判定', () => {
+  it('Linux 与 Windows 受支持，其余平台显示不支持', () => {
+    expect(isSupportedPlatform('linux')).toBe(true);
+    expect(isSupportedPlatform('win')).toBe(true);
+    expect(isSupportedPlatform('mac')).toBe(false);
+    expect(isSupportedPlatform('android')).toBe(false);
   });
 });
