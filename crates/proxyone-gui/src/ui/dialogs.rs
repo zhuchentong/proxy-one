@@ -6,8 +6,8 @@
 use eframe::egui;
 
 use super::theme::{
-    DIALOG_MD, DIALOG_SM, MODAL_PADDING, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SZ_CAPTION,
-    SZ_SMALL, Tone, palette,
+    DIALOG_MD, DIALOG_SM, MODAL_PADDING, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SZ_SMALL, Tone,
+    palette,
 };
 use super::widgets::{ButtonVariant, modal_frame, styled_button, styled_button_sm};
 use super::{App, ClosePrompt, ConfirmAction, renumber_priorities};
@@ -204,86 +204,64 @@ impl App {
         }
     }
 
-    /// 配置解析失败后的覆盖确认：先备份，再写盘。
-    pub(crate) fn overwrite_window(&mut self, ctx: &egui::Context) {
-        if !self.confirm_overwrite {
+    /// 后台留着待展示的提示（配置迁移的结果、降级期间旧文件被改过等）。
+    /// 看过并确认后才从后台清除，所以有提示时每次打开界面都会出现。
+    pub(crate) fn notices_window(&mut self, ctx: &egui::Context) {
+        if self.notices.is_empty() {
             return;
         }
         let dark = self.dark;
-        let p = palette(dark);
-        let mut proceed = false;
-        let mut cancel = false;
-        let backup = self
-            .parse_backup
-            .clone()
-            .unwrap_or_else(|| proxyone_core::config::backup_path(&self.cfg_path));
-        let is_parse = self
-            .parse_error
-            .as_ref()
-            .is_some_and(|e| e.kind == proxyone_core::config::LoadErrorKind::Parse);
+        let mut ack = false;
         let dismissed = show_modal(
             ctx,
-            "overwrite-modal",
+            "notices-modal",
             dark,
             DIALOG_MD,
             DismissPolicy::ExplicitOnly,
             |ui, just_opened| {
-                ui.label(egui::RichText::new("配置无法加载").size(SZ_SMALL).strong());
+                ui.label(egui::RichText::new("配置提示").size(SZ_SMALL).strong());
                 ui.add_space(SPACE_SM);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            self.parse_error
-                                .as_ref()
-                                .map(|e| e.message.clone())
-                                .unwrap_or_else(|| "配置读取失败".into()),
-                        )
-                        .size(SZ_SMALL)
-                        .color(p.danger),
-                    )
-                    .wrap(),
-                );
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for n in &self.notices {
+                            ui.label(egui::RichText::new(format!("• {}", n.text)).size(SZ_SMALL));
+                        }
+                    });
                 ui.add_space(SPACE_MD);
-                ui.label(
-                    egui::RichText::new(if is_parse {
-                        "保存将覆盖原文件；覆盖前会先创建备份。"
-                    } else {
-                        "保存将覆盖原文件；当前错误类型不生成备份。"
-                    })
-                    .size(SZ_SMALL),
-                );
-                if is_parse {
-                    ui.add_space(SPACE_XS);
-                    ui.label(
-                        egui::RichText::new(format!("备份路径：{}", backup.display()))
-                            .size(SZ_CAPTION)
-                            .color(p.text_muted),
-                    );
-                }
-                let confirm_label = if is_parse {
-                    "备份并覆盖"
-                } else {
-                    "覆盖并保存"
-                };
-                let (c, ok) = modal_actions(
-                    ui,
-                    dark,
-                    "取消",
-                    confirm_label,
-                    ButtonVariant::Primary,
-                    just_opened,
-                );
-                cancel = c;
-                proceed = ok;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let resp = styled_button_sm(ui, "知道了", ButtonVariant::Primary, dark);
+                    if just_opened {
+                        resp.request_focus();
+                    }
+                    if resp.clicked() {
+                        ack = true;
+                    }
+                });
             },
         );
-        if cancel || dismissed {
-            close_modal_focus(ctx, "overwrite-modal");
-            self.confirm_overwrite = false;
-        } else if proceed {
-            close_modal_focus(ctx, "overwrite-modal");
-            self.confirm_overwrite = true;
-            self.save_and_apply();
+        if dismissed {
+            close_modal_focus(ctx, "notices-modal");
+            return;
+        }
+        if ack {
+            let ids: Vec<i64> = self.notices.iter().map(|n| n.id).collect();
+            match self.engine.notice_ack(&ids) {
+                Ok(()) => {
+                    close_modal_focus(ctx, "notices-modal");
+                    self.notices.clear();
+                    self.notify((
+                        "已确认全部提示".into(),
+                        palette(self.dark).tone(Tone::Success).fg,
+                    ));
+                }
+                Err(e) => {
+                    self.notify((
+                        format!("确认提示失败: {e}"),
+                        palette(self.dark).tone(Tone::Danger).fg,
+                    ));
+                }
+            }
         }
     }
 
@@ -308,7 +286,7 @@ impl App {
                 ui.add_space(SPACE_SM);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("后台配置已被外部修改或保存基线已过期：{msg}"))
+                        egui::RichText::new(format!("保存基线已过期：{msg}"))
                             .size(SZ_SMALL)
                             .color(p.warning),
                     )
@@ -400,11 +378,9 @@ impl App {
         if replace_draft {
             self.cfg = info.config;
             self.dirty = false;
-            self.confirm_overwrite = false;
             self.apply_wait = None;
         }
         self.config_revision = info.revision;
-        self.parse_error = info.parse_error;
         self.load_warnings = info.warnings;
         if !self.load_warnings.is_empty() {
             self.show_warnings = true;
@@ -759,8 +735,6 @@ impl App {
                 } else {
                     self.hide_window(ctx);
                 }
-            } else if self.confirm_overwrite {
-                self.close_prompt = ClosePrompt::None;
             }
         }
     }

@@ -68,6 +68,8 @@ pub mod tun_auth;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod tun_env;
 
+/// 命令行输出（Windows 发布版需要先附着父进程的控制台）。
+pub mod console;
 pub mod desktop;
 // 目录约定已下沉到 `proxyone_types::paths`；这里保留 `platform::dirs` 别名，
 // 后台/系统侧模块（autostart/sysproxy/instance/config）沿用原路径。

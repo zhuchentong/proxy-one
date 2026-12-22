@@ -1,6 +1,6 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-//! 本地 IPC 协议：daemon <-> 桌面 GUI 的 JSON Lines 消息与可序列化 DTO。
+//! 本地 IPC 协议：daemon <-> 客户端的 JSON Lines 消息与可序列化 DTO。
 //!
 //! 传输约定（Unix domain socket）见 `daemon::server` 与 `client::remote`：
 //! - 每条消息一行 JSON；
@@ -9,14 +9,32 @@
 //! - 引擎 [`Snapshot`] 中的日志不进入 1Hz `State`，日志由 `GetLogs` /
 //!   `LogDelta` / `LogReset` 单独同步，避免重复和大包。
 //! - 时间线中的 `Instant` 不跨进程，转换为相对毫秒（`age_ms`）。
+//!
+//! 配置的来源是 SQLite 数据库（`proxyone-store`），后台服务是唯一写入者：
+//! 客户端不读文件，所有修改都经这里的请求提交；协议里不再有
+//! 「解析失败」「覆盖确认」「备份」这类只对文本配置才有意义的字段。
+//!
+//! ## 版本 2 的变化
+//!
+//! - 去掉 `SaveConfig.confirm_overwrite`、`StateResponse.parse_error`、
+//!   `ConfigChanged.parse_error`、`Reloaded.parse_error`、`SaveOutcomeWire.backup`；
+//! - `SaveOutcomeWire` 增加 `applied_live`（只改了规则且引擎在运行 → 没有重启）；
+//! - `StateResponse` 增加 `notices`（迁移等一次性提示，经 `NoticeAck` 确认后清除）；
+//! - 新增规则行级请求：`GetRules`、`RuleLookup`、`RuleAdd`、`RuleUpdate`、
+//!   `RuleDelete`、`RuleMove`、`RuleSetEnabled`；
+//! - 新增 `ImportConfig`（供 `--import-config` 在后台运行时使用）；
+//! - `ReloadConfig` 的含义改为「取后台当前配置」（不再读磁盘）。
 
 use serde::{Deserialize, Serialize};
 
-use proxyone_types::config::{Config, LoadError};
+use proxyone_types::config::{Config, RouteAction, RouteRule};
 use proxyone_types::engine::{CellKind, Snapshot};
 
 /// 当前 IPC 协议版本；不兼容版本写入类请求会被拒绝。
-pub const PROTO_VERSION: u32 = 1;
+///
+/// 2：配置改存 SQLite（见模块文档）。1 → 2 是不兼容变更：新客户端连到旧后台服务
+/// 会得到明确的版本不匹配，而不是在缺失的字段上出错。
+pub const PROTO_VERSION: u32 = 2;
 
 // ---------- 客户端 -> 服务端 ----------
 
@@ -42,15 +60,68 @@ pub enum ClientMessage {
     Subscribe {
         id: u64,
     },
+    /// 整份保存（桌面端「保存并应用」）：后台在一个事务里落盘。
     SaveConfig {
         id: u64,
         base_revision: u64,
         config: Config,
-        confirm_overwrite: bool,
         restart_if_running: bool,
     },
+    /// 取后台当前配置（不再读磁盘；从文件载入用 `--import-config`）。
     ReloadConfig {
         id: u64,
+    },
+    /// 取有序规则表。
+    GetRules {
+        id: u64,
+    },
+    /// 查询某个域名命中哪条规则、引擎运行时会走哪条线路。
+    RuleLookup {
+        id: u64,
+        host: String,
+        port: Option<u16>,
+    },
+    /// 新增规则；`position` 为 `None` 时放在最前（first-match 语义下最优先）。
+    RuleAdd {
+        id: u64,
+        base_revision: u64,
+        position: Option<usize>,
+        rule: RouteRule,
+    },
+    RuleUpdate {
+        id: u64,
+        base_revision: u64,
+        index: usize,
+        rule: RouteRule,
+    },
+    RuleDelete {
+        id: u64,
+        base_revision: u64,
+        index: usize,
+    },
+    /// 移动规则；`to` 按移除之后的序号计，越界时截到两端。
+    RuleMove {
+        id: u64,
+        base_revision: u64,
+        from: usize,
+        to: usize,
+    },
+    RuleSetEnabled {
+        id: u64,
+        base_revision: u64,
+        index: usize,
+        on: bool,
+    },
+    /// 从 TOML 文件导入配置（`--import-config` 在后台运行时经它执行，
+    /// 排在后台唯一的写入线程里）。路径必须是绝对路径。
+    ImportConfig {
+        id: u64,
+        path: String,
+    },
+    /// 确认已看过的提示，后台据此清除。
+    NoticeAck {
+        id: u64,
+        ids: Vec<i64>,
     },
     Action {
         id: u64,
@@ -71,6 +142,15 @@ impl ClientMessage {
             | ClientMessage::Subscribe { id }
             | ClientMessage::SaveConfig { id, .. }
             | ClientMessage::ReloadConfig { id }
+            | ClientMessage::GetRules { id }
+            | ClientMessage::RuleLookup { id, .. }
+            | ClientMessage::RuleAdd { id, .. }
+            | ClientMessage::RuleUpdate { id, .. }
+            | ClientMessage::RuleDelete { id, .. }
+            | ClientMessage::RuleMove { id, .. }
+            | ClientMessage::RuleSetEnabled { id, .. }
+            | ClientMessage::ImportConfig { id, .. }
+            | ClientMessage::NoticeAck { id, .. }
             | ClientMessage::Action { id, .. }
             | ClientMessage::Ping { id } => *id,
         }
@@ -141,7 +221,33 @@ pub enum ServerMessage {
         config_revision: u64,
         config: Config,
         warnings: Vec<String>,
-        parse_error: Option<LoadError>,
+    },
+    Rules {
+        id: u64,
+        rules: Vec<RouteRule>,
+        revision: u64,
+    },
+    /// 规则行级操作（增、删、改、移动、启停）的结果：操作后的整张规则表。
+    RuleChanged {
+        id: u64,
+        rules: Vec<RouteRule>,
+        outcome: SaveOutcomeWire,
+    },
+    RuleLookupResult {
+        id: u64,
+        result: RuleLookupWire,
+    },
+    /// `ImportConfig` 的结果；`warnings` 是导入时的规范化告警，
+    /// `backup` 是导入前留下的配置库一致性备份的路径。
+    Imported {
+        id: u64,
+        outcome: SaveOutcomeWire,
+        warnings: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup: Option<String>,
+    },
+    NoticesAcked {
+        id: u64,
     },
     ActionDone {
         id: u64,
@@ -172,7 +278,6 @@ pub enum ServerMessage {
         config: Config,
         cfg_path: String,
         warnings: Vec<String>,
-        parse_error: Option<LoadError>,
     },
     Toast {
         tone: ToastTone,
@@ -191,11 +296,33 @@ pub enum ServerMessage {
 pub struct StateResponse {
     pub runtime_view: RuntimeView,
     pub config: Config,
+    /// 配置数据库的路径（`config.db`）。
     pub cfg_path: String,
+    /// 最近一次加载（迁移或导入）时的规范化告警。
     pub warnings: Vec<String>,
-    pub parse_error: Option<LoadError>,
     pub config_revision: u64,
     pub log_epoch: u64,
+    /// 待用户确认的一次性提示（配置迁移、降级期间的修改等）。
+    pub notices: Vec<NoticeWire>,
+}
+
+/// 一次性提示；界面展示后用 `NoticeAck` 确认，后台据此清除。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeWire {
+    pub id: i64,
+    pub text: String,
+}
+
+/// `RuleLookup` 的结果：某个域名现在会怎么走。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleLookupWire {
+    /// 命中的规则在规则表里的序号；没有规则命中时为 `None`。
+    pub rule: Option<usize>,
+    /// 引擎运行时会走的线路。没有规则命中时：排除名单命中或没有上游 → `direct`，
+    /// 否则 `proxy`（上游优先级链）。
+    pub action: RouteAction,
+    /// 引擎是否在运行；没在运行时 `action` 只是「启动后会这么走」。
+    pub engine_running: bool,
 }
 
 /// GUI 缓存的服务端运行视图（不含日志与时间线）。
@@ -219,8 +346,10 @@ pub struct RuntimeView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveOutcomeWire {
-    pub backup: Option<String>,
+    /// 这次保存重启了引擎（现有连接已断开）。
     pub restarted: bool,
+    /// 这次保存没有重启：只改了规则，并且引擎在运行，规则已即时生效。
+    pub applied_live: bool,
     pub revision: u64,
 }
 
@@ -287,7 +416,6 @@ pub struct ProtocolError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    NeedsConfirm,
     Conflict,
     VersionMismatch,
     InvalidConfig,
@@ -416,24 +544,174 @@ mod tests {
             id: 1,
             base_revision: 3,
             config: Config::default(),
-            confirm_overwrite: false,
             restart_if_running: true,
         };
         let line = serde_json::to_string(&req).unwrap();
+        assert!(
+            !line.contains("confirm_overwrite"),
+            "文本配置时代的字段已去掉"
+        );
         let back: ClientMessage = serde_json::from_str(&line).unwrap();
         match back {
             ClientMessage::SaveConfig {
                 base_revision,
-                confirm_overwrite,
                 restart_if_running,
                 ..
             } => {
                 assert_eq!(base_revision, 3);
-                assert!(!confirm_overwrite);
                 assert!(restart_if_running);
             }
             _ => panic!("unexpected variant"),
         }
+    }
+
+    #[test]
+    fn rule_requests_roundtrip_with_snake_case_fields() {
+        let req = ClientMessage::RuleAdd {
+            id: 9,
+            base_revision: 4,
+            position: None,
+            rule: RouteRule {
+                host: "example.com".into(),
+                action: RouteAction::Direct,
+                ..RouteRule::default()
+            },
+        };
+        let line = serde_json::to_string(&req).unwrap();
+        assert!(line.contains(r#""type":"rule_add""#), "{line}");
+        assert!(line.contains(r#""base_revision":4"#), "{line}");
+        assert!(line.contains(r#""position":null"#), "{line}");
+        let back: ClientMessage = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.id(), 9);
+        assert!(matches!(back, ClientMessage::RuleAdd { .. }));
+
+        for req in [
+            ClientMessage::RuleUpdate {
+                id: 1,
+                base_revision: 4,
+                index: 2,
+                rule: RouteRule::default(),
+            },
+            ClientMessage::RuleDelete {
+                id: 1,
+                base_revision: 4,
+                index: 2,
+            },
+            ClientMessage::RuleMove {
+                id: 1,
+                base_revision: 4,
+                from: 0,
+                to: 3,
+            },
+            ClientMessage::RuleSetEnabled {
+                id: 1,
+                base_revision: 4,
+                index: 2,
+                on: false,
+            },
+            ClientMessage::GetRules { id: 1 },
+            ClientMessage::RuleLookup {
+                id: 1,
+                host: "example.com".into(),
+                port: Some(443),
+            },
+            ClientMessage::ImportConfig {
+                id: 1,
+                path: "/tmp/x.toml".into(),
+            },
+            ClientMessage::NoticeAck {
+                id: 1,
+                ids: vec![3, 5],
+            },
+        ] {
+            let line = serde_json::to_string(&req).unwrap();
+            let back: ClientMessage = serde_json::from_str(&line).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), line);
+        }
+    }
+
+    /// 停止态的最小快照（`Snapshot` 没有实现 `Default`）。
+    fn stopped_snapshot() -> Snapshot {
+        use proxyone_types::engine::Phase;
+        Snapshot {
+            phase: Phase::Stopped,
+            listen: String::new(),
+            error: None,
+            upstreams: Vec::new(),
+            active: None,
+            logs: Vec::new(),
+            pool: Default::default(),
+            rules: Vec::new(),
+        }
+    }
+
+    /// 消息类型没有派生 `PartialEq`（wire DTO 只需要序列化），用「再序列化」比较往返。
+    fn reserialized<T: Serialize>(msg: &T) -> String {
+        serde_json::to_string(msg).unwrap()
+    }
+
+    #[test]
+    fn responses_roundtrip_without_text_config_fields() {
+        let state = ServerMessage::State {
+            id: 1,
+            state: StateResponse {
+                runtime_view: RuntimeView {
+                    proto_version: PROTO_VERSION,
+                    daemon_version: "0.3.0".into(),
+                    daemon_instance: 7,
+                    config_revision: 2,
+                    log_epoch: 0,
+                    snapshot: stopped_snapshot(),
+                    sysproxy_on: false,
+                    sysproxy_active: false,
+                    tun_cap: false,
+                    tun_cap_disk: false,
+                    autostart: false,
+                    update: UpdateStatusWire::default(),
+                },
+                config: Config::default(),
+                cfg_path: "/home/u/.config/proxyone/config.db".into(),
+                warnings: Vec::new(),
+                config_revision: 2,
+                log_epoch: 0,
+                notices: vec![NoticeWire {
+                    id: 1,
+                    text: "已从 config.toml 导入配置".into(),
+                }],
+            },
+        };
+        let line = serde_json::to_string(&state).unwrap();
+        for gone in ["parse_error", "confirm_overwrite", "\"backup\""] {
+            assert!(!line.contains(gone), "{gone} 不应再出现: {line}");
+        }
+        let back: ServerMessage = serde_json::from_str(&line).unwrap();
+        assert_eq!(reserialized(&back), line);
+
+        let lookup = ServerMessage::RuleLookupResult {
+            id: 3,
+            result: RuleLookupWire {
+                rule: Some(1),
+                action: RouteAction::Cf,
+                engine_running: true,
+            },
+        };
+        let lookup_line = reserialized(&lookup);
+        let back: ServerMessage = serde_json::from_str(&lookup_line).unwrap();
+        assert_eq!(reserialized(&back), lookup_line);
+
+        let changed = ServerMessage::RuleChanged {
+            id: 4,
+            rules: Vec::new(),
+            outcome: SaveOutcomeWire {
+                restarted: false,
+                applied_live: true,
+                revision: 5,
+            },
+        };
+        let line = reserialized(&changed);
+        assert!(line.contains(r#""applied_live":true"#), "{line}");
+        let back: ServerMessage = serde_json::from_str(&line).unwrap();
+        assert_eq!(reserialized(&back), line);
     }
 
     #[test]

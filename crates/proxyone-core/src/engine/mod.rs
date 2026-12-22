@@ -17,6 +17,7 @@ mod health;
 mod http;
 mod rates;
 mod router;
+mod rules;
 mod ruletest;
 mod server;
 mod socks5;
@@ -31,6 +32,7 @@ mod url;
 
 pub use cf::HostStatus;
 pub use handle::EngineHandle;
+pub use router::{RoutePlan, plan_route};
 pub use state::{
     CellKind, CheckSample, HealthStatus, LogEntry, LogLevel, Phase, Snapshot, TimelineCell,
     UpstreamState,

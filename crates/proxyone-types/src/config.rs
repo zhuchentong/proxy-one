@@ -38,7 +38,12 @@ pub struct General {
     pub sysproxy: bool,
     /// 排除名单：命中的目标直连、不经上游。匹配语义见
     /// `engine::router::is_bypassed`（域名后缀 / `*.子域` / `前缀*` / IP 字面量）。
-    #[serde(default = "d_bypass", skip_serializing_if = "Vec::is_empty")]
+    ///
+    /// 没写这个键就是空名单。空名单序列化时整个省略，所以缺省值必须是空的：否则后台发给
+    /// 桌面端/命令行的配置原样送回来时会凭空多出旧版默认名单，入库后还会在下次启动时被
+    /// 迁移成置顶直连规则。旧版默认名单只出现在全新安装的默认配置里（[`General::default`]）；
+    /// 0.2.x 的 `config.toml` 升级迁移时没写这个键也按那份名单补（`proxyone_core::store::parse_toml`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bypass_hosts: Vec<String>,
     /// 是否已经提示过「关闭窗口后驻留托盘」；勾选「不再提示」后置为 true。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -735,10 +740,28 @@ mod tests {
     }
 
     #[test]
-    fn bypass_hosts_default_when_key_missing() {
+    fn bypass_hosts_absent_means_empty_so_sending_a_config_back_is_lossless() {
         let parsed: Config = toml::from_str("[general]\nlisten = \"127.0.0.1:1\"\n").unwrap();
+        assert!(parsed.general.bypass_hosts.is_empty());
+
+        // 后台发出去的配置里空名单被省略；原样送回来（TOML 或 IPC 的 JSON）不能多出东西
+        let mut sent = General::default();
+        sent.bypass_hosts.clear();
+        let toml_text = toml::to_string(&sent).unwrap();
+        assert!(!toml_text.contains("bypass_hosts"));
+        let back: General = toml::from_str(&toml_text).unwrap();
+        assert_eq!(back, sent);
+        let json_text = serde_json::to_string(&sent).unwrap();
+        assert!(!json_text.contains("bypass_hosts"));
+        let back: General = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(back, sent);
+    }
+
+    #[test]
+    fn fresh_default_config_still_carries_the_legacy_bypass_list() {
+        // 全新安装：旧版默认名单照旧出现在默认配置里，随后被迁移成置顶直连规则
         assert_eq!(
-            parsed.general.bypass_hosts,
+            General::default().bypass_hosts,
             ["localhost", "127.*", "::1", "192.168.*"]
         );
     }

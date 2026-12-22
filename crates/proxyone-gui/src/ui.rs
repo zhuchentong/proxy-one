@@ -72,8 +72,6 @@ pub(crate) enum ConfirmAction {
 
 /// 保存并应用后的等待状态：等引擎真正 Running 或 BindFailed 再给最终结果。
 pub(crate) struct ApplyWait {
-    /// 原配置备份提示（如有），随最终结果一起展示。
-    pub(crate) backup_note: String,
     /// 开始重启的时刻，用于超时兜底。
     pub(crate) started: std::time::Instant,
 }
@@ -255,12 +253,10 @@ pub struct App {
     pub(crate) cfg: config::Config,
     /// 最近一次成功落盘的配置：主题/系统代理等即时保存只改这一份的指定字段。
     pub(crate) persisted_cfg: config::Config,
+    /// 配置数据库的位置（「打开配置所在目录」用）。
     pub(crate) cfg_path: std::path::PathBuf,
-    pub(crate) parse_error: Option<config::LoadError>,
-    /// 解析失败时是否已经确认覆盖；保存成功后清空。
-    pub(crate) confirm_overwrite: bool,
-    /// 本次启动已生成的配置备份路径（避免重复备份）。
-    pub(crate) parse_backup: Option<std::path::PathBuf>,
+    /// 后台留着待展示的提示（配置迁移结果等），看过确认后才清除。
+    pub(crate) notices: Vec<proxyone_protocol::NoticeWire>,
     pub(crate) dark: bool,
     pub(crate) show_add: bool,
     /// 当前页面：由侧边导航栏切换
@@ -360,8 +356,8 @@ impl App {
         cfg: config::Config,
         persisted_cfg: config::Config,
         cfg_path: std::path::PathBuf,
-        parse_error: Option<config::LoadError>,
         warnings: Vec<String>,
+        notices: Vec<proxyone_protocol::NoticeWire>,
         dark: bool,
         backend_online: bool,
         config_revision: u64,
@@ -378,9 +374,7 @@ impl App {
             cfg,
             persisted_cfg,
             cfg_path,
-            parse_error,
-            confirm_overwrite: false,
-            parse_backup: None,
+            notices,
             dark,
             show_add: false,
             page: Page::Main,
@@ -443,29 +437,28 @@ impl App {
     }
 
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    pub fn new(loaded: config::LoadedConfig) -> Self {
-        let dark = loaded.config.general.theme != "light";
-        let warnings = loaded.warnings.clone();
-        let persisted_cfg = loaded.config.clone();
-        let engine = EngineHandle::new(&loaded.config);
-        let backend = Backend::local(
-            engine,
-            loaded.path.clone(),
-            persisted_cfg.clone(),
-            loaded.parse_error.clone(),
-        );
+    pub fn new(boot: proxyone_core::store::Boot) -> Self {
+        let dark = boot.config.general.theme != "light";
+        let warnings = boot.warnings.clone();
+        let persisted_cfg = boot.config.clone();
+        let cfg = boot.config.clone();
+        let cfg_path = boot.db_path.clone();
+        let revision = boot.revision;
+        let engine = EngineHandle::new(&boot.config);
+        let backend = Backend::local(engine, boot);
+        let notices = backend.notices();
         let exe_path =
             std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("proxyone"));
         let mut app = Self::base(
             backend,
-            loaded.config,
+            cfg,
             persisted_cfg,
-            loaded.path,
-            loaded.parse_error,
+            cfg_path,
             warnings.clone(),
+            notices,
             dark,
             true,
-            0,
+            revision,
             exe_path,
         );
         // 上次异常退出可能留下指向自己的系统代理：先恢复，再由同步逻辑按意图重开
@@ -520,36 +513,27 @@ impl App {
     pub fn new_remote(backend: Backend, _minimized: bool, exe_path: std::path::PathBuf) -> Self {
         let initial = backend.initial_state();
         let summary = backend.runtime_summary();
-        let (cfg, cfg_path, parse_error, warnings, revision) = match &initial {
+        let (cfg, cfg_path, warnings, revision, notices) = match &initial {
             Some(st) => (
                 st.config.clone(),
                 std::path::PathBuf::from(&st.cfg_path),
-                st.parse_error.clone(),
                 st.warnings.clone(),
                 st.config_revision,
+                st.notices.clone(),
             ),
             None => (
                 config::Config::default(),
-                config::default_config_path(),
-                None,
+                config::default_config_path().with_file_name(proxyone_core::store::DB_FILE),
                 Vec::new(),
                 0,
+                Vec::new(),
             ),
         };
         let dark = cfg.general.theme != "light";
         let persisted = cfg.clone();
         let online = backend.connected();
         let mut app = Self::base(
-            backend,
-            cfg,
-            persisted,
-            cfg_path,
-            parse_error,
-            warnings,
-            dark,
-            online,
-            revision,
-            exe_path,
+            backend, cfg, persisted, cfg_path, warnings, notices, dark, online, revision, exe_path,
         );
         app.version_error = app.engine.version_mismatch();
         if let Some(st) = initial {
@@ -603,7 +587,7 @@ impl App {
         self.version_error = self.engine.version_mismatch();
         self.config_revision = st.config_revision;
         self.cfg_path = std::path::PathBuf::from(&st.cfg_path);
-        self.parse_error = st.parse_error.clone();
+        self.notices = st.notices.clone();
         self.load_warnings = st.warnings.clone();
         if !st.warnings.is_empty() {
             self.show_warnings = true;
@@ -687,14 +671,12 @@ impl App {
                     config,
                     cfg_path,
                     warnings,
-                    parse_error,
                 } => {
                     let old = self.persisted_cfg.clone();
                     let conflict = merge_config(&mut self.cfg, &old, &config);
                     self.persisted_cfg = config;
                     self.config_revision = revision;
                     self.cfg_path = std::path::PathBuf::from(cfg_path);
-                    self.parse_error = parse_error.clone();
                     self.load_warnings = warnings.clone();
                     if !warnings.is_empty() {
                         self.show_warnings = true;
@@ -708,12 +690,6 @@ impl App {
                         self.notify((
                             "后台配置已变化，已保留你的未保存修改".into(),
                             palette(self.dark).tone(theme::Tone::Warning).fg,
-                        ));
-                    }
-                    if let Some(pe) = &parse_error {
-                        self.notify((
-                            format!("后台配置加载失败：{}", pe.message),
-                            palette(self.dark).tone(theme::Tone::Danger).fg,
                         ));
                     }
                     let new_dark = self.cfg.general.theme != "light";
@@ -827,9 +803,9 @@ impl App {
         self.cfg.cf_pool != self.persisted_cfg.cf_pool
     }
 
-    /// 保存配置；引擎运行中则重启以应用新配置。返回是否成功落盘。
+    /// 保存配置；引擎运行中则应用新配置（必要时重启）。返回是否成功落盘。
     pub(crate) fn save_and_apply(&mut self) -> bool {
-        if !self.dirty && self.parse_error.is_none() {
+        if !self.dirty {
             return true;
         }
         // 前置防线：监听地址无效直接中止（引擎 bind 失败另有 ApplyWait 报错兜底）
@@ -842,32 +818,30 @@ impl App {
         }
         match self.save_config_inner(true) {
             Ok(outcome) => {
-                let backup_note = outcome
-                    .backup
-                    .as_ref()
-                    .map(|path| format!("（原文件备份到 {}）", path.display()))
-                    .unwrap_or_default();
-                if outcome.restarted {
+                if outcome.applied_live {
+                    self.notify((
+                        "已保存，新的转发规则已即时生效".into(),
+                        palette(self.dark).tone(theme::Tone::Success).fg,
+                    ));
+                } else if outcome.restarted {
                     self.apply_wait = Some(ApplyWait {
-                        backup_note: backup_note.clone(),
                         started: std::time::Instant::now(),
                     });
                     self.notify((
-                        format!("已保存，正在重启引擎{backup_note}"),
+                        "已保存，正在重启引擎".into(),
                         palette(self.dark).tone(theme::Tone::Accent).fg,
                     ));
                 } else {
                     self.notify((
-                        format!("已保存 config.toml{backup_note}"),
+                        "已保存配置".into(),
                         palette(self.dark).tone(theme::Tone::Success).fg,
                     ));
                 }
                 true
             }
-            Err(SaveError::NeedsConfirm) => false,
             Err(SaveError::Conflict(_)) => {
                 self.notify((
-                    "保存冲突：配置已在后台或外部修改，请选择重新加载或覆盖保存".into(),
+                    "保存冲突：配置已被其他操作修改，请选择重新加载或覆盖保存".into(),
                     palette(self.dark).tone(theme::Tone::Warning).fg,
                 ));
                 false
@@ -891,21 +865,19 @@ impl App {
     }
 
     /// 只写配置、不重启引擎；用于关闭/退出前的「保存」。
-    /// 返回 true 表示已成功落盘；需要覆盖确认或失败时返回 false。
+    /// 返回 true 表示已成功落盘；冲突或失败时返回 false。
     pub(crate) fn save_config(&mut self) -> bool {
         match self.save_config_inner(false) {
-            Ok(outcome) => {
-                let mut msg = "已保存 config.toml".to_string();
-                if let Some(path) = outcome.backup {
-                    msg.push_str(&format!("（原文件备份到 {}）", path.display()));
-                }
-                self.notify((msg, palette(self.dark).tone(theme::Tone::Success).fg));
+            Ok(_) => {
+                self.notify((
+                    "已保存配置".into(),
+                    palette(self.dark).tone(theme::Tone::Success).fg,
+                ));
                 true
             }
-            Err(SaveError::NeedsConfirm) => false,
             Err(SaveError::Conflict(_)) => {
                 self.notify((
-                    "保存冲突：配置已在后台或外部修改".into(),
+                    "保存冲突：配置已被其他操作修改".into(),
                     palette(self.dark).tone(theme::Tone::Warning).fg,
                 ));
                 false
@@ -932,22 +904,12 @@ impl App {
         if let Some(msg) = self.version_error.clone() {
             return Err(SaveError::VersionMismatch(msg));
         }
-        match self
-            .engine
-            .save_config(&self.cfg, self.confirm_overwrite, restart_if_running)
-        {
+        match self.engine.save_config(&self.cfg, restart_if_running) {
             Ok(outcome) => {
                 self.persisted_cfg = self.cfg.clone();
                 self.dirty = false;
-                self.parse_error = None;
-                self.confirm_overwrite = false;
-                self.parse_backup = None;
                 self.config_revision = outcome.revision;
                 Ok(outcome)
-            }
-            Err(SaveError::NeedsConfirm) => {
-                self.confirm_overwrite = true;
-                Err(SaveError::NeedsConfirm)
             }
             Err(SaveError::Conflict(msg)) => {
                 self.dirty = true;
@@ -963,16 +925,7 @@ impl App {
     }
 
     /// 即时保存单个配置字段：从已落盘基线克隆，避免把规则/上游草稿一起写盘。
-    /// 配置尚未修复时拒绝写盘，必须先经「保存并应用」完成覆盖确认与备份。
     pub(crate) fn persist_incidental(&mut self, change: IncidentalChange) -> bool {
-        if self.parse_error.is_some() {
-            self.dirty = true;
-            self.notify((
-                "配置尚未修复，请先使用「保存并应用」完成覆盖".into(),
-                palette(self.dark).tone(theme::Tone::Warning).fg,
-            ));
-            return false;
-        }
         match self.engine.persist_incidental(&change) {
             Ok(revision) => {
                 change.apply_to(&mut self.cfg);
@@ -1252,10 +1205,9 @@ impl eframe::App for App {
                     }
                 }
                 TrayMsg::OpenConfig => {
-                    if let Err(e) = proxyone_core::platform::desktop::edit_text_file(&self.cfg_path)
-                    {
+                    if let Err(e) = proxyone_core::platform::desktop::reveal_path(&self.cfg_path) {
                         self.notify((
-                            format!("打开配置文件失败: {e}"),
+                            format!("打开配置所在目录失败: {e}"),
                             palette(self.dark).tone(theme::Tone::Danger).fg,
                         ));
                     }
@@ -1329,29 +1281,21 @@ impl eframe::App for App {
         // 保存并应用后等待引擎给出最终结果：Running 成功 / BindFailed 失败 / 超时兜底
         if self.apply_wait.is_some() {
             let snap_now = self.engine.snapshot();
-            let backup_note = self
-                .apply_wait
-                .as_ref()
-                .map(|w| w.backup_note.clone())
-                .unwrap_or_default();
             let timed_out = self
                 .apply_wait
                 .as_ref()
                 .is_some_and(|w| w.started.elapsed().as_secs() >= 2);
             let outcome: Option<(String, theme::Tone)> = match snap_now.phase {
-                Phase::Running => Some((
-                    format!("已应用，引擎已重启{backup_note}"),
-                    theme::Tone::Success,
-                )),
+                Phase::Running => Some(("已应用，引擎已重启".to_string(), theme::Tone::Success)),
                 Phase::BindFailed => Some((
                     format!(
-                        "配置已保存，但引擎启动失败：{}{backup_note}",
+                        "配置已保存，但引擎启动失败：{}",
                         snap_now.error.as_deref().unwrap_or("未知错误")
                     ),
                     theme::Tone::Danger,
                 )),
                 Phase::Stopped if timed_out => Some((
-                    format!("配置已保存，但引擎未能启动{backup_note}"),
+                    "配置已保存，但引擎未能启动".to_string(),
                     theme::Tone::Danger,
                 )),
                 _ => None,
@@ -1446,7 +1390,7 @@ impl eframe::App for App {
 
         self.global_toast(&ctx);
         self.warnings_window(&ctx);
-        self.overwrite_window(&ctx);
+        self.notices_window(&ctx);
         self.config_conflict_window(&ctx);
         self.daemon_prompt_window(&ctx);
         self.close_window(&ctx);
@@ -1682,7 +1626,6 @@ impl App {
                     let msg = outcome.message.unwrap_or_else(|| fallback.into());
                     if outcome.restarted {
                         self.apply_wait = Some(ApplyWait {
-                            backup_note: String::new(),
                             started: std::time::Instant::now(),
                         });
                         self.notify((msg, palette(self.dark).tone(theme::Tone::Accent).fg));
@@ -1708,7 +1651,6 @@ impl App {
             let cfg = self.persisted_cfg.clone();
             self.engine.start(cfg);
             self.apply_wait = Some(ApplyWait {
-                backup_note: String::new(),
                 started: std::time::Instant::now(),
             });
             self.notify((

@@ -38,6 +38,59 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p proxyone
+      # 配置导入 / 导出命令在 Windows 上只能靠退出码判断成败（发布版是 GUI 子系统），
+      # 这里实跑一遍并断言退出码与产物
+      - name: 配置导入导出命令冒烟
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path target/release/proxyone.exe).Path
+          $tmp = Join-Path $env:RUNNER_TEMP "proxyone-config"
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          # 配置库位于 %LOCALAPPDATA%\proxyone：指到临时目录，不碰 runner 的用户目录
+          $env:LOCALAPPDATA = $tmp
+          $env:XDG_CONFIG_HOME = Join-Path $tmp "xdg-config"
+          $env:XDG_DATA_HOME = Join-Path $tmp "xdg-data"
+          function Invoke-Proxyone { param([string[]]$CmdArgs) & $exe @CmdArgs | Out-Host; $LASTEXITCODE }
+          $in = Join-Path $tmp "in.toml"
+          $out = Join-Path $tmp "out.toml"
+          $missing = Join-Path $tmp "missing.toml"
+          $db = Join-Path $tmp "proxyone/config.db"
+          @'
+          [general]
+          listen = "127.0.0.1:18899"
+
+          [update]
+          auto_check = false
+          '@ | Set-Content -Path $in -Encoding utf8
+
+          $exportNoArgs = @('--export-config')
+          $export = @('--export-config', $out)
+          $importNoArgs = @('--import-config')
+          $importMissing = @('--import-config', $missing)
+          $importIn = @('--import-config', $in)
+          $importOut = @('--import-config', $out)
+
+          # 还没有配置库：导出失败，且不产生任何文件
+          if ((Invoke-Proxyone $export) -ne 1) { throw "export without a database must exit 1" }
+          if (Test-Path $out) { throw "export must not create the output file" }
+          if (Test-Path $db) { throw "export must not create the database" }
+
+          # 导入的文件不存在：失败，且不建库
+          if ((Invoke-Proxyone $importMissing) -ne 1) { throw "import of a missing file must exit 1" }
+          if (Test-Path $db) { throw "a failed import must not create the database" }
+
+          # 缺少路径参数：用法错误
+          if ((Invoke-Proxyone $importNoArgs) -ne 2) { throw "a missing path must exit 2" }
+          if ((Invoke-Proxyone $exportNoArgs) -ne 2) { throw "a missing path must exit 2" }
+
+          # 导入 → 导出 → 再导入
+          if ((Invoke-Proxyone $importIn) -ne 0) { throw "import must exit 0" }
+          if (-not (Test-Path $db)) { throw "import must create the database" }
+          if ((Invoke-Proxyone $export) -ne 0) { throw "export must exit 0" }
+          if (-not (Select-String -Path $out -SimpleMatch 'listen = "127.0.0.1:18899"' -Quiet)) { throw "export must contain the imported listen address" }
+          if ((Invoke-Proxyone $importOut) -ne 0) { throw "re-import must exit 0" }
+          Get-ChildItem (Join-Path $tmp "proxyone") | Out-Host
       - uses: actions/upload-artifact@v4
         with:
           name: proxyone-windows-x64
@@ -61,6 +114,8 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # 上面的检查与测试只产出调试产物；要上传的 release 二进制得单独构建
+      - run: cargo build --release -p proxyone
       - uses: actions/upload-artifact@v4
         with:
           name: proxyone-linux-x64

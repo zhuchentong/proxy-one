@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # crate 分层门禁：用 cargo tree 断言依赖方向，防止底层反向依赖上层。
 #
-# 分层（自下而上）：types <- protocol <- ipc <- core <- { daemon, client <- gui } <- 根二进制 proxyone
+# 分层（自下而上）：types <- { protocol <- ipc, store } <- core <- { daemon, client <- gui } <- 根二进制 proxyone
 # 在仓库根目录运行：bash tests/test_dep_boundaries.sh
 # 任一断言失败即退出码 1；cargo tree 自身失败同样计为失败（避免被空输出误判为通过）。
 set -u
@@ -34,9 +34,11 @@ GUI='eframe|egui|tray-icon|proxyone-gui'
 # 自身那一行也会出现在 cargo tree 输出里，正则只列「下层以外」的 crate。
 for target in "" x86_64-pc-windows-msvc; do
   [ -n "$target" ] && printf -- '--- target: %s ---\n' "$target"
-  forbid proxyone-types 'proxyone-(protocol|ipc|core|daemon|client|gui)|tokio' '其他 proxyone crate / tokio' $target
-  forbid proxyone-protocol 'proxyone-(ipc|core|daemon|client|gui)|'"$GUI"'|tokio' 'core / client / GUI / tokio' $target
-  forbid proxyone-ipc 'proxyone-(core|daemon|client|gui)|'"$GUI"'|tokio' 'core / client / GUI / tokio' $target
+  forbid proxyone-types 'proxyone-(protocol|ipc|store|core|daemon|client|gui)|tokio' '其他 proxyone crate / tokio' $target
+  forbid proxyone-protocol 'proxyone-(ipc|store|core|daemon|client|gui)|'"$GUI"'|tokio' 'store / core / client / GUI / tokio' $target
+  forbid proxyone-ipc 'proxyone-(store|core|daemon|client|gui)|'"$GUI"'|tokio' 'store / core / client / GUI / tokio' $target
+  # 存储层只认识数据模型，不得反过来依赖协议、引擎或任何上层。
+  forbid proxyone-store 'proxyone-(protocol|ipc|core|daemon|client|gui)|'"$GUI"'|tokio' '其他 proxyone crate / GUI / tokio' $target
   forbid proxyone-core 'proxyone-(ipc|protocol|daemon|client|gui)|'"$GUI" 'client / daemon / GUI' $target
   forbid proxyone-daemon 'proxyone-client|'"$GUI" 'client / GUI' $target
   forbid proxyone-client 'proxyone-(daemon|gui)|'"$GUI" 'daemon / GUI' $target

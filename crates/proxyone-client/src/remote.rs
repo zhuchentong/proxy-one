@@ -131,7 +131,6 @@ impl Shared {
                 config,
                 cfg_path,
                 warnings,
-                parse_error,
             } => {
                 {
                     let mut d = self.data.lock().unwrap();
@@ -141,7 +140,6 @@ impl Shared {
                         st.config_revision = revision;
                         st.runtime_view.config_revision = revision;
                         st.warnings = warnings.clone();
-                        st.parse_error = parse_error.clone();
                     }
                 }
                 self.push_event(BackendEvent::ConfigChanged {
@@ -149,7 +147,6 @@ impl Shared {
                     config,
                     cfg_path,
                     warnings,
-                    parse_error,
                 });
             }
             ServerMessage::Toast { tone, message } => {
@@ -180,6 +177,11 @@ fn response_id(msg: &ServerMessage) -> Option<u64> {
         | ServerMessage::ConfigSaved { id, .. }
         | ServerMessage::Reloaded { id, .. }
         | ServerMessage::ActionDone { id, .. }
+        | ServerMessage::Rules { id, .. }
+        | ServerMessage::RuleChanged { id, .. }
+        | ServerMessage::RuleLookupResult { id, .. }
+        | ServerMessage::Imported { id, .. }
+        | ServerMessage::NoticesAcked { id }
         | ServerMessage::Pong { id }
         | ServerMessage::Error { id, .. } => Some(*id),
         _ => None,
@@ -526,7 +528,6 @@ impl RemoteBackend {
     pub fn save_config(
         &mut self,
         cfg: &Config,
-        confirm_overwrite: bool,
         restart_if_running: bool,
     ) -> Result<SaveOutcome, SaveError> {
         if let Some(msg) = self.version_mismatch() {
@@ -545,7 +546,6 @@ impl RemoteBackend {
             id,
             base_revision,
             config: cfg.clone(),
-            confirm_overwrite,
             restart_if_running,
         }) {
             Ok(ServerMessage::ConfigSaved { outcome, .. }) => {
@@ -555,17 +555,16 @@ impl RemoteBackend {
                         st.config = cfg.clone();
                         st.config_revision = outcome.revision;
                         st.runtime_view.config_revision = outcome.revision;
-                        st.parse_error = None;
+                        st.warnings.clear();
                     }
                 }
                 Ok(SaveOutcome {
-                    backup: outcome.backup.map(PathBuf::from),
                     restarted: outcome.restarted,
+                    applied_live: outcome.applied_live,
                     revision: outcome.revision,
                 })
             }
             Ok(ServerMessage::Error { error, .. }) => Err(match error.code {
-                proxyone_protocol::ErrorCode::NeedsConfirm => SaveError::NeedsConfirm,
                 proxyone_protocol::ErrorCode::Conflict => SaveError::Conflict(error.message),
                 proxyone_protocol::ErrorCode::VersionMismatch => {
                     SaveError::VersionMismatch(error.message)
@@ -606,7 +605,6 @@ impl RemoteBackend {
                 config_revision,
                 config,
                 warnings,
-                parse_error,
                 ..
             }) => {
                 {
@@ -616,15 +614,37 @@ impl RemoteBackend {
                         st.config_revision = config_revision;
                         st.runtime_view.config_revision = config_revision;
                         st.warnings = warnings.clone();
-                        st.parse_error = parse_error.clone();
                     }
                 }
                 Ok(ReloadInfo {
                     config,
                     revision: config_revision,
                     warnings,
-                    parse_error,
                 })
+            }
+            Ok(ServerMessage::Error { error, .. }) => Err(error.message),
+            Ok(other) => Err(format!("意外响应: {other:?}")),
+            Err(e) => Err(request_error_message(e)),
+        }
+    }
+
+    pub fn notice_ack(&mut self, ids: &[i64]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(msg) = self.version_mismatch() {
+            return Err(msg);
+        }
+        match self.request(|id| ClientMessage::NoticeAck {
+            id,
+            ids: ids.to_vec(),
+        }) {
+            Ok(ServerMessage::NoticesAcked { .. }) => {
+                let mut d = self.shared.data.lock().unwrap();
+                if let Some(st) = d.state.as_mut() {
+                    st.notices.retain(|n| !ids.contains(&n.id));
+                }
+                Ok(())
             }
             Ok(ServerMessage::Error { error, .. }) => Err(error.message),
             Ok(other) => Err(format!("意外响应: {other:?}")),
@@ -704,8 +724,9 @@ pub fn tray_test_all_direct() -> Result<(), String> {
     DirectClient::connect()?.action(Action::TestAll).map(|_| ())
 }
 
+/// 打开配置所在目录（配置存在数据库里，不能用编辑器直接打开）。
 pub fn tray_open_config_direct() -> Result<(), String> {
     let mut client = DirectClient::connect()?;
     let path = PathBuf::from(client.state()?.cfg_path);
-    proxyone_core::platform::desktop::edit_text_file(&path).map_err(|e| format!("{e:#}"))
+    proxyone_core::platform::desktop::reveal_path(&path).map_err(|e| format!("{e:#}"))
 }

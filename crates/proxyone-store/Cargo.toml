@@ -1,0 +1,13 @@
+[package]
+name = "proxyone-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ProxyOne 配置存储：把配置持久化到内置的 SQLite 数据库"
+publish = false
+
+[dependencies]
+proxyone-types = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }

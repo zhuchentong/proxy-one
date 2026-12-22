@@ -114,6 +114,8 @@ cargo build --release
 | `--minimized` | Starts minimized to the tray (used by the login entry) |
 | `--updated` | Internal: delayed start after an auto-update/manual restart, waiting for the old process to release locks and the listen port |
 | `--check-tun-cap` | Checks whether the current binary/file has `cap_net_admin` (exit 0 if usable, otherwise 1 with grant hint); live daemon capability is shown in the GUI |
+| `--export-config <file>` | Exports the current configuration as TOML text (read-only, the database is untouched); exit code 1 if there is no database yet |
+| `--import-config <file>` | Imports configuration from TOML text (the database is backed up first); exit code 1 and nothing changes if the file is invalid |
 | `--no-service` | `install.sh` option: skip systemd user service installation/enablement |
 
 ### Linux daemon / desktop GUI split
@@ -122,7 +124,7 @@ cargo build --release
 - **Desktop GUI**: `proxyone` (started with `--minimized` from `~/.config/autostart/proxyone.desktop`) owns windows, tray and local drafts; it controls the daemon over a local Unix-socket JSON Lines IPC (`%t/proxyone/control.sock`, peer UID verified via `SO_PEERCRED`). Exiting or restarting the GUI does not interrupt proxying.
 - **Single instance**: the GUI uses its own `proxyone-gui` lock and activation socket `%t/proxyone-gui.sock` (independent of the daemon `RuntimeDirectory`); launching again shows the existing window. If the daemon is unavailable, the GUI shows a visible "daemon not connected" page even with `--minimized`, with retry/start-service actions.
 - **Tray semantics**: tray "Quit" exits only the GUI; the daemon keeps running. Use "Stop proxy service" to gracefully stop the daemon (restores system proxy/TUN routes and exits 0, so `Restart=on-failure` does not restart it).
-- **Config & logs**: the daemon is the only config writer; GUI saves carry `base_revision` and surface conflicts for reload/overwrite. External edits to `config.toml` are detected by daemon polling and reloaded. Logs sync by `log_epoch`; epoch resets on engine restart, log clear and daemon restart.
+- **Config & logs**: configuration lives in a SQLite database (`config.db`, see “Where the config lives”) and the daemon is its only writer; GUI saves carry `base_revision`, and a stale save surfaces a reload prompt. Logs sync by `log_epoch`; epoch resets on engine restart, log clear and daemon restart.
 - **Windows**: the first release keeps the in-process `LocalBackend` (the GUI owns the engine and single-instance lock); no Windows daemon yet.
 
 ### Verify
@@ -146,7 +148,7 @@ Compact card layout, default window 440×700:
 - **Test all**: probes every upstream concurrently with a spinner; results are written to the log and latencies refreshed.
 - **Add upstream**: the "＋ Add" button expands a form with an optional top-priority placement.
 - **Theme**: the "☀/🌙" button in the top bar toggles dark/light and persists immediately.
-- Every modification takes effect via "Save & apply", which writes `config.toml` and restarts a running engine with the new configuration.
+- Every modification takes effect via "Save & apply", which writes the config database. A change that only touches routing rules is applied live to the running engine (only connections whose routing result changed are dropped); anything else restarts a running engine with the new configuration.
 
 ### Logs & statistics
 
@@ -226,6 +228,8 @@ The "About & updates" card checks for, downloads, and applies updates manually; 
 
 ## Configuration
 
+The configuration lives in a SQLite database, `config.db`, which the background service reads and writes — it is no longer edited by hand. To inspect or change it in bulk, export it to TOML text and import it back with `proxyone --export-config <file>` / `proxyone --import-config <file>` (see “Import & export”). The TOML below is that import/export format; it is identical to the old `config.toml`.
+
 ### Example
 
 ```toml
@@ -257,14 +261,32 @@ type = "auto"
 priority = 2
 ```
 
-### Loading rules
+### Where the config lives
 
-- **Search order**: the exe's directory (portable mode) → the user config directory → the working directory; if none exists, a default config is generated in the user config directory.
-- A `config.toml` next to the exe always wins, making portable use easy; it still works when the exe sits in a read-only directory.
+- The database is a single file, `config.db` (SQLite is built into the binary, no system library needed; the file is readable and writable by its owner only).
+- **Search order**: the exe's directory (portable mode) → the user config directory → the data directory → the working directory; if none exists, one is created in the user config directory (the data directory on Windows).
+- A `config.db` next to the exe always wins, making portable use easy; it still works when the exe sits in a read-only directory.
+- **Upgrading from an older version**: on first start, if there is no `config.db` but an old `config.toml` is found, the database is created next to it and the old file's contents are imported. The `config.toml` is kept untouched and never read again (its permissions are tightened to owner-only), and the UI shows where the config was imported from. If the old file has a syntax error, the defaults are used and the UI suggests the import command.
+- **Legacy bypass list on upgrade**: the migration reads the old file the way 0.2.x did. When the old `config.toml` does not set `general.bypass_hosts`, the old default direct list (`localhost`, `127.*`, `::1`, `192.168.*`) is converted into leading `direct` rules and carried into the database, so forwarding behaves the same before and after the upgrade. From then on rules live in the database: once deleted they stay deleted (0.2.x re-added them on every start). `--import-config` imports exactly what the file says.
+- **Restart the background service and the UI after upgrading**: after an upgrade, restart the background service (the install script does this itself; after a package upgrade run `systemctl --user restart proxyone.service`) and quit and reopen the UI. An older UI that was already running, or an older background service that has not been restarted, is limited to read-only (the UI says so) because the protocol versions differ, until it is restarted.
+- **Downgrading to an older version**: the older version still reads the retained `config.toml` and does not see changes made after the upgrade; run `--export-config` before downgrading and, if needed, overwrite the retained `config.toml` with it.
 - **User config directory**: `%LOCALAPPDATA%\proxyone` on Windows, `$XDG_CONFIG_HOME/proxyone` (default `~/.config/proxyone`) on Linux.
 - **Data directory** (state files, logs): the same path as the config directory on Windows, `$XDG_DATA_HOME/proxyone` (default `~/.local/share/proxyone`) on Linux.
 - On Windows, a legacy-named data directory (`%LOCALAPPDATA%\failgate`) is migrated automatically as a whole.
 - **Engine logs** go to `<data dir>/logs/proxyone.log`, rotating to `proxyone.log.1` past 5 MB; the settings page offers shortcuts to open the log and config directories.
+- **Downgrade, then upgrade again**: if `config.toml` was edited while running an older version, upgrading only shows a hint — nothing is merged automatically; import the file by hand.
+- **Damaged database**: if it cannot be opened, it is set aside as `config.db.corrupt.<timestamp>` and rebuilt by the rules above; the UI says so.
+
+### Import & export
+
+```bash
+proxyone --export-config backup.toml     # read-only export of the current configuration (file is owner-only)
+proxyone --import-config backup.toml     # import; the database is backed up first as config.db.bak-<timestamp>
+```
+
+- An import file with a syntax error or an invalid listen address is rejected and nothing changes.
+- On Linux, a running background service performs the import itself and applies it like “Save & apply”; when it is not running, the command-line process writes the database directly (a running headless instance needs a restart to pick it up).
+- On Windows, quit ProxyOne before importing.
 
 ### Upstream authentication
 
@@ -287,25 +309,27 @@ priority = 2
 ```text
 Cargo.toml              Workspace root: the root package proxyone (the only binary crate) + members under crates/*; shared dependency versions live in [workspace.dependencies]
 src/
-  main.rs                Entry: CLI args (--daemon / --headless / --minimized / --updated / --check-tun-cap), single-instance lock, dispatch to daemon / headless / GUI
-crates/                 Dependency direction: types <- protocol <- ipc; core depends on types only; daemon / client depend on core + protocol + ipc; gui depends on client + core + protocol
+  main.rs                Entry: CLI args (--daemon / --headless / --minimized / --updated / --check-tun-cap, --export-config / --import-config), single-instance lock, dispatch to daemon / headless / GUI
+crates/                 Dependency direction: types <- protocol <- ipc and types <- store; core depends on types + store; daemon / client depend on core + protocol + ipc; gui depends on client + core + protocol
   proxyone-types/        Pure data models (serde only): config schema, observable engine state, directory conventions, version
-    config.rs            config.toml schema, defaults, load-error type and config file lookup
+    config.rs            Config schema, defaults, load-error type and candidate locations of the config file / database
     engine/state.rs      Snapshot, log entries, phase, health status, rule runtime state and timeline cells
     engine/cf.rs         Observable CF pool state: pool status, job stats/progress, candidate summary
     paths.rs             User data/config directories and XDG base-dir resolution
     version.rs           Single source of truth for the version (CURRENT_VERSION)
-  proxyone-protocol/     Local IPC wire protocol (depends on types only): JSON Lines requests/responses/events, RuntimeView, log epoch & timeline wire DTOs
+  proxyone-protocol/     Local IPC wire protocol (depends on types only): JSON Lines requests/responses/events, rule-level requests, RuntimeView, log epoch & timeline wire DTOs
+  proxyone-store/        Config database (built-in SQLite; depends on types only): schema & versions, transactional reads/writes, revision conflicts, pending notices
   proxyone-ipc/          IPC client base: control socket path and the one-shot DirectClient (handshake + SO_PEERCRED same-user check)
   proxyone-core/         Backend core: config persistence, proxy engine, auto-update and system-side platform code
-    config.rs            TOML config load / sanitize / migrate / save (backups, revision, immediately-persisted fields)
+    store.rs             Database bootstrap: locate config.db, automatic migration from the old config.toml, notices, TOML import / export
+    config.rs            Config sanitizing, rule normalization, legacy bypass-list migration, backup file names and immediately-persisted fields
     update.rs            Auto-update: GitHub Releases check, gateway-first download, atomic replacement
     httpc.rs             Minimal HTTPS client (native-tls, CONNECT tunnel via the gateway)
     util.rs              Small utilities (human-readable byte formatting, listen address validation)
     headless.rs          Headless mode for non-Linux: in-process engine + graceful exit on Ctrl+C / SIGTERM
     platform/            Platform layer (system side): business code targets one API; platform details stay here
       mod.rs             Module switch: autostart / sysproxy / instance via #[cfg] + #[path] file pairs
-      desktop.rs         Desktop interop: open paths in file manager / text editor
+      desktop.rs         Desktop interop: open or reveal paths in the file manager
       autostart_windows.rs  Run at login (Windows): HKCU Run registry + path self-healing & rename migration
       autostart_linux.rs    Run at login (Linux): XDG autostart desktop entry
       sysproxy_windows.rs   System proxy (Windows): WinINet registry + snapshot/crash-healing/conflict protection
@@ -344,7 +368,8 @@ crates/                 Dependency direction: types <- protocol <- ipc; core dep
   proxyone-daemon/       Linux background daemon (lib.rs, Linux only): config/engine/sysproxy/TUN/update, Unix socket server & action worker; never depends on client / GUI
   proxyone-client/       Unified Backend API: Linux RemoteBackend (IPC reconnect/event cache) & Windows LocalBackend (in-process engine)
     lib.rs              Backend abstraction, events and result types
-    local.rs            In-process backend: owns the engine directly
+    local.rs            In-process backend: owns the engine and the config database directly
+    config_cmd.rs       Command-line import / export: delegated to a running daemon, otherwise reads/writes the database directly
     remote.rs           Daemon IPC client: long-lived connection, event subscription and reconnect; tray direct actions (tray_*_direct)
   proxyone-gui/          Desktop UI (egui/eframe): pages and interaction, tray, window show/hide and activation channel
     lib.rs              Public entry: run_gui_local / run_gui_remote and the activation channel

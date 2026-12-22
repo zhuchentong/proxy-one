@@ -8,6 +8,7 @@ description = "proxyone 后台核心：配置持久化、代理引擎、更新�
 publish = false
 
 [dependencies]
+proxyone-store = { workspace = true }
 proxyone-types = { workspace = true }
 anyhow.workspace = true
 chrono.workspace = true
@@ -26,6 +27,8 @@ winreg = "0.52"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Networking_WinInet",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Threading",
 ] }
 
@@ -39,3 +42,7 @@ log = "0.4.35"
 rtnetlink = "0.24.0"
 tproxy-config = "7.0.14"
 tun2proxy = "0.8.8"
+
+# 单测里直接改库的结构版本（模拟「比程序新」的库）。
+[dev-dependencies]
+rusqlite = { workspace = true }

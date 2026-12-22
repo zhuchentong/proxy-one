@@ -119,14 +119,6 @@ impl App {
             );
             ui.add_space(SPACE_SM);
         }
-        let Some(pe) = &self.parse_error else { return };
-        banner(
-            ui,
-            &format!("配置加载失败，使用默认配置：{}", pe.message),
-            Tone::Danger,
-            self.dark,
-        );
-        ui.add_space(SPACE_SM);
     }
 
     pub(crate) fn section_row(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -443,7 +435,7 @@ impl App {
     /// 调用方的预算应预留 [`App::FOOTER_H`] 高度。
     pub(crate) fn footer(&mut self, ui: &mut egui::Ui) {
         let p = palette(self.dark);
-        let can_save = self.dirty || self.parse_error.is_some();
+        let can_save = self.dirty;
         let running = self.engine.is_running();
         let label = if running {
             "保存并应用"
@@ -461,12 +453,6 @@ impl App {
                     egui::RichText::new("● 有未保存修改")
                         .size(SZ_SMALL)
                         .color(p.tone(Tone::Warning).fg),
-                );
-            } else if self.parse_error.is_some() {
-                ui.label(
-                    egui::RichText::new("● 配置需修复后保存")
-                        .size(SZ_SMALL)
-                        .color(p.danger),
                 );
             } else {
                 ui.label(

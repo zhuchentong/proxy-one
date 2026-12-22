@@ -20,6 +20,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::config::{CfPool, RouteAction, RouteRule, RouteStrategy};
+use crate::engine::rules::RuleTable;
 use crate::engine::state::{LogLevel, StateStore};
 
 pub use proxyone_types::engine::cf::{
@@ -208,7 +209,8 @@ impl Drop for LazyGuard {
 /// 池运行时：由引擎启动时创建，跨任务共享。
 pub struct PoolRuntime {
     pool_cfg: CfPool,
-    rules: Vec<RouteRule>,
+    /// 当前规则表：与引擎共用，热更新后立即按新规则工作。
+    rules: Arc<RuleTable>,
     data: RwLock<HashMap<HostKey, HostEntry>>,
     known_ips: RwLock<Vec<IpAddr>>,
     in_flight: Mutex<HashSet<HostKey>>,
@@ -239,7 +241,18 @@ pub struct PoolRuntime {
 }
 
 impl PoolRuntime {
+    /// 测试用：按 `cfg.routes` 自建一张规则表。引擎启动走 [`Self::with_rules`]。
+    #[cfg(test)]
     pub fn new(cfg: &crate::config::Config, state: Arc<StateStore>) -> Arc<Self> {
+        Self::with_rules(cfg, state, Arc::new(RuleTable::new(cfg.routes.clone())))
+    }
+
+    /// 共用引擎的规则表构造。
+    pub fn with_rules(
+        cfg: &crate::config::Config,
+        state: Arc<StateStore>,
+        rules: Arc<RuleTable>,
+    ) -> Arc<Self> {
         let pool_path = if cfg!(test) {
             None
         } else {
@@ -255,7 +268,7 @@ impl PoolRuntime {
             .saturating_mul(1024 * 1024);
         let pool = Arc::new(PoolRuntime {
             pool_cfg: cfg.cf_pool.clone(),
-            rules: cfg.routes.clone(),
+            rules,
             data: RwLock::new(data),
             known_ips: RwLock::new(Vec::new()),
             in_flight: Mutex::new(HashSet::new()),
@@ -295,7 +308,8 @@ impl PoolRuntime {
 
     /// 是否存在可验证的具体 `cf` 规则（通配主机不参与验证）。
     fn has_rule_targets(&self) -> bool {
-        self.rules
+        let rules = self.rules.snapshot().0;
+        rules
             .iter()
             .any(|r| r.enabled && r.action == RouteAction::Cf && !r.host.contains('*'))
     }
@@ -1264,8 +1278,8 @@ impl PoolRuntime {
     fn probe_targets(&self) -> Vec<ProbeTarget> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for r in self
-            .rules
+        let rules = self.rules.snapshot().0;
+        for r in rules
             .iter()
             .filter(|r| r.enabled && r.action == RouteAction::Cf && !r.host.contains('*'))
         {

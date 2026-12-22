@@ -120,6 +120,8 @@ cargo build --release
 | `--minimized` | 启动后最小化到托盘（开机启动项使用；无托盘宿主时保持窗口可见并记录日志） |
 | `--updated` | 内部参数：自动更新替换完成后延迟启动，等待旧进程释放监听端口 |
 | `--check-tun-cap` | 检查当前二进制/文件是否具备 TUN 权限（`cap_net_admin`）：可用退出码 0，否则 1 并打印授权命令；运行中守护进程是否生效以 GUI 内状态为准 |
+| `--export-config <文件>` | 把当前配置导出为 TOML 文本（只读，不改动配置库）；还没有配置库时退出码 1 |
+| `--import-config <文件>` | 从 TOML 文本导入配置（导入前自动备份配置库）；文件有误时退出码 1 且不改动任何内容 |
 | `--no-service` | `install.sh` 选项：跳过 systemd 用户服务安装与启用 |
 
 ### Linux 后台服务与桌面界面拆分
@@ -128,7 +130,7 @@ cargo build --release
 - **桌面 GUI**：`proxyone`（登录后由 `~/.config/autostart/proxyone.desktop` 以 `--minimized` 拉起），负责窗口、托盘与本地草稿，经本地 Unix socket JSON Lines IPC（`%t/proxyone/control.sock`，`SO_PEERCRED` 校验 UID）控制守护进程。GUI 重启或退出不影响 8888 继续代理。
 - **单实例与唤起**：GUI 使用独立锁 `proxyone-gui` 与激活通道 `%t/proxyone-gui.sock`（独立于 daemon 的 `RuntimeDirectory`）；再次启动只唤起已有窗口。守护进程未运行时 GUI 会显示可见的「后台服务未连接」页面（即使带 `--minimized`），可重试或启动服务。
 - **托盘退出语义**：托盘「退出」仅关闭 GUI，守护进程继续运行；需要停止代理时使用托盘「停止代理服务」（daemon 优雅停止引擎、恢复系统代理/TUN 路由后退出 0，`Restart=on-failure` 不会拉起）。
-- **配置与日志**：daemon 是唯一配置写入者，GUI 保存带 `base_revision`，冲突时提示重新加载或覆盖；外部修改 `config.toml` 会被 daemon 轮询检测并重载。日志按 `log_epoch` 增量同步，引擎重启/清空日志/daemon 重启后自动重置。
+- **配置与日志**：配置保存在 SQLite 配置库 `config.db` 中（位置与迁移见「配置存放位置」），daemon 是唯一写入者；GUI 保存带 `base_revision`，版本过期时提示重新加载。日志按 `log_epoch` 增量同步，引擎重启/清空日志/daemon 重启后自动重置。
 - **Windows**：首版保持进程内 `LocalBackend` 模式（GUI 持有引擎与锁），不引入 Windows daemon。
 
 ### 验证
@@ -153,7 +155,7 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 - **添加上游**：「＋ 添加」展开表单，可选择置顶优先级，支持可选的用户名/密码凭据。
 - **主题**：顶栏「☀/🌙」切换深色/浅色，立即持久化到配置。
 - **单实例**：同一时刻只允许一个实例运行（重复启动直接退出）；自动更新交接时短暂等待旧进程退出。
-- 所有修改点「保存并应用」后写入 `config.toml`；引擎运行中会自动以新配置重启。无未保存修改时按钮置灰；配置解析失败时按钮保持可用，保存前会要求确认并备份原文件；监听地址无效时保存会被拦下并提示。
+- 所有修改点「保存并应用」后写入配置库；只改了转发规则时，运行中的引擎即时生效（只断开路由结果变了的连接），其余修改会自动以新配置重启。无未保存修改时按钮置灰；监听地址无效时保存会被拦下并提示。
 
 ### 转发规则页
 
@@ -277,16 +279,16 @@ drain_secs = 10
 
 ## 配置文件
 
+配置保存在 SQLite 配置库 `config.db` 中，由后台服务统一读写，不再手工编辑；需要批量查看或修改时，用 `proxyone --export-config <文件>` / `proxyone --import-config <文件>` 以 TOML 文本导出、导入（见「导入与导出」）。下面的 TOML 即导入 / 导出用的格式，与旧版 `config.toml` 相同。
+
 ### 示例
 
 ```toml
 [general]
 listen = "127.0.0.1:8888"
-# 排除名单（旧版）：加载时自动迁移为 action = "direct" 的规则并写回配置，
-# 迁移后本键为空；规则优先于本名单。
-# example.com 含子域；*.a.com 仅子域；192.168.* 前缀通配；IP 精确匹配。
-# 缺省时默认 localhost / 127.* / ::1 / 192.168.* 直连。
-bypass_hosts = ["localhost", "127.*", "::1", "192.168.*"]
+# 新装的配置在规则表顶部带有 4 条默认直连规则（localhost / 127.* / ::1 / 192.168.*）；
+# 旧版的 general.bypass_hosts 在导入时自动转换成同样的规则。
+# 规则匹配方式：example.com 含子域；*.a.com 仅子域；192.168.* 前缀通配；IP 精确匹配。
 
 [health]
 interval_secs = 8        # 检查间隔
@@ -350,18 +352,35 @@ strategy = "latency"       # 全局默认排序：latency | throughput
 # rotate_candidates = 3 / budget_mb_per_refresh = 15
 ```
 
-> 旧版的 `general.bypass_hosts` 在加载时自动迁移为置顶的 `direct` 规则并写回；
+> 旧版的 `general.bypass_hosts` 在导入或迁移时自动转换成置顶的 `direct` 规则；
 > 规则中的 `use_pool` 已废弃（手写候选自动优先、池始终兜底），旧值仅触发一次告警后忽略。
 
-### 加载规则
+### 配置存放位置
 
-- **查找顺序**：exe 同目录（便携模式）→ 用户配置目录 → 工作目录；均不存在时自动生成于用户配置目录。
-- exe 同目录存在 `config.toml` 时始终优先使用，便于便携携带；exe 位于只读目录时依然可用。
+- 配置库是单个文件 `config.db`（SQLite 已内置在程序里，不依赖系统库；文件权限仅本人可读写）。
+- **查找顺序**：exe 同目录（便携模式）→ 用户配置目录 → 数据目录 → 工作目录；都不存在时在用户配置目录（Windows 为数据目录）新建。
+- exe 同目录存在 `config.db` 时始终优先使用，便于便携携带；exe 位于只读目录时依然可用。
+- **从旧版升级**：首次启动时若没有 `config.db` 而找到了旧版 `config.toml`，就在它所在目录建库并导入其中的内容。原 `config.toml` 保留不动、之后不再读取（权限收紧为仅本人可读写），界面会提示导入来源。旧文件有语法错误时按默认配置运行，并提示用导入命令修复。
+- **升级时的旧排除名单**：迁移按旧版的读法——旧 `config.toml` 没写 `general.bypass_hosts` 时，旧版默认的直连名单（`localhost`、`127.*`、`::1`、`192.168.*`）照旧转成置顶 `direct` 规则一起搬进配置库，升级前后转发行为不变；此后规则以配置库为准，删掉后不会再被补回（旧版每次启动都会补回）。`--import-config` 则严格按文件内容导入。
+- **升级后重启后台和界面**：升级后重启后台服务（安装脚本会自动执行；用软件包升级时手动执行 `systemctl --user restart proxyone.service`），并退出后重新打开界面。升级前就在运行的旧版界面、或尚未重启的旧版后台，会因协议版本不一致被限制为只读（界面有提示），直到重启。
+- **降级到旧版**：旧版读取的仍是保留下来的 `config.toml`，看不到升级后的改动；降级前先用 `--export-config` 导出，需要时用它覆盖保留的 `config.toml`。
 - **用户配置目录**：Windows 为 `%LOCALAPPDATA%\proxyone`，Linux 为 `$XDG_CONFIG_HOME/proxyone`（默认 `~/.config/proxyone`）。
 - **数据目录**（状态文件、日志）：Windows 同配置目录，Linux 为 `$XDG_DATA_HOME/proxyone`（默认 `~/.local/share/proxyone`）。
 - Windows 曾用名数据目录（`%LOCALAPPDATA%\failgate`）存在时会整体自动迁移。
 - **引擎日志**落盘至 `<数据目录>/logs/proxyone.log`，超过 5MB 自动轮转为 `proxyone.log.1`；设置页提供「打开日志目录」「打开配置所在目录」快捷入口。
-- **解析失败保护**：配置文件无法解析时，保存前必须确认，并先备份原文件为 `config.toml.bak.YYYYmmdd-HHMMSS`；备份失败则中止保存。
+- **降级后再升级**：如果降级到旧版期间改过 `config.toml`，升级回来时只提示、不自动合并，请用导入命令手动导入。
+- **配置库损坏**：打不开时会改名留存（`config.db.corrupt.<时间戳>`）并按上面的规则重建，界面会提示。
+
+### 导入与导出
+
+```bash
+proxyone --export-config backup.toml     # 只读导出当前配置（文件权限仅本人可读写）
+proxyone --import-config backup.toml     # 导入；导入前自动把配置库备份为 config.db.bak-<时间戳>
+```
+
+- 导入文件有语法错误或监听地址无效时拒绝导入，配置保持不变。
+- Linux 上后台服务在运行时由后台服务执行导入，并按「保存并应用」的方式生效；后台服务没在运行时由命令行进程直接写库（无界面模式在运行时需重启后才生效）。
+- Windows 上需先退出 ProxyOne 再导入。
 
 ### 上游认证
 
@@ -386,25 +405,27 @@ strategy = "latency"       # 全局默认排序：latency | throughput
 ```text
 Cargo.toml              workspace 根：根 package proxyone（唯一的二进制 crate）+ crates/* 成员；共享依赖版本只在 [workspace.dependencies] 声明
 src/
-  main.rs                入口：CLI 参数（--daemon / --headless / --minimized / --updated / --check-tun-cap）、单实例锁、分发到 daemon / 无界面模式 / GUI
-crates/                 依赖方向：types <- protocol <- ipc；core 只依赖 types；daemon / client 依赖 core + protocol + ipc；gui 依赖 client + core + protocol
+  main.rs                入口：CLI 参数（--daemon / --headless / --minimized / --updated / --check-tun-cap、--export-config / --import-config）、单实例锁、分发到 daemon / 无界面模式 / GUI
+crates/                 依赖方向：types <- protocol <- ipc、types <- store；core 依赖 types + store；daemon / client 依赖 core + protocol + ipc；gui 依赖 client + core + protocol
   proxyone-types/        纯数据模型（只依赖 serde）：配置结构、引擎可观测状态、目录约定与版本号
-    config.rs            config.toml 的数据结构、默认值、加载错误类型与配置文件定位
+    config.rs            配置的数据结构、默认值、加载错误类型与配置文件 / 配置库的位置候选
     engine/state.rs      快照、日志条目、阶段、健康状态、规则运行态与时间线格子
     engine/cf.rs         CF 优选池的可观测状态：池状态、任务统计与进度、候选摘要
     paths.rs             用户数据/配置目录与 XDG 基目录解析
     version.rs           版本号唯一来源（CURRENT_VERSION）
-  proxyone-protocol/     本地 IPC wire 协议（只依赖 types）：JSON Lines 请求/响应/事件、RuntimeView、日志 epoch 与时间线 wire DTO
+  proxyone-protocol/     本地 IPC wire 协议（只依赖 types）：JSON Lines 请求/响应/事件、规则行级请求、RuntimeView、日志 epoch 与时间线 wire DTO
+  proxyone-store/        配置库（SQLite，内置；只依赖 types）：表结构与版本、事务读写、版本冲突检测、待确认提示
   proxyone-ipc/          IPC 客户端底座：控制 socket 路径、握手 + SO_PEERCRED 同用户校验的一次性直连客户端（DirectClient）
   proxyone-core/         后台核心：配置持久化、代理引擎、自动更新与系统侧平台能力
-    config.rs            TOML 配置的读取 / 清洗 / 迁移 / 写回（备份、revision 与即改即存字段）
+    store.rs             配置库引导：定位 config.db、从旧版 config.toml 自动迁移、提示簿记、TOML 导入 / 导出
+    config.rs            配置清洗、规则规范化、旧排除名单迁移、备份文件名与即改即存字段
     update.rs            自动更新：GitHub Releases 检查、经网关优先下载、原子替换
     httpc.rs             最小 HTTPS 客户端（native-tls，支持经网关 CONNECT 隧道）
     util.rs              通用小工具（字节数人性化展示、监听地址校验等）
     headless.rs          非 Linux 的无界面常驻模式：进程内引擎 + Ctrl+C / SIGTERM 优雅退出
     platform/            系统侧平台层：业务层只面向统一 API，平台差异不出本层
       mod.rs             模块开关：autostart / sysproxy / instance 按 #[cfg] + #[path] 文件对切换
-      desktop.rs         桌面互操作：文件管理器/文本编辑器打开路径
+      desktop.rs         桌面互操作：用文件管理器打开或定位路径
       autostart_windows.rs  开机启动（Windows）：HKCU Run 注册表读写 + 路径自愈与改名迁移
       autostart_linux.rs    开机启动（Linux）：XDG autostart 桌面项
       sysproxy_windows.rs   系统代理（Windows）：WinINet 注册表 + 快照恢复/崩溃自愈/冲突保护
@@ -443,7 +464,8 @@ crates/                 依赖方向：types <- protocol <- ipc；core 只依赖
   proxyone-daemon/       Linux 后台守护进程（lib.rs，仅 Linux）：配置/引擎/系统代理/TUN/更新、Unix socket 服务与动作 worker；不依赖 client / GUI
   proxyone-client/       统一 Backend 接口：Linux RemoteBackend（IPC 重连/事件缓存）与 Windows LocalBackend（进程内引擎）
     lib.rs              Backend 抽象、事件与结果类型
-    local.rs            进程内后端：直接持有引擎
+    local.rs            进程内后端：直接持有引擎与配置库
+    config_cmd.rs       命令行导入 / 导出：后台在运行时交给后台执行，否则直接读写配置库
     remote.rs           daemon IPC 客户端：长连接、事件订阅与断线重连；托盘直连动作（tray_*_direct）
   proxyone-gui/          桌面界面（egui/eframe）：页面与交互、托盘、窗口显隐与激活通道
     lib.rs              对外入口：run_gui_local / run_gui_remote 与激活通道

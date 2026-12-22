@@ -2,6 +2,8 @@
 
 # 用户真实配置（从仓库根运行 exe 时会自动生成）
 /config.toml
+/config.db
+/config.db-*
 
 # 本地辅助目录
 /.zcode/

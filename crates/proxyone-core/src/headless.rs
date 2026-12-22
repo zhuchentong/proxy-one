@@ -1,16 +1,23 @@
 //! 非 Linux 平台的无界面常驻模式：进程内引擎 + Ctrl+C / SIGTERM 优雅退出。
 
-use crate::config::LoadedConfig;
+use crate::store::Boot;
 
 /// 无界面本地常驻模式（非 Linux 兼容路径）：Ctrl+C / SIGTERM 优雅退出。
-pub fn run_headless(loaded: LoadedConfig) {
-    for w in &loaded.warnings {
-        eprintln!("[WARN] {w}");
+///
+/// 这个模式不写配置：数据库由 `--import-config` 这类命令行工具直接改，改完要重启才生效。
+pub fn run_headless(mut boot: Boot) {
+    for line in boot.log.iter().chain(&boot.pending_notices) {
+        eprintln!("[提示] {line}");
     }
-    if let Some(e) = &loaded.parse_error {
-        eprintln!("[ERROR] {}", e.message);
+    // 库里尚未确认的提示同样打进日志。
+    if let Some(store) = boot.store.as_mut()
+        && let Ok(notices) = store.notices()
+    {
+        for notice in notices {
+            eprintln!("[提示] {}", notice.text);
+        }
     }
-    let cfg = loaded.config;
+    let cfg = boot.config;
     let mut engine = crate::engine::EngineHandle::new(&cfg);
     engine.start(cfg);
     let rt = tokio::runtime::Runtime::new().expect("创建 tokio runtime 失败");

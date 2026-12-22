@@ -1,9 +1,9 @@
-//! 配置的读取、清洗、迁移与写回。
+//! 配置的清洗、规范化与旧格式迁移。
 //!
 //! 数据结构（[`Config`] 等）、加载错误与文件定位在 `proxyone_types::config`，
 //! 这里 re-export 以保持 `config::Config` 等路径不变。
+//! 配置的唯一来源是 SQLite 配置库：打开、迁移与导入导出见 [`crate::store`]。
 
-use anyhow::{Context as _, Result};
 use std::path::{Path, PathBuf};
 
 pub use proxyone_types::config::{
@@ -167,6 +167,81 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
     warnings
 }
 
+/// 校验并规范化一条转发规则；后台的规则操作与桌面端共用。
+///
+/// 与 [`sanitize`] 的分工：`sanitize` 是加载期的宽松清洗（能修就修、修不了就丢），
+/// 这里是写入前的严格把关（不合格就拒绝，错误信息给用户看）。
+///
+/// 规范化：host 去首尾空白、末尾的点并转小写；候选去重并统一成标准写法；
+/// 空的测试路径补成 `/`；上游名去首尾空白。返回的规则可以直接入库。
+pub fn normalize_rule(cfg: &Config, rule: &RouteRule) -> std::result::Result<RouteRule, String> {
+    let mut r = rule.clone();
+    r.host = r.host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if r.host.is_empty() {
+        return Err("host 必填".into());
+    }
+    if r.host.contains('/') || r.host.contains(':') || r.host.contains(char::is_whitespace) {
+        return Err("host 不能包含路径、端口或空格".into());
+    }
+    if r.port == Some(0) {
+        return Err("端口必须是 1–65535 的整数".into());
+    }
+    if r.action == RouteAction::Unknown {
+        return Err("未知的转发动作".into());
+    }
+    if r.strategy == Some(RouteStrategy::Unknown) {
+        return Err("未知的负载策略".into());
+    }
+    if r.action == RouteAction::Cf && r.host.contains('*') {
+        return Err("CF 优选规则需要具体域名，不能使用通配符 *".into());
+    }
+    r.upstream = r.upstream.trim().to_string();
+    if r.action == RouteAction::Proxy
+        && !r.upstream.is_empty()
+        && !cfg.upstreams.iter().any(|u| u.name == r.upstream)
+    {
+        return Err(format!("上游 [{}] 不存在", r.upstream));
+    }
+    let mut candidates = Vec::new();
+    for raw in &r.candidates {
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let ip: std::net::IpAddr = text
+            .parse()
+            .map_err(|_| format!("候选 [{text}] 不是合法 IP"))?;
+        let canonical = ip.to_string();
+        if !candidates.contains(&canonical) {
+            candidates.push(canonical);
+        }
+    }
+    r.candidates = candidates;
+    let p = r.test_path.trim();
+    if p.is_empty() {
+        r.test_path = "/".to_string();
+    } else if p.starts_with('/') {
+        r.test_path = p.to_string();
+    } else {
+        return Err("测试路径必须以 / 开头".into());
+    }
+    r.legacy_use_pool = None;
+    Ok(r)
+}
+
+/// 新旧配置是否只有转发规则不同（且规则确实变了）。
+///
+/// 为 true 时，运行中的引擎可以热更新：不停监听，只断开路由结果变了的连接；
+/// 其余任何字段变了都要重启引擎才能生效。
+pub fn only_rules_differ(old: &Config, new: &Config) -> bool {
+    if old.routes == new.routes {
+        return false;
+    }
+    let mut rest = new.clone();
+    rest.routes.clone_from(&old.routes);
+    rest == *old
+}
+
 /// 把旧版 `general.bypass_hosts` 迁移为 `action = "direct"` 的规则。
 ///
 /// 迁移项置于规则表**顶部**，保持「排除名单命中即直连」的旧语义；
@@ -204,14 +279,6 @@ pub fn migrate_legacy_bypass(cfg: &mut Config) -> usize {
     count
 }
 
-pub struct LoadedConfig {
-    pub config: Config,
-    pub path: PathBuf,
-    pub parse_error: Option<LoadError>,
-    /// 加载期清洗告警（非法规则被丢弃/降级等），启动后写入日志。
-    pub warnings: Vec<String>,
-}
-
 /// 即改即存的配置字段：由界面映射为 daemon action，或经 LocalBackend 直接落盘。
 /// daemon 与 GUI 客户端共用，故定义在 core 而非任一侧。
 #[derive(Debug, Clone)]
@@ -233,13 +300,14 @@ impl IncidentalChange {
     }
 }
 
-/// 重新读取配置文件的结果：新配置、revision 与加载告警 / 解析错误。
+/// 「重新加载配置」的结果：后台当前的配置、版本号与加载告警。
+///
+/// 配置的唯一来源是配置库，所以重新加载只是取回后台当前的配置，不再有「解析失败」一说。
 #[derive(Debug, Clone)]
 pub struct ReloadInfo {
     pub config: Config,
     pub revision: u64,
     pub warnings: Vec<String>,
-    pub parse_error: Option<LoadError>,
 }
 
 /// 曾用名数据目录 `%LOCALAPPDATA%\failgate`（仅迁移用）。
@@ -294,147 +362,59 @@ pub fn logs_dir() -> Option<PathBuf> {
     crate::platform::dirs::data_dir().map(|d| d.join("logs"))
 }
 
-pub fn load_or_create() -> LoadedConfig {
-    let candidates = candidate_paths();
-    for path in &candidates {
-        if path.exists() {
-            match std::fs::read_to_string(path) {
-                Ok(text) => match toml::from_str::<Config>(&text) {
-                    Ok(mut cfg) => {
-                        let mut warnings = sanitize(&mut cfg);
-                        let migrated = migrate_legacy_bypass(&mut cfg);
-                        if migrated > 0 || !warnings.is_empty() {
-                            let saved = save(path, &cfg);
-                            if migrated > 0 {
-                                let note = format!(
-                                    "已将 {migrated} 条旧版排除名单迁移为直连规则（置于规则表顶部）"
-                                );
-                                match saved {
-                                    Ok(()) => warnings.push(format!("{note}，并已写回配置")),
-                                    Err(e) => {
-                                        warnings.push(format!("{note}，但写回配置失败: {e:#}"))
-                                    }
-                                }
-                            } else if let Err(e) = saved {
-                                warnings.push(format!("配置规范化后写回失败: {e:#}"));
-                            }
-                        }
-                        return LoadedConfig {
-                            config: cfg,
-                            path: path.clone(),
-                            parse_error: None,
-                            warnings,
-                        };
-                    }
-                    Err(e) => {
-                        return LoadedConfig {
-                            config: Config::default(),
-                            path: path.clone(),
-                            parse_error: Some(LoadError::new(LoadErrorKind::Parse, e.to_string())),
-                            warnings: Vec::new(),
-                        };
-                    }
-                },
-                Err(e) => {
-                    return LoadedConfig {
-                        config: Config::default(),
-                        path: path.clone(),
-                        parse_error: Some(LoadError::new(
-                            LoadErrorKind::Read,
-                            format!("读取失败: {e}"),
-                        )),
-                        warnings: Vec::new(),
-                    };
-                }
-            }
-        }
-    }
-    // 新配置默认写入用户配置目录（兜底 exe 目录/工作目录），并预创建父目录
-    let preferred = {
-        #[cfg(windows)]
-        {
-            crate::platform::dirs::data_dir()
-        }
-        #[cfg(not(windows))]
-        {
-            crate::platform::dirs::config_dir().or_else(crate::platform::dirs::data_dir)
-        }
-    };
-    let target = preferred
-        .map(|d| d.join("config.toml"))
-        .or_else(|| candidates.first().cloned())
-        .unwrap_or_else(|| PathBuf::from("config.toml"));
-    let mut cfg = Config::default();
-    migrate_legacy_bypass(&mut cfg);
-    if let Err(e) = target.parent().map_or(Ok(()), std::fs::create_dir_all) {
-        return LoadedConfig {
-            config: cfg,
-            path: target,
-            parse_error: Some(LoadError::new(
-                LoadErrorKind::Dir,
-                format!("创建配置目录失败: {e}"),
-            )),
-            warnings: Vec::new(),
-        };
-    }
-    if let Err(e) = save(&target, &cfg) {
-        return LoadedConfig {
-            config: cfg,
-            path: target,
-            parse_error: Some(LoadError::new(
-                LoadErrorKind::Write,
-                format!("默认配置写入失败: {e}"),
-            )),
-            warnings: Vec::new(),
-        };
-    }
-    LoadedConfig {
-        config: cfg,
-        path: target,
-        parse_error: None,
-        warnings: Vec::new(),
-    }
-}
-
-pub fn save(path: &Path, cfg: &Config) -> Result<()> {
-    let text = toml::to_string_pretty(cfg).context("序列化配置失败")?;
-    std::fs::write(path, text).with_context(|| format!("写入 {} 失败", path.display()))?;
-    Ok(())
-}
-
 /// 生成与目标文件同目录的时间戳备份路径（不创建文件）。
 ///
-/// 文件名形如 `config.toml.bak.20261214-153000`；同秒冲突时追加 `-1`、`-2`。
+/// 文件名形如 `config.db.bak-20261214-153000`；同秒冲突时追加 `-1`、`-2`。
 pub fn backup_path(path: &Path) -> PathBuf {
     let file = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.toml".into());
+        .unwrap_or_else(|| "config.db".into());
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let mut candidate = path.with_file_name(format!("{file}.bak.{stamp}"));
+    let mut candidate = path.with_file_name(format!("{file}.bak-{stamp}"));
     let mut n = 1;
     while candidate.exists() {
-        candidate = path.with_file_name(format!("{file}.bak.{stamp}-{n}"));
+        candidate = path.with_file_name(format!("{file}.bak-{stamp}-{n}"));
         n += 1;
     }
     candidate
-}
-
-/// 把现有配置复制为时间戳备份；返回备份路径。
-pub fn backup_file(path: &Path) -> Result<PathBuf> {
-    if !path.exists() {
-        anyhow::bail!("原配置不存在，无法备份: {}", path.display());
-    }
-    let target = backup_path(path);
-    std::fs::copy(path, &target)
-        .with_context(|| format!("备份配置到 {} 失败", target.display()))?;
-    Ok(target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_rules_differ_is_true_for_rule_edits_alone() {
+        let rule = |host: &str| crate::config::RouteRule {
+            host: host.into(),
+            action: crate::config::RouteAction::Direct,
+            ..Default::default()
+        };
+        let base = Config {
+            routes: vec![rule("a.example.com"), rule("b.example.com")],
+            ..Default::default()
+        };
+
+        let mut rules_only = base.clone();
+        rules_only.routes.push(rule("c.example.com"));
+        assert!(only_rules_differ(&base, &rules_only));
+        assert!(only_rules_differ(&rules_only, &base), "反向比较也一样");
+
+        // 只是换了位置也算
+        let mut moved = base.clone();
+        moved.routes.swap(0, 1);
+        assert!(only_rules_differ(&base, &moved));
+
+        // 没有任何变化、或规则以外的字段也变了：都要按「需要重启」处理
+        assert!(!only_rules_differ(&base, &base));
+        let mut both = rules_only.clone();
+        both.general.theme = "light".into();
+        assert!(!only_rules_differ(&base, &both));
+        let mut other = base.clone();
+        other.general.theme = "light".into();
+        assert!(!only_rules_differ(&base, &other));
+    }
     #[test]
     fn tun_sanitize_constrains_values() {
         let mut cfg = Config::default();
@@ -473,21 +453,102 @@ mod tests {
     }
 
     #[test]
-    fn backup_file_copies_original_bytes() {
-        let dir = std::env::temp_dir().join(format!(
-            "proxyone-config-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, b"not valid = [").unwrap();
-        let backup = backup_file(&path).unwrap();
-        assert_eq!(std::fs::read(&backup).unwrap(), b"not valid = [");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn normalize_rule_cleans_up_a_valid_rule() {
+        let cfg = Config::default();
+        let mut raw = RouteRule {
+            host: " Example.COM. ".into(),
+            port: Some(443),
+            action: RouteAction::Cf,
+            candidates: vec![" 1.1.1.1 ".into(), "1.1.1.1".into(), "".into()],
+            test_path: "  ".into(),
+            upstream: "  ".into(),
+            ..RouteRule::default()
+        };
+        raw.legacy_use_pool = Some(true);
+        let r = normalize_rule(&cfg, &raw).unwrap();
+        assert_eq!(r.host, "example.com");
+        assert_eq!(r.port, Some(443));
+        assert_eq!(r.candidates, vec!["1.1.1.1"]);
+        assert_eq!(r.test_path, "/");
+        assert_eq!(r.upstream, "");
+        assert_eq!(r.legacy_use_pool, None);
+        assert_eq!(normalize_rule(&cfg, &r).unwrap(), r, "规范化是幂等的");
+    }
+
+    #[test]
+    fn normalize_rule_rejects_bad_input_with_the_desktop_messages() {
+        let mut cfg = Config::default();
+        cfg.upstreams[0].name = "a".into();
+        let base = RouteRule {
+            host: "example.com".into(),
+            action: RouteAction::Direct,
+            test_path: "/".into(),
+            ..RouteRule::default()
+        };
+        let check = |host: &str, port: Option<u16>, action, msg: &str| {
+            let mut r = base.clone();
+            r.host = host.into();
+            r.port = port;
+            r.action = action;
+            assert_eq!(normalize_rule(&cfg, &r).unwrap_err(), msg);
+        };
+        check("  ", None, RouteAction::Direct, "host 必填");
+        check(
+            "a/b",
+            None,
+            RouteAction::Direct,
+            "host 不能包含路径、端口或空格",
+        );
+        check(
+            "a:b",
+            None,
+            RouteAction::Direct,
+            "host 不能包含路径、端口或空格",
+        );
+        check(
+            "a b",
+            None,
+            RouteAction::Direct,
+            "host 不能包含路径、端口或空格",
+        );
+        check(
+            "a.com",
+            Some(0),
+            RouteAction::Direct,
+            "端口必须是 1–65535 的整数",
+        );
+        check("a.com", None, RouteAction::Unknown, "未知的转发动作");
+        check(
+            "*.a.com",
+            None,
+            RouteAction::Cf,
+            "CF 优选规则需要具体域名，不能使用通配符 *",
+        );
+
+        let mut r = base.clone();
+        r.strategy = Some(RouteStrategy::Unknown);
+        assert_eq!(normalize_rule(&cfg, &r).unwrap_err(), "未知的负载策略");
+
+        let mut r = base.clone();
+        r.action = RouteAction::Proxy;
+        r.upstream = "nope".into();
+        assert_eq!(normalize_rule(&cfg, &r).unwrap_err(), "上游 [nope] 不存在");
+        r.action = RouteAction::Direct;
+        assert!(normalize_rule(&cfg, &r).is_ok(), "非代理规则不检查上游");
+
+        let mut r = base.clone();
+        r.candidates = vec!["bad".into()];
+        assert_eq!(
+            normalize_rule(&cfg, &r).unwrap_err(),
+            "候选 [bad] 不是合法 IP"
+        );
+
+        let mut r = base.clone();
+        r.test_path = "health".into();
+        assert_eq!(
+            normalize_rule(&cfg, &r).unwrap_err(),
+            "测试路径必须以 / 开头"
+        );
     }
 
     fn rule(host: &str, action: RouteAction) -> RouteRule {

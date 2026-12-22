@@ -1,0 +1,759 @@
+//! 可替换的转发规则表与连接登记表：规则热更新的基础。
+//!
+//! - [`RuleTable`]：规则与版本号放在同一把锁里，读端一次加锁就能拿到一致的
+//!   「规则 + 版本」快照；
+//! - [`Verdict`] / [`verdict_of`]：不建连接的选路结论。连接登记与「这个域名会走
+//!   哪条线路」的查询共用这一份判定，顺序与引擎实际选路一致；
+//! - [`ConnRegistry`]：登记进行中的连接及其选路结论。规则变化时只取消结论变了的
+//!   连接，其余连接不受影响。
+//!
+//! 竞态上不会漏判：登记连接时在登记表锁内读取当前规则版本，版本已变就立刻重判；
+//! 换表发生在登记之前 → 登记时重判，发生在登记之后 → 被换表后的扫描覆盖。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
+
+use crate::config::{Config, RouteAction, RouteRule};
+
+/// 转发规则表：可整体替换，每次替换版本号加一。
+pub struct RuleTable {
+    inner: Mutex<(Arc<Vec<RouteRule>>, u64)>,
+}
+
+impl RuleTable {
+    /// 建表；初始版本号为 1。
+    pub fn new(rules: Vec<RouteRule>) -> Self {
+        RuleTable {
+            inner: Mutex::new((Arc::new(rules), 1)),
+        }
+    }
+
+    /// 当前的规则与版本号（两者一定一致）。
+    pub fn snapshot(&self) -> (Arc<Vec<RouteRule>>, u64) {
+        self.inner.lock().unwrap().clone()
+    }
+
+    /// 换入新规则并递增版本号，返回被换下的旧表。
+    /// 新旧内容相同则什么都不做（版本号不变），返回 `None`。
+    pub fn replace(&self, rules: Vec<RouteRule>) -> Option<(Arc<Vec<RouteRule>>, u64)> {
+        let mut guard = self.inner.lock().unwrap();
+        if *guard.0 == rules {
+            return None;
+        }
+        let old = guard.clone();
+        guard.1 += 1;
+        guard.0 = Arc::new(rules);
+        Some(old)
+    }
+}
+
+/// 一条连接（或一次查询）的选路结论：只包含决定「走哪条线路」的部分。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// 命中规则：按规则的动作走；`upstream` 是代理规则指定的上游（空 = 优先级链）。
+    /// 不含下标：同一条规则换了位置，线路没变，连接不必断开。
+    Rule {
+        action: RouteAction,
+        upstream: String,
+    },
+    /// 没有命中规则：在排除名单里，或者没有配置上游。
+    Direct,
+    /// 没有命中规则：走上游优先级链。
+    Chain,
+}
+
+/// 按 `rules` 判定 `host:port` 的选路结论，不建连接。
+/// 顺序与引擎实际选路一致：动作未知的规则视同未命中。
+pub fn verdict_of(rules: &[RouteRule], cfg: &Config, host: &str, port: u16) -> Verdict {
+    if let Some((_, rule)) = super::router::effective_rule(rules, host, port) {
+        return Verdict::Rule {
+            action: rule.action,
+            upstream: rule.upstream.clone(),
+        };
+    }
+    if super::router::is_bypassed(host, &cfg.general.bypass_hosts) || cfg.upstreams.is_empty() {
+        Verdict::Direct
+    } else {
+        Verdict::Chain
+    }
+}
+
+/// 进行中的连接登记表。
+pub struct ConnRegistry {
+    inner: Mutex<HashMap<u64, ConnEntry>>,
+    next_id: AtomicU64,
+}
+
+struct ConnEntry {
+    host: String,
+    port: u16,
+    verdict: Verdict,
+    /// 登记时（或最近一次扫描后）对应的规则版本。
+    version: u64,
+    /// 置位即取消这条连接。
+    cancel: watch::Sender<bool>,
+}
+
+impl ConnRegistry {
+    pub fn new() -> Self {
+        ConnRegistry {
+            inner: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// 登记一条连接。`recorded_version` 是选路时看到的规则版本；登记时规则已经
+    /// 换过的话就按当前规则重判，结论不同则这条连接一登记就被取消。
+    pub fn register(
+        self: &Arc<Self>,
+        rules: &RuleTable,
+        cfg: &Config,
+        host: &str,
+        port: u16,
+        verdict: Verdict,
+        recorded_version: u64,
+    ) -> ConnGuard {
+        let (cancel, rx) = watch::channel(false);
+        // 锁内读当前规则：这之后发生的换表都会被换表后的扫描看到。
+        let mut inner = self.inner.lock().unwrap();
+        let (current, version) = rules.snapshot();
+        let verdict = if recorded_version == version {
+            verdict
+        } else {
+            let now = verdict_of(&current, cfg, host, port);
+            if now != verdict {
+                let _ = cancel.send(true);
+            }
+            now
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        inner.insert(
+            id,
+            ConnEntry {
+                host: host.to_string(),
+                port,
+                verdict,
+                version,
+                cancel,
+            },
+        );
+        ConnGuard {
+            registry: Arc::clone(self),
+            id,
+            rx,
+        }
+    }
+
+    /// 规则变化后重新判定已登记的连接：版本已是当前的跳过；结论变了的取消，
+    /// 没变的把记录更新到当前版本。返回取消的连接数。
+    pub fn rescan(&self, rules: &RuleTable, cfg: &Config) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let (current, version) = rules.snapshot();
+        let mut cancelled = 0;
+        for entry in inner.values_mut() {
+            if entry.version == version {
+                continue;
+            }
+            let now = verdict_of(&current, cfg, &entry.host, entry.port);
+            entry.version = version;
+            if now != entry.verdict {
+                entry.verdict = now;
+                let _ = entry.cancel.send(true);
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+}
+
+impl Default for ConnRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 一条已登记连接的凭证：丢弃时撤销登记；规则变化后可通过它得知连接被取消。
+pub struct ConnGuard {
+    registry: Arc<ConnRegistry>,
+    id: u64,
+    rx: watch::Receiver<bool>,
+}
+
+impl ConnGuard {
+    /// 这条连接是否已被取消。
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// 等待这条连接被取消；已经取消的立即返回。
+    /// 用 `watch` 保存取消标志，取消先于等待发生也不会丢。
+    pub async fn cancelled(&mut self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            if self.rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.registry.inner.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// 在两端之间双向转发，直到任一端关闭，或这条连接因规则变化被取消。
+/// 返回（客户端 → 上游字节数，上游 → 客户端字节数）；被取消时返回 `Ok((0, 0))`。
+pub async fn relay<A, B>(
+    guard: &mut ConnGuard,
+    client: &mut A,
+    up: &mut B,
+) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::select! {
+        res = tokio::io::copy_bidirectional(client, up) => res,
+        _ = guard.cancelled() => Ok((0, 0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{RouteAction, UpstreamConfig, UpstreamKind};
+    use crate::engine::{EngineHandle, Phase};
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn rule_to(port: u16, action: RouteAction) -> RouteRule {
+        RouteRule {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            action,
+            ..RouteRule::default()
+        }
+    }
+
+    fn rule_for(host: &str, port: u16, action: RouteAction) -> RouteRule {
+        RouteRule {
+            host: host.into(),
+            port: Some(port),
+            action,
+            ..RouteRule::default()
+        }
+    }
+
+    #[test]
+    fn table_bumps_version_only_when_rules_actually_change() {
+        let table = RuleTable::new(vec![rule_for("a.test", 1, RouteAction::Direct)]);
+        assert_eq!(table.snapshot().1, 1);
+        assert!(
+            table
+                .replace(vec![rule_for("a.test", 1, RouteAction::Direct)])
+                .is_none()
+        );
+        assert_eq!(table.snapshot().1, 1);
+        let old = table.replace(vec![rule_for("a.test", 1, RouteAction::Proxy)]);
+        assert!(old.is_some());
+        let (rules, version) = table.snapshot();
+        assert_eq!(version, 2);
+        assert_eq!(rules[0].action, RouteAction::Proxy);
+    }
+
+    #[test]
+    fn verdict_follows_the_engine_routing_order() {
+        let mut cfg = Config::default();
+        cfg.general.bypass_hosts.clear();
+        let rules = vec![
+            rule_for("a.test", 1, RouteAction::Direct),
+            rule_for("b.test", 1, RouteAction::Proxy),
+            rule_for("u.test", 1, RouteAction::Unknown),
+            rule_for("off.test", 1, RouteAction::Direct),
+        ];
+        let off = vec![
+            rules[0].clone(),
+            rules[1].clone(),
+            rules[2].clone(),
+            RouteRule {
+                enabled: false,
+                ..rules[3].clone()
+            },
+        ];
+
+        // 与「这个域名走哪条线路」的查询结论逐一对应
+        for (table, host) in [
+            (&rules, "a.test"),
+            (&rules, "b.test"),
+            (&rules, "u.test"),
+            (&rules, "other.test"),
+            (&off, "off.test"),
+            (&off, "sub.off.test"),
+        ] {
+            let plan = super::super::router::plan_route_with(table, &cfg, host, 1);
+            let verdict = verdict_of(table, &cfg, host, 1);
+            match (plan, verdict) {
+                (
+                    super::super::router::RoutePlan::Rule { action, .. },
+                    Verdict::Rule { action: a, .. },
+                ) => assert_eq!(action, a, "{host}"),
+                (super::super::router::RoutePlan::DirectWithoutRule, Verdict::Direct) => {}
+                (super::super::router::RoutePlan::Chain, Verdict::Chain) => {}
+                other => panic!("{host}: {other:?}"),
+            }
+        }
+
+        // 没有命中规则：排除名单或零上游 → 直连，否则上游链
+        assert_eq!(verdict_of(&rules, &cfg, "other.test", 1), Verdict::Chain);
+        cfg.general.bypass_hosts = vec!["other.test".into()];
+        assert_eq!(verdict_of(&rules, &cfg, "other.test", 1), Verdict::Direct);
+        cfg.general.bypass_hosts.clear();
+        cfg.upstreams.clear();
+        assert_eq!(verdict_of(&rules, &cfg, "other.test", 1), Verdict::Direct);
+
+        // 结论只看决定线路的字段：规则换个位置、改测试路径，结论不变
+        let before = verdict_of(&rules, &cfg, "b.test", 1);
+        let moved = vec![rules[1].clone(), rules[0].clone()];
+        assert_eq!(verdict_of(&moved, &cfg, "b.test", 1), before);
+        let mut edited = rules[1].clone();
+        edited.test_path = "/index.html".into();
+        assert_eq!(
+            verdict_of(&[edited], &cfg, "b.test", 1),
+            Verdict::Rule {
+                action: RouteAction::Proxy,
+                upstream: String::new()
+            }
+        );
+        // 指定了另一条上游才算线路变化
+        let mut other = rules[1].clone();
+        other.upstream = "x".into();
+        assert_ne!(verdict_of(&[other], &cfg, "b.test", 1), before);
+    }
+
+    /// 测试用上下文：规则匹配之外的判定（排除名单、上游）与 `cfg` 一致。
+    fn chain_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.general.bypass_hosts.clear();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn registering_after_a_rule_change_re_judges_right_away() {
+        let rules = Arc::new(RuleTable::new(vec![rule_for(
+            "a.test",
+            1,
+            RouteAction::Direct,
+        )]));
+        let cfg = chain_cfg();
+        let registry = Arc::new(ConnRegistry::new());
+
+        // 选路时看到的是版本 1；登记之前规则已经换成了代理
+        let (snapshot, version) = rules.snapshot();
+        let stale = verdict_of(&snapshot, &cfg, "a.test", 1);
+        assert!(
+            rules
+                .replace(vec![rule_for("a.test", 1, RouteAction::Proxy)])
+                .is_some()
+        );
+
+        let mut changed = registry.register(&rules, &cfg, "a.test", 1, stale, version);
+        assert!(changed.is_cancelled());
+        // 取消先于等待发生：等待立即返回而不是挂住
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), changed.cancelled())
+                .await
+                .is_ok()
+        );
+
+        // 线路没变（例如只是挪了位置）的连接不受影响
+        let mut same = registry.register(
+            &rules,
+            &cfg,
+            "a.test",
+            1,
+            Verdict::Rule {
+                action: RouteAction::Proxy,
+                upstream: String::new(),
+            },
+            version,
+        );
+        assert!(!same.is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), same.cancelled())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rescan_cuts_only_connections_whose_verdict_changed() {
+        let rules = Arc::new(RuleTable::new(vec![
+            rule_for("a.test", 1, RouteAction::Direct),
+            rule_for("b.test", 1, RouteAction::Direct),
+        ]));
+        let cfg = chain_cfg();
+        let registry = Arc::new(ConnRegistry::new());
+        let (_, version) = rules.snapshot();
+        let direct = Verdict::Rule {
+            action: RouteAction::Direct,
+            upstream: String::new(),
+        };
+        let keep = registry.register(&rules, &cfg, "a.test", 1, direct.clone(), version);
+        let cut = registry.register(&rules, &cfg, "b.test", 1, direct.clone(), version);
+        let no_rule = registry.register(&rules, &cfg, "c.test", 2, Verdict::Chain, version);
+
+        // b 改成代理；a 不变
+        rules.replace(vec![
+            rule_for("a.test", 1, RouteAction::Direct),
+            rule_for("b.test", 1, RouteAction::Proxy),
+        ]);
+        assert_eq!(registry.rescan(&rules, &cfg), 1);
+        assert!(cut.is_cancelled());
+        assert!(!keep.is_cancelled());
+        assert!(!no_rule.is_cancelled());
+
+        // 已对齐到当前版本的连接不会被重复取消
+        assert_eq!(registry.rescan(&rules, &cfg), 0);
+        assert_eq!(registry.inner.lock().unwrap().len(), 3);
+
+        // 再次变化：这次轮到 a
+        rules.replace(vec![
+            rule_for("a.test", 1, RouteAction::Cf),
+            rule_for("b.test", 1, RouteAction::Proxy),
+        ]);
+        assert_eq!(registry.rescan(&rules, &cfg), 1);
+        assert!(keep.is_cancelled());
+        assert!(!no_rule.is_cancelled());
+
+        // 丢弃凭证即撤销登记
+        drop(keep);
+        drop(cut);
+        drop(no_rule);
+        assert!(registry.inner.lock().unwrap().is_empty());
+    }
+
+    /// 测试用配置：不碰磁盘与外网——监听临时端口、健康检查指向关闭的本机端口。
+    fn engine_config(upstream: Option<String>) -> Config {
+        let mut cfg = Config::default();
+        cfg.general.listen = "127.0.0.1:0".into();
+        cfg.general.bypass_hosts.clear();
+        cfg.general.forward_log = false;
+        cfg.health.test_url = "http://127.0.0.1:9/".into();
+        cfg.health.interval_secs = 3600;
+        cfg.health.timeout_secs = 1;
+        cfg.cf_pool.enabled = false;
+        cfg.update.auto_check = false;
+        cfg.upstreams.clear();
+        if let Some(addr) = upstream {
+            cfg.upstreams.push(UpstreamConfig {
+                name: "t".into(),
+                addr,
+                kind: UpstreamKind::Http,
+                priority: 1,
+                username: None,
+                password: None,
+            });
+        }
+        cfg
+    }
+
+    async fn serve_echo(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (mut rd, mut wr) = stream.into_split();
+                let _ = tokio::io::copy(&mut rd, &mut wr).await;
+            });
+        }
+    }
+
+    /// 最小 HTTP 上游：只处理 CONNECT——连上目标后回 200 并对拷；统计指向
+    /// `target` 的隧道数。
+    async fn serve_connect_proxy(listener: TcpListener, target: String, tunnels: Arc<AtomicUsize>) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let target = target.clone();
+            let tunnels = tunnels.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                loop {
+                    let Ok(byte) = stream.read_u8().await else {
+                        return;
+                    };
+                    head.push(byte);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                    if head.len() > 16 * 1024 {
+                        return;
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let Some(dest) = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("CONNECT "))
+                    .and_then(|rest| rest.split_whitespace().next())
+                else {
+                    return;
+                };
+                let Ok(mut up) = TcpStream::connect(dest).await else {
+                    return;
+                };
+                if stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if dest == target {
+                    tunnels.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut up).await;
+            });
+        }
+    }
+
+    /// 等引擎进入运行状态，返回它实际监听的地址。
+    async fn wait_listening(engine: &EngineHandle) -> SocketAddr {
+        for _ in 0..250 {
+            let snap = engine.snapshot();
+            if snap.phase == Phase::Running
+                && let Ok(addr) = snap.listen.parse::<SocketAddr>()
+            {
+                return addr;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("引擎没有进入运行状态: {:?}", engine.snapshot().phase);
+    }
+
+    /// 经引擎 CONNECT 到 `port`，返回已收到 200 应答的连接。
+    async fn connect_via(engine: SocketAddr, port: u16) -> TcpStream {
+        let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(engine))
+            .await
+            .expect("监听端口始终可连")
+            .expect("监听端口始终可连");
+        stream
+            .write_all(
+                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("写入 CONNECT 请求");
+        let mut head = Vec::new();
+        loop {
+            let byte = tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
+                .await
+                .expect("及时收到 CONNECT 应答")
+                .expect("读取 CONNECT 应答");
+            head.push(byte);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            head.starts_with(b"HTTP/1.1 200"),
+            "CONNECT 应答: {}",
+            String::from_utf8_lossy(&head)
+        );
+        stream
+    }
+
+    async fn round_trip(stream: &mut TcpStream, tag: &str) {
+        let text = format!("{tag}\n");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            stream.write_all(text.as_bytes()).await.expect("写入");
+            let mut echoed = vec![0u8; text.len()];
+            stream.read_exact(&mut echoed).await.expect("读回回显");
+            assert_eq!(String::from_utf8_lossy(&echoed), text);
+        })
+        .await
+        .expect("回显不应超时");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rule_change_cuts_only_the_connections_whose_route_changed() {
+        let echo_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = echo_a.local_addr().unwrap().port();
+        let port_b = echo_b.local_addr().unwrap().port();
+        tokio::spawn(serve_echo(echo_a));
+        tokio::spawn(serve_echo(echo_b));
+
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap().to_string();
+        let tunnels = Arc::new(AtomicUsize::new(0));
+        let target_b = format!("127.0.0.1:{port_b}");
+        tokio::spawn(serve_connect_proxy(proxy, target_b, tunnels.clone()));
+
+        // a 走直连规则，b 走代理规则（经上面的最小上游）
+        let mut cfg = engine_config(Some(proxy_addr));
+        cfg.routes = vec![
+            rule_to(port_a, RouteAction::Direct),
+            rule_to(port_b, RouteAction::Proxy),
+        ];
+        let mut engine = EngineHandle::new(&cfg);
+        engine.start(cfg);
+        let listen = wait_listening(&engine).await;
+
+        let mut conn_a = connect_via(listen, port_a).await;
+        let mut conn_b = connect_via(listen, port_b).await;
+        round_trip(&mut conn_a, "a-1").await;
+        round_trip(&mut conn_b, "b-1").await;
+        assert_eq!(tunnels.load(Ordering::SeqCst), 1);
+
+        // 只把 b 的规则改成直连：不重启引擎
+        let rules = vec![
+            rule_to(port_a, RouteAction::Direct),
+            rule_to(port_b, RouteAction::Direct),
+        ];
+        let (engine, cut) = tokio::task::spawn_blocking(move || {
+            let cut = engine.set_rules(rules);
+            (engine, cut)
+        })
+        .await
+        .unwrap();
+        assert_eq!(cut, Some(1), "只应断开 b 这一条连接");
+
+        // 受影响的连接被断开
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(3), conn_b.read(&mut buf))
+            .await
+            .expect("b 连接应及时被断开")
+            .expect("b 连接被断开表现为对端关闭");
+        assert_eq!(n, 0);
+
+        // 另一条连接的数据不中断
+        round_trip(&mut conn_a, "a-2").await;
+
+        // 新连接按新规则走：b 直连，不再经过上游
+        let mut conn_b2 = connect_via(listen, port_b).await;
+        round_trip(&mut conn_b2, "b-2").await;
+        assert_eq!(tunnels.load(Ordering::SeqCst), 1, "新连接不应再经过上游");
+
+        // a 的规则没变：再建一条 a 连接，命中次数在原有基础上累加
+        drop(connect_via(listen, port_a).await);
+
+        // 监听没有重启过：规则表与实际选路一致，日志只多一行
+        let snap = engine.snapshot();
+        assert_eq!(snap.phase, Phase::Running);
+        assert_eq!(snap.listen, listen.to_string());
+        let updates = snap
+            .logs
+            .iter()
+            .filter(|entry| entry.msg.contains("转发规则已更新"))
+            .count();
+        assert_eq!(updates, 1);
+        // 命中统计：内容没变的规则保留，变了的清零后重新计数
+        assert_eq!(snap.rules.len(), 2);
+        assert_eq!(
+            snap.rules[0].hits, 2,
+            "a 规则没变：原有的 1 次保留，新连接累加为 2"
+        );
+        assert_eq!(snap.rules[1].hits, 1, "b 规则变了，只计新连接");
+
+        // 内容相同的规则再提交一次：不算更新，也不记日志
+        let again = tokio::task::spawn_blocking(move || {
+            let cut = engine.set_rules(vec![
+                rule_to(port_a, RouteAction::Direct),
+                rule_to(port_b, RouteAction::Direct),
+            ]);
+            (engine, cut)
+        })
+        .await
+        .unwrap();
+        let (mut engine, cut) = again;
+        assert_eq!(cut, Some(0));
+        round_trip(&mut conn_a, "a-3").await;
+        round_trip(&mut conn_b2, "b-3").await;
+        let updates = engine
+            .snapshot()
+            .logs
+            .iter()
+            .filter(|entry| entry.msg.contains("转发规则已更新"))
+            .count();
+        assert_eq!(updates, 1);
+
+        engine.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn apply_config_hot_updates_rules_but_restarts_for_anything_else() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        tokio::spawn(serve_echo(echo));
+
+        let mut cfg = engine_config(None);
+        cfg.routes = vec![rule_to(port, RouteAction::Direct)];
+        let mut engine = EngineHandle::new(&cfg);
+        engine.start(cfg.clone());
+        let listen = wait_listening(&engine).await;
+        let mut conn = connect_via(listen, port).await;
+        round_trip(&mut conn, "1").await;
+
+        // 只改规则：不重启，路由结果没变的在途连接不断
+        let mut next = cfg.clone();
+        next.routes.push(rule_to(port + 1, RouteAction::Direct));
+        let old = cfg.clone();
+        let applied = next.clone();
+        let (e, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = engine.apply_config(&old, &next, true);
+            (engine, outcome)
+        })
+        .await
+        .unwrap();
+        let mut engine = e;
+        assert_eq!(outcome, (false, true));
+        round_trip(&mut conn, "2").await;
+        assert_eq!(engine.snapshot().listen, listen.to_string(), "监听没有重启");
+
+        // 规则以外的字段变了：重启引擎，在途连接随之断开
+        let mut next2 = applied.clone();
+        next2.general.forward_log = true;
+        let running = next2.clone();
+        let (e, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = engine.apply_config(&applied, &next2, true);
+            (engine, outcome)
+        })
+        .await
+        .unwrap();
+        let mut engine = e;
+        assert_eq!(outcome, (true, false));
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf))
+            .await
+            .expect("重启后旧连接应及时被断开")
+            .expect("旧连接被断开表现为对端关闭");
+        assert_eq!(n, 0);
+        wait_listening(&engine).await;
+
+        // 引擎没在运行：不动引擎，等下次启动时自然用新配置
+        let stopped = tokio::task::spawn_blocking(move || {
+            engine.stop();
+            let outcome = engine.apply_config(&running, &cfg, true);
+            (engine, outcome)
+        })
+        .await
+        .unwrap();
+        let (engine, outcome) = stopped;
+        assert_eq!(outcome, (false, false));
+        assert!(!engine.is_running());
+    }
+}

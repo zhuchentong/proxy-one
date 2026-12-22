@@ -6,12 +6,13 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use crate::config::Config;
+use crate::config::{Config, RouteRule};
 use crate::platform::tun_embed::TunEmbedHandle;
 use crate::platform::tun_exempt::ExemptWatcher;
 use crate::platform::tun_routes_spec::TunRouteSpec;
 
 use super::health;
+use super::rules::RuleTable;
 use super::server;
 use super::state::{EngineCtx, LogLevel, Phase, StateStore};
 
@@ -26,6 +27,8 @@ pub struct EngineHandle {
     test_tx: Option<mpsc::UnboundedSender<()>>,
     pool_tx: Option<mpsc::UnboundedSender<()>>,
     rule_test_tx: Option<mpsc::UnboundedSender<usize>>,
+    /// 规则热更新通道：把新规则表交给运行中的引擎（不在 = 引擎未运行）。
+    rules_tx: Option<mpsc::UnboundedSender<(Vec<RouteRule>, std::sync::mpsc::Sender<usize>)>>,
 }
 
 impl EngineHandle {
@@ -36,6 +39,7 @@ impl EngineHandle {
             test_tx: None,
             pool_tx: None,
             rule_test_tx: None,
+            rules_tx: None,
         }
     }
 
@@ -82,7 +86,7 @@ impl EngineHandle {
         matches!(self.state.phase(), Phase::Running | Phase::Starting)
     }
 
-    pub fn start(&mut self, cfg: Config) {
+    pub fn start(&mut self, mut cfg: Config) {
         // 引擎线程可能已自行结束（例如端口绑定失败），此时允许重新启动。
         let finished = self
             .worker
@@ -97,8 +101,11 @@ impl EngineHandle {
             return;
         }
 
+        // 规则放进可替换的规则表：启动配置里的规则表从此为空，选路只读规则表。
+        let rules = std::mem::take(&mut cfg.routes);
         let cfg = Arc::new(cfg);
         self.state = Arc::new(StateStore::new(&cfg));
+        self.state.realign_rules(&[], &rules);
         let state = self.state.clone();
         state.log(
             LogLevel::Info,
@@ -114,6 +121,14 @@ impl EngineHandle {
         let (test_tx, test_rx) = mpsc::unbounded_channel();
         let (pool_tx, pool_rx) = mpsc::unbounded_channel();
         let (rule_test_tx, rule_test_rx) = mpsc::unbounded_channel();
+        let (rules_tx, rules_rx) = mpsc::unbounded_channel();
+        let channels = EngineChannels {
+            test_rx,
+            pool_rx,
+            rule_test_rx,
+            rules_rx,
+            stop_rx,
+        };
         let spawn_result = std::thread::Builder::new()
             .name("proxyone-engine".into())
             .spawn(move || {
@@ -128,14 +143,7 @@ impl EngineHandle {
                         return;
                     }
                 };
-                rt.block_on(engine_main(
-                    cfg,
-                    state,
-                    test_rx,
-                    pool_rx,
-                    rule_test_rx,
-                    stop_rx,
-                ));
+                rt.block_on(engine_main(cfg, state, rules, channels));
                 rt.shutdown_timeout(Duration::from_secs(1));
                 let _ = done_tx.send(());
             });
@@ -145,6 +153,7 @@ impl EngineHandle {
                 self.test_tx = Some(test_tx);
                 self.pool_tx = Some(pool_tx);
                 self.rule_test_tx = Some(rule_test_tx);
+                self.rules_tx = Some(rules_tx);
             }
             Err(e) => {
                 self.state
@@ -153,11 +162,40 @@ impl EngineHandle {
         }
     }
 
+    /// 热更新转发规则：规则表整体替换，不重启监听；返回被断开的连接数。
+    ///
+    /// 引擎没在运行（或引擎线程没有应答）时返回 `None`，调用方改走重启。
+    pub fn set_rules(&self, rules: Vec<RouteRule>) -> Option<usize> {
+        let tx = self.rules_tx.as_ref()?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send((rules, reply_tx)).ok()?;
+        reply_rx.recv_timeout(Duration::from_secs(2)).ok()
+    }
+
+    /// 让引擎从 `old` 切换到 `new`；`restart` 为 true 且引擎在运行时才会动引擎。
+    ///
+    /// 只有转发规则不同 → 热更新（[`Self::set_rules`]）；其余情况（或引擎没应答）→ 停/启。
+    /// 返回 `(是否重启了引擎, 是否即时生效)`；没动引擎时两者都是 false。
+    pub fn apply_config(&mut self, old: &Config, new: &Config, restart: bool) -> (bool, bool) {
+        if !restart || !self.is_running() {
+            return (false, false);
+        }
+        if crate::config::only_rules_differ(old, new)
+            && self.set_rules(new.routes.clone()).is_some()
+        {
+            return (false, true);
+        }
+        self.stop();
+        self.start(new.clone());
+        (true, false)
+    }
+
     /// 停止引擎并等待线程退出；线程卡死时最多阻塞 8 秒后放弃等待。
     pub fn stop(&mut self) {
         self.test_tx = None;
         self.pool_tx = None;
         self.rule_test_tx = None;
+        self.rules_tx = None;
         if let Some(w) = self.worker.take() {
             let _ = w.stop_tx.send(true);
             let _ = w.done_rx.recv_timeout(Duration::from_secs(8));
@@ -213,14 +251,39 @@ async fn tun_teardown(rt: TunRuntime, drain_secs: u64, state: &Arc<StateStore>) 
     .await;
 }
 
-async fn engine_main(
-    cfg: Arc<Config>,
-    state: Arc<StateStore>,
+/// 串行应用规则热更新：每条更新在引擎线程里完成后才答复调用方。
+async fn rules_loop(
+    ctx: Arc<EngineCtx>,
+    mut rx: mpsc::UnboundedReceiver<(Vec<RouteRule>, std::sync::mpsc::Sender<usize>)>,
+) {
+    while let Some((rules, reply)) = rx.recv().await {
+        let cut = ctx.set_rules(rules);
+        let _ = reply.send(cut);
+    }
+}
+
+/// 引擎线程这头的各个控制通道；发送端留在 [`EngineHandle`] 上。
+struct EngineChannels {
     test_rx: mpsc::UnboundedReceiver<()>,
     pool_rx: mpsc::UnboundedReceiver<()>,
     rule_test_rx: mpsc::UnboundedReceiver<usize>,
-    mut stop_rx: watch::Receiver<bool>,
+    rules_rx: mpsc::UnboundedReceiver<(Vec<RouteRule>, std::sync::mpsc::Sender<usize>)>,
+    stop_rx: watch::Receiver<bool>,
+}
+
+async fn engine_main(
+    cfg: Arc<Config>,
+    state: Arc<StateStore>,
+    rules: Vec<RouteRule>,
+    channels: EngineChannels,
 ) {
+    let EngineChannels {
+        test_rx,
+        pool_rx,
+        rule_test_rx,
+        rules_rx,
+        mut stop_rx,
+    } = channels;
     state.set_phase(Phase::Starting, &cfg.general.listen, None);
     let listener = match TcpListener::bind(&cfg.general.listen).await {
         Ok(l) => l,
@@ -239,7 +302,13 @@ async fn engine_main(
         .unwrap_or_else(|_| cfg.general.listen.clone());
 
     let (health_tx, health_rx) = mpsc::unbounded_channel();
-    let ctx = EngineCtx::new(cfg.clone(), state.clone(), health_tx.clone());
+    let rule_count = rules.len();
+    let ctx = EngineCtx::with_rules(
+        cfg.clone(),
+        state.clone(),
+        health_tx.clone(),
+        Arc::new(RuleTable::new(rules)),
+    );
 
     state.set_phase(Phase::Running, &addr, None);
     state.log(
@@ -249,10 +318,10 @@ async fn engine_main(
     if cfg.upstreams.is_empty() {
         state.log(LogLevel::Warn, "未配置任何上游，请求将全部直连");
     }
-    if !cfg.routes.is_empty() {
+    if rule_count > 0 {
         state.log(
             LogLevel::Info,
-            format!("转发规则 {} 条（first-match）", cfg.routes.len()),
+            format!("转发规则 {rule_count} 条（first-match）"),
         );
     }
 
@@ -270,6 +339,7 @@ async fn engine_main(
         rule_test_rx,
         stop_rx.clone(),
     ));
+    let rules_task = tokio::spawn(rules_loop(ctx.clone(), rules_rx));
     let _ = health_tx.send(()); // 启动即做一轮健康检查
 
     // ---- TUN 模式：前置检查 → 数据面 + 路由 + 出站打标 + 上游豁免（失败降级为纯代理模式） ----
@@ -366,6 +436,7 @@ async fn engine_main(
     rates.abort();
     cf.abort();
     rule_test.abort();
+    rules_task.abort();
     tokio::time::sleep(Duration::from_millis(150)).await;
     state.log(LogLevel::Info, "引擎已停止");
     state.set_phase(Phase::Stopped, &addr, None);

@@ -266,7 +266,7 @@ impl TrayHandle {
         // TUN 仅 Linux 支持；非 Linux 显示为禁用项
         let tun_item = CheckMenuItem::new("TUN 模式", cfg!(target_os = "linux"), false, None);
         let test_item = MenuItem::new("测试全部上游", true, None);
-        let open_cfg_item = MenuItem::new("打开配置文件", true, None);
+        let open_cfg_item = MenuItem::new("打开配置所在目录", true, None);
         #[cfg(unix)]
         let stop_daemon_item = MenuItem::new("停止代理服务", true, None);
         let quit_item = MenuItem::new("退出", true, None);

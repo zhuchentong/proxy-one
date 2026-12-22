@@ -5,20 +5,20 @@
 //! 定义在 `proxyone-core`，这里 re-export 以保持 `client::IncidentalChange` 路径不变。
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod config_cmd;
 mod local;
 #[cfg(unix)]
 mod remote;
 
+pub use config_cmd::{ImportReport, export_config, import_config};
 pub use local::LocalBackend;
 #[cfg(unix)]
 pub use remote::RemoteBackend;
 
-use std::path::PathBuf;
-
-use proxyone_core::config::{Config, LoadError};
+use proxyone_core::config::Config;
 use proxyone_core::engine::{EngineHandle, Snapshot, TimelineCell};
 use proxyone_protocol::{
-    ActionOutcomeWire, DaemonNoticeKind, StateResponse, ToastTone, UpdateStatusWire,
+    ActionOutcomeWire, DaemonNoticeKind, NoticeWire, StateResponse, ToastTone, UpdateStatusWire,
 };
 
 pub use proxyone_core::{IncidentalChange, ReloadInfo};
@@ -29,16 +29,20 @@ pub use remote::{
     tray_toggle_sysproxy_direct, tray_toggle_tun_direct,
 };
 
+/// 保存配置的结果。
+///
+/// - `restarted`：引擎原先在运行，已按新配置重启，现有连接已断开；
+/// - `applied_live`：只改了转发规则，新规则已在运行中的引擎上即时生效，没有重启；
+/// - `revision`：保存后配置库里的版本号，下一次保存要以它为基线。
 #[derive(Debug, Clone)]
 pub struct SaveOutcome {
-    pub backup: Option<PathBuf>,
     pub restarted: bool,
+    pub applied_live: bool,
     pub revision: u64,
 }
 
 #[derive(Debug, Clone)]
 pub enum SaveError {
-    NeedsConfirm,
     Conflict(String),
     VersionMismatch(String),
     Message(String),
@@ -86,7 +90,6 @@ pub enum BackendEvent {
         config: Config,
         cfg_path: String,
         warnings: Vec<String>,
-        parse_error: Option<LoadError>,
     },
     Toast {
         tone: ToastTone,
@@ -108,18 +111,10 @@ pub enum Backend {
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 impl Backend {
-    pub fn local(
-        engine: EngineHandle,
-        cfg_path: PathBuf,
-        persisted_cfg: Config,
-        parse_error: Option<LoadError>,
-    ) -> Self {
-        Backend::Local(LocalBackend::new(
-            engine,
-            cfg_path,
-            persisted_cfg,
-            parse_error,
-        ))
+    /// 本地模式：本进程同时负责引擎与配置库。`engine` 由调用方创建，
+    /// 配置库、当前配置与启动提示都来自 [`proxyone_core::store::Boot`]。
+    pub fn local(engine: EngineHandle, boot: proxyone_core::store::Boot) -> Self {
+        Backend::Local(LocalBackend::new(engine, boot))
     }
 
     #[cfg(unix)]
@@ -283,13 +278,12 @@ impl Backend {
     pub fn save_config(
         &mut self,
         cfg: &Config,
-        confirm_overwrite: bool,
         restart_if_running: bool,
     ) -> Result<SaveOutcome, SaveError> {
         match self {
-            Backend::Local(l) => l.save_config(cfg, confirm_overwrite, restart_if_running),
+            Backend::Local(l) => l.save_config(cfg, restart_if_running),
             #[cfg(unix)]
-            Backend::Remote(r) => r.save_config(cfg, confirm_overwrite, restart_if_running),
+            Backend::Remote(r) => r.save_config(cfg, restart_if_running),
         }
     }
 
@@ -301,11 +295,44 @@ impl Backend {
         }
     }
 
+    /// 取回后台当前的配置与版本号（配置的唯一来源是配置库，保存撞车后用它重读）。
     pub fn reload_config(&mut self) -> Result<ReloadInfo, String> {
         match self {
-            Backend::Local(_) => Err("本地模式无需重载".into()),
+            Backend::Local(l) => Ok(l.reload_config()),
             #[cfg(unix)]
             Backend::Remote(r) => r.reload_config(),
+        }
+    }
+
+    /// 后台等着展示的提示（配置迁移的结果、降级期间被改过的旧文件等）。
+    pub fn notices(&self) -> Vec<NoticeWire> {
+        match self {
+            Backend::Local(l) => l.notices(),
+            #[cfg(unix)]
+            Backend::Remote(r) => r.initial_state().map(|s| s.notices).unwrap_or_default(),
+        }
+    }
+
+    /// 确认这些提示已看过，后台据此清除。
+    pub fn notice_ack(&mut self, ids: &[i64]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Backend::Local(l) => l.notice_ack(ids),
+            #[cfg(unix)]
+            Backend::Remote(r) => r.notice_ack(ids),
+        }
+    }
+
+    /// 配置数据库的位置；尚未连上后台时为 `None`。
+    pub fn db_path(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Backend::Local(l) => Some(l.db_path().to_path_buf()),
+            #[cfg(unix)]
+            Backend::Remote(r) => r
+                .initial_state()
+                .map(|s| std::path::PathBuf::from(s.cfg_path)),
         }
     }
 

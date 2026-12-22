@@ -20,16 +20,15 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
-
-use proxyone_core::config::{self, Config, LoadError, LoadErrorKind, LoadedConfig};
-use proxyone_core::engine::{EngineHandle, LogEntry, Phase, Snapshot};
+use proxyone_core::IncidentalChange;
+use proxyone_core::config::{self, Config, RouteAction, RouteRule};
+use proxyone_core::engine::{EngineHandle, LogEntry, Phase, RoutePlan, Snapshot, plan_route};
+use proxyone_core::store::{self, Boot, Updated};
 use proxyone_core::update;
-use proxyone_core::{IncidentalChange, ReloadInfo};
 use proxyone_protocol::{
-    Action, ActionOutcomeWire, ClientMessage, DaemonNoticeKind, ErrorCode, PROTO_VERSION,
-    ProtocolError, RuntimeView, SaveOutcomeWire, ServerMessage, StateResponse, ToastTone,
-    UpdateStatusWire, UpdateUiWire, timeline_to_wire,
+    Action, ActionOutcomeWire, ClientMessage, DaemonNoticeKind, ErrorCode, NoticeWire,
+    PROTO_VERSION, ProtocolError, RuleLookupWire, RuntimeView, SaveOutcomeWire, ServerMessage,
+    StateResponse, ToastTone, UpdateStatusWire, UpdateUiWire, timeline_to_wire,
 };
 
 /// systemd 托管下更新/显式重启使用的非零退出码，`Restart=on-failure` 拉起新进程。
@@ -91,7 +90,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(daemon_instance: u64, cfg_path: &Path) -> Self {
+    fn new(daemon_instance: u64, db_path: &Path) -> Self {
         let snapshot = Snapshot {
             phase: Phase::Stopped,
             listen: String::new(),
@@ -119,9 +118,9 @@ impl Shared {
         let state = StateResponse {
             runtime_view: view,
             config: Config::default(),
-            cfg_path: cfg_path.to_string_lossy().into_owned(),
+            cfg_path: db_path.to_string_lossy().into_owned(),
             warnings: Vec::new(),
-            parse_error: None,
+            notices: Vec::new(),
             config_revision: 0,
             log_epoch: 1,
         };
@@ -210,28 +209,6 @@ struct ViewSig {
     log_epoch: u64,
 }
 
-// ---------- 配置文件状态（自写抑制） ----------
-
-#[derive(Clone, PartialEq, Eq)]
-struct FileState {
-    mtime: Option<SystemTime>,
-    len: u64,
-    hash: [u8; 32],
-}
-
-fn file_state(path: &Path) -> Option<FileState> {
-    let meta = std::fs::metadata(path).ok()?;
-    let bytes = std::fs::read(path).ok()?;
-    let digest = Sha256::digest(&bytes);
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&digest);
-    Some(FileState {
-        mtime: meta.modified().ok(),
-        len: bytes.len() as u64,
-        hash,
-    })
-}
-
 fn overlap_len(old: &[LogEntry], new: &[LogEntry]) -> usize {
     let max = old.len().min(new.len());
     for k in (1..=max).rev() {
@@ -242,16 +219,57 @@ fn overlap_len(old: &[LogEntry], new: &[LogEntry]) -> usize {
     0
 }
 
+/// `RuleLookup` 的答复：这个域名命中哪条规则、引擎运行时会走哪条线路。
+/// 没有规则命中时，`action` 是引擎实际会走的线路（排除名单或没有上游 → 直连，否则上游链）。
+fn rule_lookup(cfg: &Config, host: &str, port: u16, engine_running: bool) -> RuleLookupWire {
+    let (rule, action) = match plan_route(cfg, host, port) {
+        RoutePlan::Rule { index, action } => (Some(index), action),
+        RoutePlan::DirectWithoutRule => (None, RouteAction::Direct),
+        RoutePlan::Chain => (None, RouteAction::Proxy),
+    };
+    RuleLookupWire {
+        rule,
+        action,
+        engine_running,
+    }
+}
+
+/// 把一次命令的错误包成给客户端的回复。
+fn error_reply(id: u64, error: ProtocolError) -> (ServerMessage, Option<i32>) {
+    (ServerMessage::Error { id, error }, None)
+}
+
+/// 一行请求不是本版本认识的 `ClientMessage` 时，回给客户端的 `(id, 说明)`。
+///
+/// 尽量带回请求自己的 `id`：新版本客户端把新请求发给旧版本后台时能立刻拿到答复，
+/// 而不是等到超时。区分「合法 JSON 但不认识的请求类型」与「根本不是合法请求」。
+fn describe_unreadable_request(line: &str, err: &serde_json::Error) -> (u64, String) {
+    let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+    let id = parsed
+        .as_ref()
+        .and_then(|v| v.get("id").and_then(serde_json::Value::as_u64))
+        .unwrap_or(0);
+    let message = match parsed {
+        Some(v) if v.is_object() => "不支持的请求类型（后台服务版本过旧）".to_string(),
+        _ => format!("请求 JSON 无法解析: {err}"),
+    };
+    (id, message)
+}
+
 // ---------- DaemonCore ----------
 
 pub struct DaemonCore {
     engine: EngineHandle,
     config: Config,
-    cfg_path: PathBuf,
+    db_path: PathBuf,
+    /// 配置库；`None` 表示不可用（见 [`store::STORE_UNAVAILABLE_HINT`]），此时保存一律失败。
+    store: Option<store::Store>,
+    /// 界面要展示的提示（库里的 + 库不可写时由内存保管的）。
+    notices_cache: Vec<NoticeWire>,
+    /// 库不可用或只读时，提示只能留在内存里；id 用负数，不与库里的冲突。
+    mem_notices: Vec<(i64, String)>,
     warnings: Vec<String>,
-    parse_error: Option<LoadError>,
     config_revision: u64,
-    config_file: Option<FileState>,
     log_epoch: u64,
     logs_tracker: Vec<LogEntry>,
     log_seq: u64,
@@ -272,9 +290,30 @@ pub struct DaemonCore {
 }
 
 impl DaemonCore {
-    fn new(loaded: LoadedConfig, is_systemd: bool, exe_path: PathBuf) -> Self {
-        let cfg = loaded.config;
-        let cfg_path = loaded.path;
+    fn new(boot: Boot, is_systemd: bool, exe_path: PathBuf) -> Self {
+        let Boot {
+            store,
+            db_path,
+            config: cfg,
+            revision,
+            log,
+            warnings,
+            pending_notices,
+        } = boot;
+        for line in log.iter().chain(pending_notices.iter()) {
+            eprintln!("[提示] {line}");
+        }
+        let mem_notices: Vec<(i64, String)> = pending_notices
+            .iter()
+            .enumerate()
+            .map(|(i, text)| (-(i as i64 + 1), text.clone()))
+            .collect();
+        let mut store = store;
+        let notices_cache = Self::collect_notices(store.as_mut(), &mem_notices);
+        // 落库的提示也要进后台日志：界面还没连上时，日志是唯一能看到它的地方。
+        for notice in notices_cache.iter().filter(|notice| notice.id > 0) {
+            eprintln!("[提示] {}", notice.text);
+        }
         proxyone_core::platform::sysproxy::restore_pending(&cfg.general.listen);
         proxyone_core::platform::autostart::remove_legacy();
         if proxyone_core::platform::autostart::is_enabled()
@@ -288,15 +327,15 @@ impl DaemonCore {
         let tun_cap_disk = proxyone_core::platform::tun_auth::file_has_tun_cap(&exe_path);
         let autostart = proxyone_core::platform::autostart::is_enabled();
         let sysproxy_on = cfg.general.sysproxy;
-        let config_file = file_state(&cfg_path);
         let mut core = Self {
             engine: EngineHandle::new(&cfg),
             config: cfg,
-            cfg_path,
-            warnings: loaded.warnings,
-            parse_error: loaded.parse_error,
-            config_revision: 0,
-            config_file,
+            db_path,
+            store,
+            notices_cache,
+            mem_notices,
+            warnings,
+            config_revision: revision,
             log_epoch: 1,
             logs_tracker: Vec::new(),
             log_seq: 0,
@@ -335,8 +374,8 @@ impl DaemonCore {
         self.engine.stop();
     }
 
-    fn cfg_path_string(&self) -> String {
-        self.cfg_path.to_string_lossy().into_owned()
+    fn db_path_string(&self) -> String {
+        self.db_path.to_string_lossy().into_owned()
     }
 
     fn update_gateway(&self) -> Option<String> {
@@ -355,36 +394,62 @@ impl DaemonCore {
         shared.broadcast(ServerMessage::ConfigChanged {
             revision: self.config_revision,
             config: self.config.clone(),
-            cfg_path: self.cfg_path_string(),
+            cfg_path: self.db_path_string(),
             warnings: self.warnings.clone(),
-            parse_error: self.parse_error.clone(),
         });
     }
 
-    /// 写入配置文件（含自写抑制状态更新）并递增 revision、广播 ConfigChanged。
-    /// `restart` 为 true 且引擎运行中时停/启引擎应用新配置。
+    /// 取可写的配置库；不可用时给出用户看得懂的原因。
+    fn writable_store(&mut self) -> Result<&mut store::Store, ProtocolError> {
+        let st = self
+            .store
+            .as_mut()
+            .ok_or_else(|| ProtocolError::failed(store::STORE_UNAVAILABLE_HINT))?;
+        if !st.is_writable() {
+            return Err(ProtocolError::failed(store::READ_ONLY_HINT));
+        }
+        Ok(st)
+    }
+
+    /// 把一份新配置整体写入配置库；落盘后更新内存并广播 ConfigChanged，
+    /// `restart` 为 true 且引擎运行中时让引擎应用新配置（只有规则变了就热更新，否则重启）。
     fn commit_config(
         &mut self,
         shared: &Shared,
         new_cfg: Config,
         restart: bool,
-    ) -> Result<(bool, u64), ProtocolError> {
-        config::save(&self.cfg_path, &new_cfg)
-            .map_err(|e| ProtocolError::failed(format!("保存配置失败: {e:#}")))?;
-        self.config_file = file_state(&self.cfg_path);
-        self.config = new_cfg;
-        self.parse_error = None;
-        self.warnings.clear();
-        self.config_revision += 1;
+    ) -> Result<SaveOutcomeWire, ProtocolError> {
+        let base = self.config_revision;
+        let revision = self
+            .writable_store()?
+            .replace_all(&new_cfg, Some(base))
+            .map_err(|e| ProtocolError::failed(format!("保存配置失败: {e}")))?;
+        Ok(self.apply_config_change(shared, new_cfg, revision, restart, Vec::new()))
+    }
+
+    /// 配置已经落盘：切换内存里的配置、更新版本号并广播；需要时让运行中的引擎应用新配置。
+    /// 返回应用结果，回给发起保存的一方。
+    fn apply_config_change(
+        &mut self,
+        shared: &Shared,
+        new_cfg: Config,
+        revision: u64,
+        restart: bool,
+        warnings: Vec<String>,
+    ) -> SaveOutcomeWire {
+        let old = std::mem::replace(&mut self.config, new_cfg);
+        self.warnings = warnings;
+        self.config_revision = revision;
         self.broadcast_config_changed(shared);
-        let mut restarted = false;
-        if restart && self.engine.is_running() {
-            self.engine.stop();
-            self.engine.start(self.config.clone());
+        let (restarted, applied_live) = self.engine.apply_config(&old, &self.config, restart);
+        if restarted {
             self.bump_log_epoch();
-            restarted = true;
         }
-        Ok((restarted, self.config_revision))
+        SaveOutcomeWire {
+            restarted,
+            applied_live,
+            revision,
+        }
     }
 
     fn save_config(
@@ -392,7 +457,6 @@ impl DaemonCore {
         shared: &Shared,
         base_revision: u64,
         cfg: &Config,
-        confirm_overwrite: bool,
         restart_if_running: bool,
     ) -> Result<SaveOutcomeWire, ProtocolError> {
         proxyone_core::util::validate_listen(&cfg.general.listen)
@@ -401,36 +465,12 @@ impl DaemonCore {
             return Err(ProtocolError::new(
                 ErrorCode::Conflict,
                 format!(
-                    "配置已被后台或外部修改（当前 revision {}，请求基线 {}），请重新加载或确认覆盖",
+                    "配置已被其他操作修改（当前版本 {}，请求基于 {}），请重新加载后重试",
                     self.config_revision, base_revision
                 ),
             ));
         }
-        if self.parse_error.is_some() && !confirm_overwrite {
-            return Err(ProtocolError::new(
-                ErrorCode::NeedsConfirm,
-                "配置文件解析失败，需要确认覆盖并备份",
-            ));
-        }
-        let backup = if self
-            .parse_error
-            .as_ref()
-            .is_some_and(|e| e.kind == LoadErrorKind::Parse)
-            && self.cfg_path.exists()
-        {
-            Some(
-                config::backup_file(&self.cfg_path)
-                    .map_err(|e| ProtocolError::failed(format!("备份原配置失败: {e:#}")))?,
-            )
-        } else {
-            None
-        };
-        let (restarted, revision) = self.commit_config(shared, cfg.clone(), restart_if_running)?;
-        Ok(SaveOutcomeWire {
-            backup: backup.map(|p| p.to_string_lossy().into_owned()),
-            restarted,
-            revision,
-        })
+        self.commit_config(shared, cfg.clone(), restart_if_running)
     }
 
     fn persist_incidental(
@@ -438,102 +478,152 @@ impl DaemonCore {
         shared: &Shared,
         change: &IncidentalChange,
         restart: bool,
-    ) -> Result<(bool, u64), ProtocolError> {
-        if self.parse_error.is_some() {
-            return Err(ProtocolError::failed(
-                "配置尚未修复，请先使用「保存并应用」完成覆盖",
-            ));
-        }
+    ) -> Result<SaveOutcomeWire, ProtocolError> {
         let mut cfg = self.config.clone();
         change.apply_to(&mut cfg);
         self.commit_config(shared, cfg, restart)
     }
 
-    /// 读取磁盘配置并应用（外部修改/显式 ReloadConfig）。
-    fn apply_disk_config(&mut self, shared: &Shared, toast: Option<&str>) -> ReloadInfo {
-        let text = match std::fs::read_to_string(&self.cfg_path) {
-            Ok(t) => t,
-            Err(e) => {
-                let err = LoadError::new(LoadErrorKind::Read, format!("读取配置文件失败: {e}"));
-                self.config_file = file_state(&self.cfg_path);
-                self.parse_error = Some(err.clone());
-                self.broadcast_config_changed(shared);
-                return ReloadInfo {
-                    config: self.config.clone(),
-                    revision: self.config_revision,
-                    warnings: self.warnings.clone(),
-                    parse_error: Some(err),
-                };
-            }
-        };
-        let mut cfg: Config = match toml::from_str(&text) {
-            Ok(c) => c,
-            Err(e) => {
-                let err = LoadError::new(LoadErrorKind::Parse, format!("解析配置失败: {e}"));
-                self.config_file = file_state(&self.cfg_path);
-                self.parse_error = Some(err.clone());
-                self.broadcast_config_changed(shared);
-                return ReloadInfo {
-                    config: self.config.clone(),
-                    revision: self.config_revision,
-                    warnings: self.warnings.clone(),
-                    parse_error: Some(err),
-                };
-            }
-        };
-        let warnings = config::sanitize(&mut cfg);
-        let changed = cfg != self.config;
-        self.config = cfg;
-        self.warnings = warnings;
-        self.parse_error = None;
-        self.config_file = file_state(&self.cfg_path);
-        self.config_revision += 1;
-        self.broadcast_config_changed(shared);
-        if changed && self.engine.is_running() {
-            self.engine.stop();
-            self.engine.start(self.config.clone());
-            self.bump_log_epoch();
-        }
-        if let Some(msg) = toast {
-            shared.broadcast(ServerMessage::Toast {
-                tone: ToastTone::Ok,
-                message: msg.into(),
-            });
-        }
-        ReloadInfo {
-            config: self.config.clone(),
-            revision: self.config_revision,
-            warnings: self.warnings.clone(),
-            parse_error: None,
-        }
+    /// 规则表已经在配置库里改好：切换内存里的规则表、更新版本号并广播；
+    /// 规则确实变了且引擎运行中时即时生效，不重启。
+    fn apply_rules(
+        &mut self,
+        shared: &Shared,
+        rules: Vec<RouteRule>,
+        revision: u64,
+    ) -> SaveOutcomeWire {
+        let mut cfg = self.config.clone();
+        cfg.routes = rules;
+        let changed = cfg.routes != self.config.routes;
+        self.apply_config_change(shared, cfg, revision, changed, Vec::new())
     }
 
-    fn poll_config_external(&mut self, shared: &Shared) {
-        let cur = file_state(&self.cfg_path);
-        if cur == self.config_file {
-            return;
-        }
-        if let (Some(old), Some(new)) = (&self.config_file, &cur)
-            && old.hash == new.hash
-        {
-            // 仅 mtime 变化（内容未变）：更新状态，不自触发重载。
-            self.config_file = cur;
-            return;
-        }
-        let info = self.apply_disk_config(shared, None);
-        match &info.parse_error {
-            None => shared.broadcast(ServerMessage::Toast {
-                tone: ToastTone::Ok,
-                message: "配置已被外部修改，已重新加载".into(),
-            }),
-            Some(e) => shared.broadcast(ServerMessage::Toast {
-                tone: ToastTone::Warn,
-                message: format!(
-                    "配置文件已被外部修改但无法加载，已保留旧配置: {}",
-                    e.message
+    /// 在一个写事务里改规则表（`edit` 拿到的版本不符、序号越界都会整体回滚），
+    /// 成功后生效并回 `RuleChanged`。
+    fn rule_command(
+        &mut self,
+        shared: &Shared,
+        id: u64,
+        edit: impl FnOnce(&mut store::Store) -> Result<Updated, store::StoreError>,
+    ) -> (ServerMessage, Option<i32>) {
+        let updated = match self.writable_store() {
+            Ok(st) => edit(st),
+            Err(error) => return error_reply(id, error),
+        };
+        let updated = match updated {
+            Ok(updated) => updated,
+            Err(store::StoreError::Conflict { expected, actual }) => {
+                return error_reply(
+                    id,
+                    ProtocolError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "配置已被其他操作修改（当前版本 {actual}，请求基于 {expected}），请重新读取后重试"
+                        ),
+                    ),
+                );
+            }
+            Err(store::StoreError::NoRule { index, len }) => {
+                return error_reply(
+                    id,
+                    ProtocolError::new(
+                        ErrorCode::NotFound,
+                        format!("规则不存在（序号 {index}，当前共 {len} 条），请重新读取后重试"),
+                    ),
+                );
+            }
+            Err(e) => {
+                return error_reply(id, ProtocolError::failed(format!("保存规则失败: {e}")));
+            }
+        };
+        let outcome = self.apply_rules(shared, updated.rules.clone(), updated.revision);
+        (
+            ServerMessage::RuleChanged {
+                id,
+                rules: updated.rules,
+                outcome,
+            },
+            None,
+        )
+    }
+
+    /// 导入一份 TOML：先给配置库做一致性备份，再整体替换，然后与「保存并应用」走同一条生效路径。
+    /// 文件读不了或有语法错误时什么都不改。
+    fn import_config(
+        &mut self,
+        shared: &Shared,
+        source: &Path,
+    ) -> Result<(SaveOutcomeWire, Vec<String>, Option<PathBuf>), ProtocolError> {
+        let parsed = store::read_toml_file(source, store::MissingBypass::Empty).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::InvalidConfig,
+                format!(
+                    "没有导入，什么都没改：{} {}",
+                    source.display(),
+                    store::describe_load_error(&e)
                 ),
-            }),
+            )
+        })?;
+        proxyone_core::util::validate_listen(&parsed.config.general.listen)
+            .map_err(|m| ProtocolError::new(ErrorCode::InvalidConfig, format!("没有导入：{m}")))?;
+        let backup = config::backup_path(&self.db_path);
+        let st = self.writable_store()?;
+        st.backup_to(&backup).map_err(|e| {
+            ProtocolError::failed(format!("没有导入，什么都没改：备份配置数据库失败：{e}"))
+        })?;
+        store::import_parsed(st, source, &parsed)
+            .map_err(|e| ProtocolError::failed(format!("导入失败: {e}")))?;
+        let loaded = st
+            .load()
+            .map_err(|e| ProtocolError::failed(format!("导入后读取配置失败: {e}")))?;
+        let mut warnings = parsed.warnings;
+        if parsed.migrated > 0 {
+            warnings.push(format!(
+                "已将 {} 条旧版排除名单迁移为直连规则",
+                parsed.migrated
+            ));
         }
+        let changed = loaded.config != self.config;
+        let outcome = self.apply_config_change(
+            shared,
+            loaded.config,
+            loaded.revision,
+            changed,
+            warnings.clone(),
+        );
+        Ok((outcome, warnings, Some(backup)))
+    }
+
+    /// 客户端确认已经看过这些提示。
+    fn ack_notices(&mut self, ids: Vec<i64>) {
+        match self.store.as_mut() {
+            Some(st) if st.is_writable() => {
+                if let Err(e) = st.ack_notices(&ids) {
+                    eprintln!("[WARN] 确认提示失败: {e}");
+                }
+            }
+            _ => {}
+        }
+        self.mem_notices.retain(|(id, _)| !ids.contains(id));
+        self.notices_cache = Self::collect_notices(self.store.as_mut(), &self.mem_notices);
+    }
+
+    /// 汇总界面要展示的提示：库里的，加上库不可写时由内存保管的。
+    fn collect_notices(store: Option<&mut store::Store>, mem: &[(i64, String)]) -> Vec<NoticeWire> {
+        let mut out = Vec::new();
+        if let Some(st) = store
+            && let Ok(list) = st.notices()
+        {
+            out.extend(list.into_iter().map(|n| NoticeWire {
+                id: n.id,
+                text: n.text,
+            }));
+        }
+        out.extend(mem.iter().map(|(id, text)| NoticeWire {
+            id: *id,
+            text: text.clone(),
+        }));
+        out
     }
 
     fn sync_sysproxy(&mut self, shared: &Shared) {
@@ -546,15 +636,13 @@ impl DaemonCore {
             (true, false) => {
                 if proxyone_core::platform::sysproxy::has_snapshot() {
                     self.sysproxy_on = false;
-                    if self.parse_error.is_none() {
-                        let mut cfg = self.config.clone();
-                        cfg.general.sysproxy = false;
-                        if self.commit_config(shared, cfg, false).is_ok() {
-                            shared.broadcast(ServerMessage::Toast {
-                                tone: ToastTone::Warn,
-                                message: "系统代理已被其他程序接管，已自动关闭系统代理开关".into(),
-                            });
-                        }
+                    let mut cfg = self.config.clone();
+                    cfg.general.sysproxy = false;
+                    if self.commit_config(shared, cfg, false).is_ok() {
+                        shared.broadcast(ServerMessage::Toast {
+                            tone: ToastTone::Warn,
+                            message: "系统代理已被其他程序接管，已自动关闭系统代理开关".into(),
+                        });
                     }
                 } else if let Err(e) = proxyone_core::platform::sysproxy::enable(&listen) {
                     shared.broadcast(ServerMessage::Toast {
@@ -585,7 +673,6 @@ impl DaemonCore {
             self.tun_cap = proxyone_core::platform::tun_embed::has_cap_net_admin();
             self.tun_cap_disk = proxyone_core::platform::tun_auth::file_has_tun_cap(&self.exe_path);
             self.autostart = proxyone_core::platform::autostart::is_enabled();
-            self.poll_config_external(shared);
         }
         if self
             .last_sysproxy_sync
@@ -711,9 +798,9 @@ impl DaemonCore {
         let state = StateResponse {
             runtime_view: view,
             config: self.config.clone(),
-            cfg_path: self.cfg_path_string(),
+            cfg_path: self.db_path_string(),
             warnings: self.warnings.clone(),
-            parse_error: self.parse_error.clone(),
+            notices: self.notices_cache.clone(),
             config_revision: self.config_revision,
             log_epoch: self.log_epoch,
         };
@@ -993,11 +1080,6 @@ impl DaemonCore {
             let out = self.action_set_tun(shared, false)?;
             restarted |= out.restarted;
         }
-        if self.config.general.sysproxy != on && self.parse_error.is_some() {
-            return Err(ProtocolError::failed(
-                "配置尚未修复，请先使用「保存并应用」完成覆盖",
-            ));
-        }
         let listen = self.config.general.listen.clone();
         if on {
             proxyone_core::platform::sysproxy::enable(&listen)
@@ -1009,8 +1091,7 @@ impl DaemonCore {
         let revision = if self.config.general.sysproxy != on {
             let mut cfg = self.config.clone();
             cfg.general.sysproxy = on;
-            let (_, rev) = self.commit_config(shared, cfg, false)?;
-            rev
+            self.commit_config(shared, cfg, false)?.revision
         } else {
             self.config_revision
         };
@@ -1050,11 +1131,6 @@ impl DaemonCore {
                 return Err(ProtocolError::failed(msg));
             }
         }
-        if self.parse_error.is_some() {
-            return Err(ProtocolError::failed(
-                "配置尚未修复，请先使用「保存并应用」完成覆盖",
-            ));
-        }
         let mut cfg = self.config.clone();
         let mut sysproxy_disabled = false;
         if on && cfg.general.sysproxy {
@@ -1065,15 +1141,15 @@ impl DaemonCore {
         }
         cfg.tun.enabled = on;
         match self.commit_config(shared, cfg, true) {
-            Ok((restarted, revision)) => {
+            Ok(applied) => {
                 if sysproxy_disabled {
                     self.sysproxy_on = false;
                     self.last_sysproxy_sync = Some(Instant::now());
                 }
                 Ok(ActionOutcomeWire {
-                    restarted,
+                    restarted: applied.restarted,
                     message: None,
-                    revision,
+                    revision: applied.revision,
                 })
             }
             Err(e) => {
@@ -1142,8 +1218,9 @@ impl DaemonCore {
                 Ok((noop(self.config_revision), None))
             }
             Action::SetTheme { theme } => {
-                let (_, rev) =
-                    self.persist_incidental(shared, &IncidentalChange::Theme(theme), false)?;
+                let rev = self
+                    .persist_incidental(shared, &IncidentalChange::Theme(theme), false)?
+                    .revision;
                 Ok((
                     ActionOutcomeWire {
                         restarted: false,
@@ -1154,11 +1231,9 @@ impl DaemonCore {
                 ))
             }
             Action::SetCloseHintShown { shown } => {
-                let (_, rev) = self.persist_incidental(
-                    shared,
-                    &IncidentalChange::CloseHintShown(shown),
-                    false,
-                )?;
+                let rev = self
+                    .persist_incidental(shared, &IncidentalChange::CloseHintShown(shown), false)?
+                    .revision;
                 Ok((
                     ActionOutcomeWire {
                         restarted: false,
@@ -1210,42 +1285,98 @@ impl DaemonCore {
             ClientMessage::SaveConfig {
                 base_revision,
                 config,
-                confirm_overwrite,
                 restart_if_running,
                 ..
-            } => match self.save_config(
-                shared,
-                base_revision,
-                &config,
-                confirm_overwrite,
-                restart_if_running,
-            ) {
+            } => match self.save_config(shared, base_revision, &config, restart_if_running) {
                 Ok(outcome) => (ServerMessage::ConfigSaved { id, outcome }, None),
                 Err(error) => (ServerMessage::Error { id, error }, None),
             },
             ClientMessage::ReloadConfig { .. } => {
-                let info = self.apply_disk_config(shared, Some("已重新加载配置"));
+                // 配置的唯一来源是后台：重新加载 = 取后台当前的配置。
+                shared.broadcast(ServerMessage::Toast {
+                    tone: ToastTone::Ok,
+                    message: "已重新加载配置".into(),
+                });
                 (
                     ServerMessage::Reloaded {
                         id,
-                        config_revision: info.revision,
-                        config: info.config,
-                        warnings: info.warnings,
-                        parse_error: info.parse_error,
+                        config_revision: self.config_revision,
+                        config: self.config.clone(),
+                        warnings: self.warnings.clone(),
                     },
                     None,
                 )
+            }
+            ClientMessage::RuleAdd {
+                base_revision,
+                position,
+                rule,
+                ..
+            } => match config::normalize_rule(&self.config, &rule) {
+                Ok(rule) => self.rule_command(shared, id, move |st| {
+                    st.rule_insert(position, &rule, base_revision)
+                }),
+                Err(message) => {
+                    error_reply(id, ProtocolError::new(ErrorCode::InvalidConfig, message))
+                }
+            },
+            ClientMessage::RuleUpdate {
+                base_revision,
+                index,
+                rule,
+                ..
+            } => match config::normalize_rule(&self.config, &rule) {
+                Ok(rule) => self.rule_command(shared, id, move |st| {
+                    st.rule_update(index, &rule, base_revision)
+                }),
+                Err(message) => {
+                    error_reply(id, ProtocolError::new(ErrorCode::InvalidConfig, message))
+                }
+            },
+            ClientMessage::RuleDelete {
+                base_revision,
+                index,
+                ..
+            } => self.rule_command(shared, id, move |st| st.rule_delete(index, base_revision)),
+            ClientMessage::RuleMove {
+                base_revision,
+                from,
+                to,
+                ..
+            } => self.rule_command(shared, id, move |st| st.rule_move(from, to, base_revision)),
+            ClientMessage::RuleSetEnabled {
+                base_revision,
+                index,
+                on,
+                ..
+            } => self.rule_command(shared, id, move |st| {
+                st.rule_set_enabled(index, on, base_revision)
+            }),
+            ClientMessage::ImportConfig { path, .. } => {
+                match self.import_config(shared, Path::new(&path)) {
+                    Ok((outcome, warnings, backup)) => (
+                        ServerMessage::Imported {
+                            id,
+                            outcome,
+                            warnings,
+                            backup: backup.map(|p| p.to_string_lossy().into_owned()),
+                        },
+                        None,
+                    ),
+                    Err(error) => (ServerMessage::Error { id, error }, None),
+                }
+            }
+            ClientMessage::NoticeAck { ids, .. } => {
+                self.ack_notices(ids);
+                (ServerMessage::NoticesAcked { id }, None)
             }
             ClientMessage::Action { action, .. } => match self.action(shared, action) {
                 Ok((outcome, exit_code)) => (ServerMessage::ActionDone { id, outcome }, exit_code),
                 Err(error) => (ServerMessage::Error { id, error }, None),
             },
-            _ => (
-                ServerMessage::Error {
-                    id,
-                    error: ProtocolError::new(ErrorCode::BadRequest, "不支持的请求类型"),
-                },
-                None,
+            _ => error_reply(
+                id,
+                ProtocolError::new(ErrorCode::BadRequest, "不支持的请求类型"),
             ),
         }
     }
@@ -1366,14 +1497,12 @@ fn handle_connection(
         let msg: ClientMessage = match serde_json::from_str(&line) {
             Ok(m) => m,
             Err(e) => {
+                let (id, message) = describe_unreadable_request(&line, &e);
                 let _ = send_msg(
                     &writer,
                     &ServerMessage::Error {
-                        id: 0,
-                        error: ProtocolError::new(
-                            ErrorCode::BadRequest,
-                            format!("请求 JSON 无法解析: {e}"),
-                        ),
+                        id,
+                        error: ProtocolError::new(ErrorCode::BadRequest, message),
                     },
                 );
                 continue;
@@ -1417,6 +1546,31 @@ fn handle_connection(
                 let upstreams = shared.timeline.lock().unwrap().clone();
                 let _ = send_msg(&writer, &ServerMessage::Timeline { id, upstreams });
             }
+            ClientMessage::GetRules { id } => {
+                let (rules, revision) = {
+                    let cache = shared.cache.lock().unwrap();
+                    (cache.config.routes.clone(), cache.config_revision)
+                };
+                let _ = send_msg(
+                    &writer,
+                    &ServerMessage::Rules {
+                        id,
+                        rules,
+                        revision,
+                    },
+                );
+            }
+            ClientMessage::RuleLookup { id, host, port } => {
+                let result = {
+                    let cache = shared.cache.lock().unwrap();
+                    let engine_running = matches!(
+                        cache.runtime_view.snapshot.phase,
+                        Phase::Running | Phase::Starting
+                    );
+                    rule_lookup(&cache.config, &host, port.unwrap_or(443), engine_running)
+                };
+                let _ = send_msg(&writer, &ServerMessage::RuleLookupResult { id, result });
+            }
             ClientMessage::Subscribe { id } => {
                 if proto_ok == Some(false) {
                     let _ = send_msg(
@@ -1448,7 +1602,14 @@ fn handle_connection(
             }
             ClientMessage::SaveConfig { .. }
             | ClientMessage::ReloadConfig { .. }
-            | ClientMessage::Action { .. } => {
+            | ClientMessage::Action { .. }
+            | ClientMessage::RuleAdd { .. }
+            | ClientMessage::RuleUpdate { .. }
+            | ClientMessage::RuleDelete { .. }
+            | ClientMessage::RuleMove { .. }
+            | ClientMessage::RuleSetEnabled { .. }
+            | ClientMessage::ImportConfig { .. }
+            | ClientMessage::NoticeAck { .. } => {
                 if proto_ok.is_none() {
                     let _ = send_msg(
                         &writer,
@@ -1557,17 +1718,16 @@ fn install_signal_handlers() {
     }
 }
 
-/// daemon 主入口：调用方已获取单实例锁与加载配置，返回进程退出码。
-pub fn run(loaded: LoadedConfig, is_systemd: bool) -> i32 {
+/// daemon 主入口：调用方已获取单实例锁并打开配置数据库，返回进程退出码。
+pub fn run(boot: Boot, is_systemd: bool) -> i32 {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("proxyone"));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let daemon_instance = nanos ^ ((std::process::id() as u64) << 32);
-    let cfg_path = loaded.path.clone();
-    let shared = Arc::new(Shared::new(daemon_instance, &cfg_path));
-    let mut core = DaemonCore::new(loaded, is_systemd, exe_path);
+    let shared = Arc::new(Shared::new(daemon_instance, &boot.db_path));
+    let mut core = DaemonCore::new(boot, is_systemd, exe_path);
     core.flush(&shared, true);
 
     let (job_tx, job_rx) = mpsc::channel();
@@ -1667,8 +1827,90 @@ mod tests {
         assert_eq!(overlap_len(&old, &rotated), 0);
     }
 
+    fn rule(host: &str, action: RouteAction) -> RouteRule {
+        RouteRule {
+            host: host.into(),
+            action,
+            ..RouteRule::default()
+        }
+    }
+
     #[test]
-    fn file_state_hash_detects_content_change_and_ignores_mtime_only() {
+    fn unreadable_requests_are_answered_with_their_own_id() {
+        let unknown = r#"{"type":"no_such_message","id":990001}"#;
+        let err = serde_json::from_str::<ClientMessage>(unknown).unwrap_err();
+        let (id, message) = describe_unreadable_request(unknown, &err);
+        assert_eq!(id, 990001);
+        assert!(message.contains("不支持的请求类型"), "{message}");
+
+        let garbage = "not json at all";
+        let err = serde_json::from_str::<ClientMessage>(garbage).unwrap_err();
+        let (id, message) = describe_unreadable_request(garbage, &err);
+        assert_eq!(id, 0);
+        assert!(message.contains("无法解析"), "{message}");
+    }
+
+    #[test]
+    fn rule_lookup_reports_the_matching_rule_or_the_line_the_engine_takes() {
+        let mut cfg = Config {
+            routes: vec![
+                rule("api.example.com", RouteAction::Cf),
+                rule("example.com", RouteAction::Direct),
+                rule("broken.test", RouteAction::Unknown),
+            ],
+            ..Config::default()
+        };
+        assert_eq!(
+            rule_lookup(&cfg, "www.example.com", 443, true),
+            RuleLookupWire {
+                rule: Some(1),
+                action: RouteAction::Direct,
+                engine_running: true,
+            },
+            "命中的规则：序号与动作都给界面"
+        );
+        assert_eq!(
+            rule_lookup(&cfg, "api.example.com", 8443, false),
+            RuleLookupWire {
+                rule: Some(0),
+                action: RouteAction::Cf,
+                engine_running: false,
+            }
+        );
+        assert_eq!(
+            rule_lookup(&cfg, "printer.lan", 8080, true),
+            RuleLookupWire {
+                rule: None,
+                action: RouteAction::Proxy,
+                engine_running: true,
+            },
+            "没有规则命中、有上游：走上游链"
+        );
+        assert_eq!(
+            rule_lookup(&cfg, "broken.example.com", 443, true).rule,
+            Some(1),
+            "动作未知的规则被跳过，继续往后匹配"
+        );
+        assert_eq!(
+            rule_lookup(&cfg, "broken.test", 443, true).rule,
+            None,
+            "只有动作未知的规则匹配时，等于没有规则命中"
+        );
+        cfg.upstreams.clear();
+        assert_eq!(
+            rule_lookup(&cfg, "printer.lan", 8080, true).action,
+            RouteAction::Direct,
+            "没有上游：直连"
+        );
+        assert_eq!(
+            rule_lookup(&cfg, "localhost", 80, true).action,
+            RouteAction::Direct,
+            "排除名单：直连"
+        );
+    }
+
+    #[test]
+    fn collect_notices_merges_stored_and_in_memory_notices() {
         let dir = std::env::temp_dir().join(format!(
             "proxyone-daemon-test-{}-{}",
             std::process::id(),
@@ -1678,15 +1920,20 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, "hello").unwrap();
-        let first = file_state(&path).unwrap();
-        let again = file_state(&path).unwrap();
-        assert_eq!(first.hash, again.hash);
-        std::fs::write(&path, "hello2").unwrap();
-        let changed = file_state(&path).unwrap();
-        assert_ne!(first.hash, changed.hash);
-        assert_ne!(first.len, changed.len);
+        let mut st = store::Store::open(&dir.join("config.db")).unwrap();
+        let stored_id = st.add_notice("库里的提示").unwrap();
+        let mem = vec![(-1, "内存里的提示".to_string())];
+        let merged = DaemonCore::collect_notices(Some(&mut st), &mem);
+        let texts: Vec<&str> = merged.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(texts, ["库里的提示", "内存里的提示"]);
+        assert_eq!(merged[0].id, stored_id);
+        assert_eq!(merged[1].id, -1, "内存里的提示用负数 id，不与库里的冲突");
+
+        st.ack_notices(&[stored_id]).unwrap();
+        let after = DaemonCore::collect_notices(Some(&mut st), &mem);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].text, "内存里的提示");
+        drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

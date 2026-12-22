@@ -35,8 +35,9 @@ pub async fn run(
                 None => return,
             },
         };
-        // 克隆规则再探测：测试期间配置可能被保存重启，索引漂移时按旧规则报告
-        let Some(rule) = ctx.cfg.routes.get(idx).cloned() else {
+        // 克隆规则再探测：规则表随时可能被热更新，索引漂移时按取到的规则报告
+        let (rules, _) = ctx.rules.snapshot();
+        let Some(rule) = rules.get(idx).cloned() else {
             continue;
         };
         let outcome = probe(&ctx, &rule).await;

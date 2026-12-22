@@ -111,8 +111,12 @@ async fn handle_connect(
         let _ = stream.write_all(BAD_REQUEST).await;
         return;
     };
-    match router::connect_target(&ctx, "CONNECT", &host, port).await {
-        Ok((route, up)) => {
+    match router::connect_tracked(&ctx, "CONNECT", &host, port).await {
+        Ok(router::Connected {
+            route,
+            stream: up,
+            mut guard,
+        }) => {
             // 上游流包一层实时记账：转发字节随传输入账（含 CONNECT 首段的 leftover）；
             // 直连 / 优选不经上游，无归属即不记账
             let (on_write, on_read) = match route.upstream_idx() {
@@ -128,7 +132,7 @@ async fn handle_connect(
                 router::note_upstream_failure(&ctx, route, true);
                 return;
             }
-            let res = tokio::io::copy_bidirectional(&mut stream, &mut up).await;
+            let res = super::rules::relay(&mut guard, &mut stream, &mut up).await;
             router::note_upstream_failure(&ctx, route, res.is_err());
         }
         Err(e) => {
@@ -146,8 +150,12 @@ async fn handle_plain(mut stream: TcpStream, ctx: Arc<EngineCtx>, req: Request, 
     };
 
     let upgrade = req.header("upgrade").is_some();
-    match router::connect_target(&ctx, &req.method, &host, port).await {
-        Ok((route, up)) => {
+    match router::connect_tracked(&ctx, &req.method, &host, port).await {
+        Ok(router::Connected {
+            route,
+            stream: up,
+            mut guard,
+        }) => {
             // 同 CONNECT：包装流实时记账，改写后的请求头也是上行流量
             let (on_write, on_read) = match route.upstream_idx() {
                 Some(idx) => traffic_callbacks(ctx.state.clone(), idx),
@@ -172,7 +180,7 @@ async fn handle_plain(mut stream: TcpStream, ctx: Arc<EngineCtx>, req: Request, 
                 router::note_upstream_failure(&ctx, route, true);
                 return;
             }
-            let res = tokio::io::copy_bidirectional(&mut stream, &mut up).await;
+            let res = super::rules::relay(&mut guard, &mut stream, &mut up).await;
             router::note_upstream_failure(&ctx, route, res.is_err());
         }
         Err(e) => {

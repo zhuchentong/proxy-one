@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::config::{RouteAction, RouteRule};
 
+use super::rules::{ConnGuard, verdict_of};
 use super::state::{EngineCtx, HealthStatus, LogLevel};
 use super::stream::PrefixedStream;
 use super::upstream::{self, DialError};
@@ -302,18 +303,33 @@ async fn dial_pinned(
 ///
 /// 顺序：转发规则（first-match）→ 排除名单 / 零上游 → 上游优先级链。
 /// `cf` 规则失败（无候选 / 拨号失败）回落上游链；零上游时链本身退化为直连。
+///
+/// 只选路、不登记连接；引擎的处理流程走 [`connect_tracked`]，这里供测试直接调用。
+#[cfg(test)]
 pub async fn connect_target(
     ctx: &Arc<EngineCtx>,
     proto: &str,
     host: &str,
     port: u16,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
+    let (rules, _) = ctx.rules.snapshot();
+    connect_target_with(ctx, proto, host, port, &rules).await
+}
+
+/// 按给定的一份规则表选路并建连接；规则表由调用方从 [`super::rules::RuleTable`] 取快照。
+async fn connect_target_with(
+    ctx: &Arc<EngineCtx>,
+    proto: &str,
+    host: &str,
+    port: u16,
+    rules: &[RouteRule],
+) -> Result<(Route, PrefixedStream), ConnectError> {
     // TUN 环路看门狗：同一目标短时间反复出现是环路的特征
     if super::egress::bypass_active() {
         super::tun_watch::note_target(host, port);
     }
-    if let Some(ri) = match_rule(host, port, &ctx.cfg.routes) {
-        let rule = ctx.cfg.routes[ri].clone();
+    if let Some(ri) = match_rule(host, port, rules) {
+        let rule = rules[ri].clone();
         if rule.action != RouteAction::Unknown {
             ctx.state.record_rule_hit(ri);
         }
@@ -381,6 +397,84 @@ pub async fn connect_target(
         return dial_direct(ctx, proto, host, port).await;
     }
     connect_chain(ctx, proto, host, port, None).await
+}
+
+/// 带登记的连接：选路结论登记在引擎里，转发规则变化且结论不同时连接会被断开。
+pub struct Connected {
+    pub route: Route,
+    pub stream: PrefixedStream,
+    pub guard: ConnGuard,
+}
+
+/// 为目标建连接并登记选路结论：规则热更新时只断开结论变了的连接，
+/// 见 [`EngineCtx::set_rules`]。
+pub async fn connect_tracked(
+    ctx: &Arc<EngineCtx>,
+    proto: &str,
+    host: &str,
+    port: u16,
+) -> Result<Connected, ConnectError> {
+    let (rules, version) = ctx.rules.snapshot();
+    let verdict = verdict_of(&rules, &ctx.cfg, host, port);
+    let (route, stream) = connect_target_with(ctx, proto, host, port, &rules).await?;
+    let guard = ctx
+        .conns
+        .register(&ctx.rules, &ctx.cfg, host, port, verdict, version);
+    Ok(Connected {
+        route,
+        stream,
+        guard,
+    })
+}
+
+/// 选路时实际生效的规则：动作未知的规则不生效，目标按「没有命中规则」处理。
+pub(super) fn effective_rule<'a>(
+    rules: &'a [RouteRule],
+    host: &str,
+    port: u16,
+) -> Option<(usize, &'a RouteRule)> {
+    match_rule(host, port, rules)
+        .filter(|&i| rules[i].action != RouteAction::Unknown)
+        .map(|i| (i, &rules[i]))
+}
+
+/// 与 [`plan_route`] 相同，但按给定的一份规则表判定（规则表可以热更新）。
+pub fn plan_route_with(
+    rules: &[RouteRule],
+    cfg: &crate::config::Config,
+    host: &str,
+    port: u16,
+) -> RoutePlan {
+    match effective_rule(rules, host, port) {
+        Some((index, rule)) => RoutePlan::Rule {
+            index,
+            action: rule.action,
+        },
+        None if is_bypassed(host, &cfg.general.bypass_hosts) || cfg.upstreams.is_empty() => {
+            RoutePlan::DirectWithoutRule
+        }
+        None => RoutePlan::Chain,
+    }
+}
+
+/// 一次选路的结论（不建连接）：后台用它回答「这个域名会走哪条线路」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutePlan {
+    /// 命中第 `index` 条规则（从 0 起），按规则的动作走。
+    Rule { index: usize, action: RouteAction },
+    /// 没有命中规则：在排除名单里，或者没有配置上游。
+    DirectWithoutRule,
+    /// 没有命中规则：走上游优先级链。
+    Chain,
+}
+
+/// 判断 `host:port` 会走哪条线路，不建连接。
+///
+/// 判定顺序与 [`connect_target`] 一致：转发规则（first-match）→ 排除名单 / 零上游 → 上游优先级链。
+/// 只给出规则指定的动作；规则指定失败后的回落（上游拨不通、优选无候选）不在这里体现。
+/// 动作未知的规则与 [`connect_target`] 一样视同未命中。
+pub fn plan_route(cfg: &crate::config::Config, host: &str, port: u16) -> RoutePlan {
+    plan_route_with(&cfg.routes, cfg, host, port)
 }
 
 #[cfg(test)]
@@ -641,6 +735,61 @@ mod tests {
         assert!(
             matches!(route, Route::Pinned { ip, .. } if ip.to_string() == "127.0.0.1"),
             "cf 规则应在零上游场景仍生效"
+        );
+    }
+
+    /// `plan_route` 只给结论不建连接：后台用它回答「这个域名会走哪条线路」。
+    #[test]
+    fn plan_route_mirrors_the_routing_order() {
+        let mut cfg = Config::default();
+        cfg.general.bypass_hosts = vec!["localhost".into(), "192.168.*".into()];
+        cfg.routes = vec![
+            rule("api.example.com", RouteAction::Cf),
+            rule("example.com", RouteAction::Direct),
+        ];
+        assert_eq!(
+            plan_route(&cfg, "api.example.com", 443),
+            RoutePlan::Rule {
+                index: 0,
+                action: RouteAction::Cf
+            },
+            "先写的先命中：范围小的规则要排在覆盖面大的规则前面"
+        );
+        assert_eq!(
+            plan_route(&cfg, "www.example.com", 443),
+            RoutePlan::Rule {
+                index: 1,
+                action: RouteAction::Direct
+            },
+            "父域名的规则也覆盖子域名"
+        );
+        assert_eq!(
+            plan_route(&cfg, "printer.lan", 8080),
+            RoutePlan::Chain,
+            "不在排除名单里且有上游时走优先级链"
+        );
+    }
+
+    #[test]
+    fn plan_route_matches_connect_target_on_bypass_and_unknown_rules() {
+        let mut cfg = Config::default();
+        cfg.general.bypass_hosts = vec!["*.corp".into()];
+        cfg.routes = vec![rule("broken.example.com", RouteAction::Unknown)];
+        assert_eq!(
+            plan_route(&cfg, "host.corp", 443),
+            RoutePlan::DirectWithoutRule,
+            "排除名单直连"
+        );
+        assert_eq!(
+            plan_route(&cfg, "broken.example.com", 443),
+            RoutePlan::Chain,
+            "动作未知的规则不算命中，按未命中继续"
+        );
+        cfg.upstreams.clear();
+        assert_eq!(
+            plan_route(&cfg, "unknown.example.org", 443),
+            RoutePlan::DirectWithoutRule,
+            "没有上游时直连"
         );
     }
 }

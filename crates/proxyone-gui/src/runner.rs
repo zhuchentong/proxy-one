@@ -4,11 +4,11 @@
 //! 这里只接收现成的后端 / 配置与监听器。
 
 #[cfg(not(target_os = "linux"))]
-use proxyone_core::config::LoadedConfig;
+use proxyone_core::store::Boot;
 
 /// 桌面模式（非 Linux 本地进程内后端）：加载中文字体与主题后进入 GUI。
 #[cfg(not(target_os = "linux"))]
-pub fn run_gui_local(loaded: LoadedConfig, dark: bool, minimized: bool) -> eframe::Result<()> {
+pub fn run_gui_local(boot: Boot, dark: bool, minimized: bool) -> eframe::Result<()> {
     let win = crate::ui::window_state::load();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -29,7 +29,7 @@ pub fn run_gui_local(loaded: LoadedConfig, dark: bool, minimized: bool) -> efram
             crate::ui::install_fonts(&cc.egui_ctx);
             crate::ui::apply_theme(&cc.egui_ctx, dark);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let mut app = crate::ui::App::new(loaded);
+            let mut app = crate::ui::App::new(boot);
             let has_tray = match crate::platform::tray::TrayHandle::new(cc.egui_ctx.clone()) {
                 Ok(t) => {
                     app.set_tray(t);

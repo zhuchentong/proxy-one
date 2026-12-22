@@ -93,8 +93,12 @@ pub async fn handle(mut stream: TcpStream, ctx: Arc<EngineCtx>) {
         return;
     }
 
-    match router::connect_target(&ctx, "SOCKS5", &host, port).await {
-        Ok((route, up)) => {
+    match router::connect_tracked(&ctx, "SOCKS5", &host, port).await {
+        Ok(router::Connected {
+            route,
+            stream: up,
+            mut guard,
+        }) => {
             let (on_write, on_read) = match route.upstream_idx() {
                 Some(idx) => traffic_callbacks(ctx.state.clone(), idx),
                 None => noop_callbacks(),
@@ -103,7 +107,7 @@ pub async fn handle(mut stream: TcpStream, ctx: Arc<EngineCtx>) {
             let _ = stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
-            let res = tokio::io::copy_bidirectional(&mut stream, &mut up).await;
+            let res = super::rules::relay(&mut guard, &mut stream, &mut up).await;
             router::note_upstream_failure(&ctx, route, res.is_err());
         }
         Err(e) => {

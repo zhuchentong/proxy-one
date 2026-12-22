@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::config::Config;
+use super::rules::{ConnRegistry, RuleTable};
+use crate::config::{Config, RouteAction, RouteRule};
 
 use super::cf::{PoolRuntime, PoolStatus};
 use super::filelog::FileLogger;
@@ -148,6 +149,23 @@ impl StateStore {
             s.checks_total.fetch_add(1, Ordering::Relaxed);
             if !ok {
                 s.checks_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 规则表变化后对齐命中统计：内容没变的规则保留统计（换了位置也算没变），其余清零。
+    pub fn realign_rules(&self, old: &[RouteRule], new: &[RouteRule]) {
+        let mut rules = self.rule_runtime.lock().unwrap();
+        let prev = std::mem::take(&mut *rules);
+        let mut used = vec![false; old.len()];
+        rules.resize(new.len(), RuleRuntime::default());
+        for (rt, rule) in rules.iter_mut().zip(new) {
+            let Some(j) = (0..old.len()).find(|&j| !used[j] && old[j] == *rule) else {
+                continue;
+            };
+            used[j] = true;
+            if let Some(before) = prev.get(j) {
+                *rt = before.clone();
             }
         }
     }
@@ -383,16 +401,32 @@ pub struct EngineCtx {
     pub pool: Arc<PoolRuntime>,
     /// 已提示过「优选无候选」的规则下标，避免每连接刷日志。
     pub cf_miss_logged: Mutex<HashSet<usize>>,
+    /// 当前的转发规则表；热更新时整体替换，见 [`EngineCtx::set_rules`]。
+    pub rules: Arc<RuleTable>,
+    /// 在途连接的选路登记；规则变化时据此断开结论变了的连接。
+    pub conns: Arc<ConnRegistry>,
 }
 
 impl EngineCtx {
-    /// 统一构造入口：同时创建池运行时并发布一次初始状态。
+    /// 测试用构造入口：规则表取自 `cfg.routes`。引擎启动走 [`Self::with_rules`]。
+    #[cfg(test)]
     pub fn new(
         cfg: Arc<Config>,
         state: Arc<StateStore>,
         health_tx: mpsc::UnboundedSender<()>,
     ) -> Arc<Self> {
-        let pool = PoolRuntime::new(&cfg, state.clone());
+        let rules = Arc::new(RuleTable::new(cfg.routes.clone()));
+        Self::with_rules(cfg, state, health_tx, rules)
+    }
+
+    /// 按给定的规则表构造（引擎启动路径）：池运行时与引擎共用同一张规则表。
+    pub fn with_rules(
+        cfg: Arc<Config>,
+        state: Arc<StateStore>,
+        health_tx: mpsc::UnboundedSender<()>,
+        rules: Arc<RuleTable>,
+    ) -> Arc<Self> {
+        let pool = PoolRuntime::with_rules(&cfg, state.clone(), rules.clone());
         Arc::new(EngineCtx {
             cfg,
             state,
@@ -401,7 +435,35 @@ impl EngineCtx {
             url_warned: AtomicBool::new(false),
             pool,
             cf_miss_logged: Mutex::new(HashSet::new()),
+            rules,
+            conns: Arc::new(ConnRegistry::new()),
         })
+    }
+
+    /// 热更新转发规则（不重启监听、不重置日志）：换表 → 对齐命中统计 →
+    /// 断开选路结论变了的在途连接 → 为新的 CF 优选规则补探测。
+    ///
+    /// 返回被断开的连接数；规则内容没变时什么都不做。
+    pub fn set_rules(&self, rules: Vec<RouteRule>) -> usize {
+        let Some((old, _)) = self.rules.replace(rules) else {
+            return 0;
+        };
+        let (new, _) = self.rules.snapshot();
+        self.state.realign_rules(&old, &new);
+        self.cf_miss_logged.lock().unwrap().clear();
+        let cut = self.conns.rescan(&self.rules, &self.cfg);
+        for rule in new
+            .iter()
+            .filter(|r| r.enabled && r.action == RouteAction::Cf && !r.host.contains('*'))
+        {
+            self.pool.ensure_host(rule);
+        }
+        let mut msg = format!("转发规则已更新（{} 条），即时生效", new.len());
+        if cut > 0 {
+            msg.push_str(&format!("；已断开 {cut} 个路由结果已变化的连接"));
+        }
+        self.log(LogLevel::Info, msg);
+        cut
     }
 
     pub fn log(&self, level: LogLevel, msg: impl Into<String>) {
@@ -453,6 +515,47 @@ mod tests {
         let r = &store.snapshot().rules[0];
         assert_eq!(r.hits, 0);
         assert!(r.last_ip.is_none());
+    }
+
+    #[test]
+    fn rule_stats_follow_their_rule_when_the_table_is_rearranged() {
+        let rule = |host: &str| crate::config::RouteRule {
+            host: host.into(),
+            action: crate::config::RouteAction::Direct,
+            ..Default::default()
+        };
+        let cfg = Config {
+            routes: vec![
+                rule("a.example.com"),
+                rule("b.example.com"),
+                rule("c.example.com"),
+            ],
+            ..Default::default()
+        };
+        let store = StateStore::new(&cfg);
+        store.record_rule_hit(0);
+        store.record_rule_hit(0);
+        store.record_rule_hit(2);
+
+        // 最前面插入一条，后两条对调，a 的内容被改写
+        let next = vec![
+            rule("new.example.com"),
+            rule("c.example.com"),
+            rule("a.changed.example.com"),
+            rule("b.example.com"),
+        ];
+        store.realign_rules(&cfg.routes, &next);
+        let hits: Vec<u64> = store.snapshot().rules.iter().map(|r| r.hits).collect();
+        assert_eq!(hits, vec![0, 1, 0, 0], "统计跟着规则走，被改写的规则清零");
+        assert_eq!(store.snapshot().rules.len(), next.len());
+
+        // 两条内容相同的规则：旧统计只被领走一次，不会复制成两份
+        store.record_rule_hit(3);
+        store.record_rule_hit(3);
+        let twin = vec![rule("b.example.com"), rule("b.example.com")];
+        store.realign_rules(&next, &twin);
+        let hits: Vec<u64> = store.snapshot().rules.iter().map(|r| r.hits).collect();
+        assert_eq!(hits, vec![2, 0]);
     }
 
     #[test]

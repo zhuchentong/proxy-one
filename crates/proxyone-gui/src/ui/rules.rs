@@ -374,79 +374,47 @@ impl RuleEdit {
 
     /// 校验并构造配置值；错误信息用于行内展示，不写盘。
     pub(crate) fn to_rule(&self, cfg: &config::Config) -> Result<RouteRule, String> {
-        let host = self.host.trim().to_ascii_lowercase();
-        if host.is_empty() {
-            return Err("host 必填".into());
-        }
-        if host.contains('/') || host.contains(':') || host.contains(char::is_whitespace) {
-            return Err("host 不能包含路径、端口或空格".into());
-        }
         let port_text = self.port.trim();
         let port = if port_text.is_empty() {
             None
         } else {
-            let port: u16 = port_text
-                .parse()
-                .map_err(|_| "端口必须是 1–65535 的整数".to_string())?;
-            if port == 0 {
-                return Err("端口必须是 1–65535 的整数".into());
-            }
-            Some(port)
+            Some(
+                port_text
+                    .parse()
+                    .map_err(|_| "端口必须是 1–65535 的整数".to_string())?,
+            )
         };
         let action = match self.action {
             RouteAction::Unknown => RouteAction::Proxy,
             a => a,
         };
-        if action == RouteAction::Cf && host.contains('*') {
-            return Err("CF 优选规则需要具体域名，不能使用通配符 *".into());
-        }
         let strategy = match self.strategy {
             Some(RouteStrategy::Unknown) => None,
             s => s,
         };
-        let upstream = self.upstream.trim().to_string();
-        if action == RouteAction::Proxy
-            && !upstream.is_empty()
-            && !cfg.upstreams.iter().any(|u| u.name == upstream)
-        {
-            return Err(format!("上游 [{upstream}] 不存在"));
-        }
-        let mut candidates = Vec::new();
-        for raw in self
+        let candidates: Vec<String> = self
             .candidates
             .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            let ip: std::net::IpAddr = raw
-                .parse()
-                .map_err(|_| format!("候选 [{raw}] 不是合法 IP"))?;
-            let text = ip.to_string();
-            if !candidates.contains(&text) {
-                candidates.push(text);
-            }
-        }
-        let test_path = {
-            let p = self.test_path.trim();
-            if p.is_empty() {
-                "/".to_string()
-            } else if p.starts_with('/') {
-                p.to_string()
-            } else {
-                return Err("测试路径必须以 / 开头".into());
-            }
-        };
-        Ok(RouteRule {
-            host,
-            port,
-            action,
-            strategy,
-            candidates,
-            test_path,
-            upstream,
-            enabled: self.enabled,
-            legacy_use_pool: None,
-        })
+            .map(str::to_string)
+            .collect();
+        // 表单文本已经拆成字段；其余校验与规范化（host、候选、测试路径、上游）
+        // 与后台的规则操作共用同一份实现。
+        config::normalize_rule(
+            cfg,
+            &RouteRule {
+                host: self.host.clone(),
+                port,
+                action,
+                strategy,
+                candidates,
+                test_path: self.test_path.clone(),
+                upstream: self.upstream.clone(),
+                enabled: self.enabled,
+                legacy_use_pool: None,
+            },
+        )
     }
 }
 
