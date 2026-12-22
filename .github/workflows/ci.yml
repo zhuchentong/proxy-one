@@ -196,10 +196,12 @@ jobs:
           target: x86_64-pc-windows-msvc
           include: README.md,install.ps1
           token: ${{ secrets.GITHUB_TOKEN }}
-      # 多个 bin 不能共用默认归档名（含 $bin），插件支持组件单独一步上传
+      # 多个 bin 不能共用默认归档名（含 $bin），插件支持组件单独一步上传；
+      # workspace 默认成员只有根 package，构建成员的二进制要指定其 manifest-path
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: proxyone-nmh
+          manifest-path: crates/proxyone-nmh/Cargo.toml
           target: x86_64-pc-windows-msvc
           token: ${{ secrets.GITHUB_TOKEN }}
       # 自动更新器下载的裸 exe + 校验和（crates/proxyone-core/src/update.rs 按固定文件名筛选）；
