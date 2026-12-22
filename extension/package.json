@@ -1,6 +1,6 @@
 {
   "name": "proxyone-extension",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "ProxyOne 桌面端控制面板（Chrome 插件）",
   "type": "module",
