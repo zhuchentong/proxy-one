@@ -26,6 +26,7 @@
 - [Platform support](#platform-support)
 - [Quick start](#quick-start)
 - [Graphical interface](#graphical-interface)
+- [Chrome extension](#chrome-extension)
 - [System proxy](#system-proxy)
 - [TUN mode (Linux)](#tun-mode-linux)
 - [Run at login](#run-at-login)
@@ -73,6 +74,7 @@
 | TUN mode | — | ✅ (IPv4 transparent capture; requires `cap_net_admin`; see below) |
 | Background daemon | In-process engine (exits with the GUI) | ✅ Split `proxyone --daemon` + desktop GUI, managed by `proxyone.service` |
 | Headless mode | ✅ (`--headless`) | ✅ (`--daemon`; `--headless` is a compatibility alias) |
+| Chrome extension (support host installed by `install.sh`) | — | ✅ (popup status and switch controls) |
 
 ## Quick start
 
@@ -87,10 +89,11 @@ curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.
 - Installs to `~/.local/bin/proxyone` by default; `--system` targets `/usr/local/bin` (sudo), `--prefix DIR` for a custom location.
 - Also writes a desktop entry (`~/.local/share/applications/proxyone.desktop`), so `proxyone` is searchable in app launchers (KRunner / rofi / wofi, e.g. via Alt+Space) right after install.
 - When a systemd user instance is available, the installer generates and enables `~/.config/systemd/user/proxyone.service` (`--no-service` skips it), so `proxyone --daemon` runs at boot under the user manager without a desktop session; if `Linger` is off the script prints `loginctl enable-linger`. If a legacy `proxyone-headless.service` is detected it prints migration steps instead of stopping it.
+- Also installs the Chrome extension support host `proxyone-nmh` and writes the per-user Chrome Host manifest by default (`--no-browser` skips it; Beta / Dev channel directories are supported).
 - Attempts `setcap cap_net_admin+eip` for TUN mode (`--no-setcap` skips; failures print the manual command) and `proxyone --check-tun-cap` checks it. TUN authorization is performed from the desktop GUI and restarts the daemon.
 - Downloads the latest GitHub release with sha256 verification; honors the `https_proxy` environment variable — set a proxy and retry if the network is restricted.
 - Requires a recent distro (glibc ≥ 2.35, OpenSSL 3); missing shared libraries are detected after install with a warning.
-- Uninstall: `rm ~/.local/bin/proxyone ~/.local/share/applications/proxyone.desktop`.
+- Uninstall: `rm ~/.local/bin/proxyone ~/.local/share/applications/proxyone.desktop` (if the Chrome extension support host was installed, also remove `proxyone-nmh` and the Chrome Host manifest).
 
 **Option 2 — manual download**
 
@@ -117,6 +120,7 @@ cargo build --release
 | `--export-config <file>` | Exports the current configuration as TOML text (read-only, the database is untouched); exit code 1 if there is no database yet |
 | `--import-config <file>` | Imports configuration from TOML text (the database is backed up first); exit code 1 and nothing changes if the file is invalid |
 | `--no-service` | `install.sh` option: skip systemd user service installation/enablement |
+| `--no-browser` | `install.sh` option: skip the Chrome extension support host (`proxyone-nmh`) and Chrome Host manifest |
 
 ### Linux daemon / desktop GUI split
 
@@ -177,6 +181,49 @@ Enter via the "⚙" button in the main window; "← Back" or `Esc` returns:
 | Health check | Check interval, per-probe timeout, consecutive fail/success thresholds, test URL |
 | TUN mode (Linux) | TUN switch (mutually exclusive with system proxy), `cap_net_admin` grant status, "Grant TUN permission" button and manual command hint |
 | About & updates | Current version, check for updates, download progress, restart to finish update |
+
+## Chrome extension
+
+ProxyOne ships a Chrome extension that opens a compact popup from the browser toolbar (Linux desktop only), primarily for quickly inspecting and editing the local proxy's forwarding rules without opening the desktop app:
+
+- **Quick forwarding rule editing**: reads the active tab hostname when the toolbar icon is clicked via `activeTab` (falls back to manual input), shows the matched rule and effective path, and switches the current site to Direct / Proxy / CF optimization in one click. If the matched rule is for the same hostname it updates that rule; if a parent/wildcard/default rule matched it inserts a new rule for the current hostname at the top without touching broader rules.
+- **Full rule management**: add, edit, delete, reorder, enable/disable and test rules in both the popup and the options page. Actions include Direct / Proxy / CF optimization with upstream, CF strategy, candidate IPs and probe path fields, plus hit count, last used time, last CF IP and last test result. Rule changes use the daemon's live update path and stay in sync with the desktop app.
+- View the background service version, engine phase, listen address, system proxy / TUN switch state, and upstream health / latency.
+- Start / stop the engine, test all upstreams, toggle the system proxy and TUN mode, clear logs, and start the background service in one click.
+- Change the daemon control endpoint under "Connection settings (advanced)" (an absolute Linux Unix socket path; leave empty for the default), which is handy for connecting to an isolated test instance; the current endpoint can be viewed and copied in the desktop GUI under "Settings → General".
+- Clear guidance plus retry / start actions when the background service is not running, the support host is missing, or versions are incompatible.
+
+**Requirements**: Linux desktop v0.3.0 or newer (rule editing requires the v0.4.0+ support host `proxyone-nmh`). The extension talks to the local background service through the native messaging host `com.zhuchentong.proxyone`. It requests only `nativeMessaging` and `activeTab` permissions, does not control the browser proxy, does not access web content, and collects no data (see [privacy policy](docs/privacy-policy.md)).
+
+**Install**
+
+1. Run `install.sh`: by default it installs the support host `proxyone-nmh` and writes the Chrome Host manifest (default `~/.config/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json`; `--no-browser` skips this). If `google-chrome` does not exist but `google-chrome-beta` / `google-chrome-unstable` do, the manifest is written for every existing channel directory; relative `--prefix` paths still produce an absolute `path` in the manifest.
+2. Once published on the Chrome Web Store, search for ProxyOne and install it directly. Before release, load it in developer mode:
+
+   ```bash
+   cd extension
+   pnpm install
+   pnpm build
+   ```
+
+   Open `chrome://extensions`, enable Developer mode, click "Load unpacked", and select `extension/.output/chrome-mv3`. The extension ID should be `hjdlajoblilabnkgmlfhddnnifnkknfa` (determined by `manifest.key` in `extension/wxt.config.ts`, matching the public key from the developer dashboard).
+
+**Quick forwarding rule editing**
+
+The top of the popup is a rules panel: it shows the active tab hostname and matched rule, with one-click Direct / Proxy / CF optimization buttons; you can also query any hostname or click "Add condition / Edit matched rule". The rule list supports enable/disable, move up/down, edit, delete and per-rule test (requires the engine to be running). "All rules" opens the full options page with search/filter and an arbitrary `host[:port]` lookup tester.
+
+When the desktop app and extension edit rules at the same time, the daemon rejects stale writes by config revision: the extension shows a conflict notice, refreshes the rules and keeps your form values for confirmation/retry. CF optimization rules use the pool configured on the desktop "CF optimization" page and cannot use wildcard `*` hostnames.
+
+**Custom control endpoint (advanced)**
+
+By default the extension connects to `$XDG_RUNTIME_DIR/proxyone/control.sock`. To connect to an isolated test daemon, open "Connection settings (advanced)" at the bottom of the popup, enter the absolute path of its `control.sock`, and save; save an empty value (or click "Restore default") to return to the default endpoint. Switching clears the old instance's state and logs before reconnecting; if the endpoint is unavailable the popup shows "Background service is not running" and the setting can be changed or reset at any time. The Linux desktop GUI under "Settings → General" displays the current control endpoint with a "Copy" button. This setting requires the updated support host (v0.4.0+); older hosts hide the entry automatically.
+
+**Troubleshooting**
+
+- **"Desktop support host not found"**: re-run `install.sh` without `--no-browser`, and verify `proxyone-nmh` exists in the install directory and the Chrome Host manifest was written.
+- **"Background service is not running"**: run `systemctl --user start proxyone.service`, or click "Start background service" in the popup and retry.
+- **Still unavailable after a desktop update**: in-app auto-update does **not** update the support host (`proxyone-nmh`) or the Chrome Host manifest. If you upgraded from v0.2.x or after a major desktop update, re-run `install.sh`. The extension itself updates automatically via the Chrome Web Store.
+- **Custom Chrome user data directory**: configurations using `--user-data-dir` or `CHROME_USER_DATA_DIR` do not read the per-user manifest; manually place `com.zhuchentong.proxyone.json` under `NativeMessagingHosts/` in that user data directory (or a system-level directory).
 
 ## System proxy
 
@@ -319,7 +366,8 @@ crates/                 Dependency direction: types <- protocol <- ipc and types
     version.rs           Single source of truth for the version (CURRENT_VERSION)
   proxyone-protocol/     Local IPC wire protocol (depends on types only): JSON Lines requests/responses/events, rule-level requests, RuntimeView, log epoch & timeline wire DTOs
   proxyone-store/        Config database (built-in SQLite; depends on types only): schema & versions, transactional reads/writes, revision conflicts, pending notices
-  proxyone-ipc/          IPC client base: control socket path and the one-shot DirectClient (handshake + SO_PEERCRED same-user check)
+  proxyone-ipc/          IPC client base: control socket path, the one-shot DirectClient (handshake + SO_PEERCRED same-user check), and the long-lived event Session
+  proxyone-nmh/          Chrome native messaging host (Linux only): reuses proxyone-ipc::Session, forwards state / logs / actions via a whitelist; never depends on core / client / GUI
   proxyone-core/         Backend core: config persistence, proxy engine, auto-update and system-side platform code
     store.rs             Database bootstrap: locate config.db, automatic migration from the old config.toml, notices, TOML import / export
     config.rs            Config sanitizing, rule normalization, legacy bypass-list migration, backup file names and immediately-persisted fields
@@ -393,6 +441,7 @@ crates/                 Dependency direction: types <- protocol <- ipc and types
       theme.rs          Dark/light palettes, Visuals tuning, CJK font loading
       widgets.rs        Basic widgets: cards, pill badges, toggle switch, buttons, log coloring
       style_guard_tests.rs  Style-guard test: pages must not bypass theme tokens with raw colors/sizes/radii/spacing
+extension/              Chrome extension (WXT + Vue 3 + TypeScript): popup panel, Chrome native messaging client, Vitest tests and store assets
 tests/
   test_install.sh         install.sh behaviour tests (isolated HOME/XDG; never touches real user dirs)
   test_dep_boundaries.sh  Crate layering gate: asserts dependency direction via cargo tree (also run in CI)
@@ -415,7 +464,21 @@ sudo pacman -S --needed rust gtk3 openssl pkgconf
 cargo build --release
 ```
 
-The GUI requires a Wayland or X11 session; `noto-fonts-cjk` is recommended for CJK text. On Debian/Ubuntu the equivalent packages are `libgtk-3-dev pkg-config libssl-dev`.
+The GUI requires a Wayland or X11 session; `noto-fonts-cjk` is recommended for CJK text. On Debian/Ubuntu the equivalent packages are `libgtk-3-dev`, `pkg-config`, `libssl-dev`.
+
+### Chrome extension build
+
+Requires Node.js ≥ 22 and pnpm:
+
+```bash
+cd extension
+pnpm install
+pnpm exec wxt prepare
+pnpm compile      # vue-tsc type check
+pnpm test         # Vitest unit tests
+pnpm build        # outputs .output/chrome-mv3
+pnpm zip          # outputs .output/proxyone-extension-<version>-chrome.zip
+```
 
 ### Development notes
 
@@ -440,6 +503,7 @@ The GUI requires a Wayland or X11 session; `noto-fonts-cjk` is recommended for C
 - TUN mode is Linux-only and IPv4-only; chained local proxy upstreams or same-user upstreams with filecap/setuid cannot be exempted and are rejected at enable time; requires `cap_net_admin` (re-granted after update, manual grant as fallback); no root daemon is provided
 - Single-binary filecap boundary: in this first Linux release the GUI and daemon share one executable, so the file-level `cap_net_admin` is inherited by the GUI process too (trusted local code with no remote content); a dedicated GUI-less daemon binary can narrow this later
 - Linux-only split: the daemon + IPC split is Linux-only for this release; Windows keeps the in-process engine (exiting the GUI stops proxying). `proxyone.service` does not stop a legacy `proxyone-headless.service` automatically (follow the printed migration steps)
+- Chrome extension: Linux desktop v0.3.0+ and the local background service only; the support host (`proxyone-nmh`) and Chrome Host manifest are not updated by in-app auto-update, so re-run `install.sh` after desktop upgrades; custom Chrome user data directories require manually placing the manifest
 
 ## License
 

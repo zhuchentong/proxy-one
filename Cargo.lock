@@ -3708,6 +3708,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxyone-nmh"
+version = "0.3.0"
+dependencies = [
+ "proxyone-ipc",
+ "proxyone-protocol",
+ "proxyone-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "proxyone-protocol"
 version = "0.3.0"
 dependencies = [

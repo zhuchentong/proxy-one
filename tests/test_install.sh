@@ -45,13 +45,35 @@ check() { # check <描述> <条件命令...>
   if "$@"; then ok "$desc"; else bad "$desc"; fi
 }
 
-# 生成一份假 release 资产：<dir>/{proxyone-linux-x64, proxyone-linux-x64.sha256}
+# 生成一份假 release 资产：<dir>/{proxyone-linux-x64, proxyone-nmh-linux-x64 及各自 .sha256}
 make_fixture() {
   local dir="$1"
   mkdir -p "$dir"
   printf '#!/bin/sh\necho fixture-ok\n' > "$dir/proxyone-linux-x64"
   chmod +x "$dir/proxyone-linux-x64"
+  cat > "$dir/proxyone-nmh-linux-x64" <<'NMH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--print-manifest" ]; then
+  [ $# -eq 2 ] || exit 2
+  case "$2" in
+    /*) ;;
+    *) printf '错误: path 必须是绝对路径\n' >&2; exit 2 ;;
+  esac
+  printf '{"name":"com.zhuchentong.proxyone","description":"ProxyOne 本地代理控制通道（Chrome 插件 ↔ proxyone 后台服务）","path":"%s","type":"stdio","allowed_origins":["chrome-extension://hjdlajoblilabnkgmlfhddnnifnkknfa/"]}\n' "$2"
+  exit 0
+fi
+echo nmh-fixture-ok
+NMH
+  chmod +x "$dir/proxyone-nmh-linux-x64"
   (cd "$dir" && sha256sum proxyone-linux-x64 > proxyone-linux-x64.sha256)
+  (cd "$dir" && sha256sum proxyone-nmh-linux-x64 > proxyone-nmh-linux-x64.sha256)
+}
+
+# 只有桌面端、没有 Host 资产的 release fixture
+make_fixture_without_nmh() {
+  local dir="$1"
+  make_fixture "$dir"
+  rm -f "$dir/proxyone-nmh-linux-x64" "$dir/proxyone-nmh-linux-x64.sha256"
 }
 
 # 篡改校验和的资产
@@ -80,6 +102,22 @@ check "安装到 \$prefix/bin/proxyone" test -x "$dest/bin/proxyone"
 [ -x "$dest/bin/proxyone" ] && check "安装产物可执行且内容正确" test "$("$dest/bin/proxyone")" = "fixture-ok"
 check "成功输出包含安装路径" grep -qF "$dest/bin/proxyone" "$WORK/out1"
 check "非 PATH 目录安装后给出 PATH 提示" grep -q "PATH" "$WORK/out1"
+
+# ---------------------------------------------------------------- 用例 1a: Chrome 插件支持组件与 Host 清单
+manifest_default="$XDG_CONFIG_HOME/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+check "默认安装 proxyone-nmh 到 \$prefix/bin" test -x "$dest/bin/proxyone-nmh"
+[ -x "$dest/bin/proxyone-nmh" ] && check "proxyone-nmh 假件可运行" test "$("$dest/bin/proxyone-nmh")" = "nmh-fixture-ok"
+check "默认写入 Chrome Host 清单" test -f "$manifest_default"
+check "清单 path 为实际安装绝对路径" grep -qF "\"path\":\"$dest/bin/proxyone-nmh\"" "$manifest_default"
+check "清单 name 为 com.zhuchentong.proxyone" grep -qF '"name":"com.zhuchentong.proxyone"' "$manifest_default"
+check "清单 type 为 stdio" grep -qF '"type":"stdio"' "$manifest_default"
+check "清单 allowed_origins 指向真实扩展 ID" grep -qF 'chrome-extension://hjdlajoblilabnkgmlfhddnnifnkknfa/' "$manifest_default"
+check "清单目录权限 0700" test "$(stat -c %a "$(dirname "$manifest_default")")" = "700"
+check "清单文件权限 0644" test "$(stat -c %a "$manifest_default")" = "644"
+check "输出包含插件支持组件路径" grep -qF "插件支持组件: $dest/bin/proxyone-nmh" "$WORK/out1"
+check "输出包含 Chrome Host 清单路径" grep -qF "Chrome Host 清单: $manifest_default" "$WORK/out1"
+check "卸载提示包含 proxyone-nmh" grep -qF "rm -f $dest/bin/proxyone-nmh" "$WORK/out1"
+check "卸载提示包含 Chrome Host 清单路径" grep -qF "rm -f $manifest_default" "$WORK/out1"
 
 # ---------------------------------------------------------------- 用例 1b: 桌面项（launcher 可搜索）
 desktop="$WORK/xdg/applications/proxyone.desktop"
@@ -146,6 +184,73 @@ check "--help 退出码 0" test $? -eq 0
 check "--help 说明 --prefix" grep -q -- "--prefix" "$WORK/out6"
 check "--help 说明 --no-setcap" grep -q -- "--no-setcap" "$WORK/out6"
 check "--help 说明 --no-service" grep -q -- "--no-service" "$WORK/out6"
+check "--help 说明 --no-browser" grep -q -- "--no-browser" "$WORK/out6"
+
+# ---------------------------------------------------------------- 用例 4a: 相对 --prefix 仍写绝对 path + CHROME_CONFIG_HOME 生效
+dir="$WORK/fixture1"
+rel_root="$WORK/rel-root"; mkdir -p "$rel_root"
+chrome_rel="$WORK/chrome-rel-config"
+(cd "$rel_root" && CHROME_CONFIG_HOME="$chrome_rel" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "rel-dest" --no-setcap --no-service > "$WORK/out4a" 2>&1)
+rc=$?
+manifest_rel="$chrome_rel/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+check "相对 --prefix 安装退出码 0" test "$rc" -eq 0
+check "相对 --prefix 安装成功" test -x "$rel_root/rel-dest/bin/proxyone"
+check "相对 --prefix 清单 path 仍为绝对路径" grep -qF "\"path\":\"$rel_root/rel-dest/bin/proxyone-nmh\"" "$manifest_rel"
+check "CHROME_CONFIG_HOME 优先生效（清单写入指定目录）" test -f "$manifest_rel"
+
+# ---------------------------------------------------------------- 用例 4b: Beta / Unstable 通道目录
+dir="$WORK/fixture1"
+beta_cfg="$WORK/chrome-beta-config"
+mkdir -p "$beta_cfg/google-chrome-beta" "$beta_cfg/google-chrome-unstable"
+dest_beta="$WORK/dest-beta"
+CHROME_CONFIG_HOME="$beta_cfg" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest_beta" --no-setcap --no-service > "$WORK/out4b" 2>&1
+rc=$?
+manifest_beta="$beta_cfg/google-chrome-beta/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+manifest_unstable="$beta_cfg/google-chrome-unstable/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+check "Beta/Unstable 通道安装退出码 0" test "$rc" -eq 0
+check "存在 Beta 通道时写入 beta 清单" test -f "$manifest_beta"
+check "存在 Unstable 通道时写入 unstable 清单" test -f "$manifest_unstable"
+check "beta/unstable 清单 path 一致" bash -c "grep -qF '\"path\":\"$dest_beta/bin/proxyone-nmh\"' '$manifest_beta' && grep -qF '\"path\":\"$dest_beta/bin/proxyone-nmh\"' '$manifest_unstable'"
+check "存在 beta/unstable 时不写 google-chrome 默认目录" test ! -e "$beta_cfg/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+
+# ---------------------------------------------------------------- 用例 4c: --no-browser 跳过 Host 与清单
+dir="$WORK/fixture1"
+dest_nb="$WORK/dest-no-browser"
+chrome_nb="$WORK/chrome-no-browser"
+CHROME_CONFIG_HOME="$chrome_nb" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest_nb" --no-setcap --no-service --no-browser > "$WORK/out4c" 2>&1
+rc=$?
+check "--no-browser 安装退出码 0" test "$rc" -eq 0
+check "--no-browser 仍安装 proxyone" test -x "$dest_nb/bin/proxyone"
+check "--no-browser 不安装 proxyone-nmh" test ! -e "$dest_nb/bin/proxyone-nmh"
+check "--no-browser 不写 Chrome Host 清单" test ! -e "$chrome_nb/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+check "--no-browser 输出跳过说明" grep -q "跳过插件支持组件与 Chrome Host 清单安装" "$WORK/out4c"
+
+# ---------------------------------------------------------------- 用例 4d: 清单可重复生成
+dir="$WORK/fixture1"
+dest_rep="$WORK/dest-repeat"
+chrome_rep="$WORK/chrome-repeat-config"
+manifest_rep="$chrome_rep/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+CHROME_CONFIG_HOME="$chrome_rep" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest_rep" --no-setcap --no-service > "$WORK/out4d-1" 2>&1
+rc1=$?
+cp "$manifest_rep" "$WORK/manifest-first.json" 2>/dev/null || true
+CHROME_CONFIG_HOME="$chrome_rep" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest_rep" --no-setcap --no-service > "$WORK/out4d-2" 2>&1
+rc2=$?
+check "清单首次生成退出码 0" test "$rc1" -eq 0
+check "重复运行退出码 0" test "$rc2" -eq 0
+check "重复运行后清单仍存在且内容一致" cmp -s "$WORK/manifest-first.json" "$manifest_rep"
+check "重复运行后目录权限仍为 0700" test "$(stat -c %a "$(dirname "$manifest_rep")")" = "700"
+
+# ---------------------------------------------------------------- 用例 4e: Host 下载失败只告警，桌面端仍正常安装
+dir_nomh="$WORK/fixture-nomh"; make_fixture_without_nmh "$dir_nomh"
+dest_nomh="$WORK/dest-nomh"
+chrome_nomh="$WORK/chrome-nomh-config"
+CHROME_CONFIG_HOME="$chrome_nomh" PROXYONE_DOWNLOAD_BASE="file://$dir_nomh" bash "$SCRIPT" --prefix "$dest_nomh" --no-setcap --no-service > "$WORK/out4e" 2>&1
+rc=$?
+check "Host 下载失败时安装仍退出 0" test "$rc" -eq 0
+check "Host 下载失败时 proxyone 正常安装" test -x "$dest_nomh/bin/proxyone"
+check "Host 下载失败时不落盘 proxyone-nmh" test ! -e "$dest_nomh/bin/proxyone-nmh"
+check "Host 下载失败时不写清单" test ! -e "$chrome_nomh/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+check "Host 下载失败输出警告" grep -q "警告: .*插件支持组件" "$WORK/out4e"
 
 # ---------------------------------------------------------------- 用例 5: 管道模式（模拟 curl | bash）
 dir="$WORK/fixture1"; dest="$WORK/dest5"

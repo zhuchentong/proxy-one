@@ -5,6 +5,11 @@
 /config.db
 /config.db-*
 
+# Chrome 扩展（extension/）
+/extension/node_modules/
+/extension/.output/
+/extension/.wxt/
+
 # 本地辅助目录
 /.zcode/
 

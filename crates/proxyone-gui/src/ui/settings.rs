@@ -151,6 +151,38 @@ impl App {
                     }
                 }
             });
+            if self.engine.is_remote() {
+                ui.add_space(SPACE_SM);
+                let path_text = proxyone_client::control_socket_path().display().to_string();
+                form_row(ui, "控制通道地址", |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&path_text).size(SZ_SMALL).color(p.text),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                            if styled_button_sm(ui, "复制", ButtonVariant::Secondary, self.dark)
+                                .on_hover_text("复制控制通道地址")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(path_text.clone());
+                                self.notify((
+                                    "已复制控制通道地址".into(),
+                                    p.tone(Tone::Success).fg,
+                                ));
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new("Chrome 插件「连接设置（高级）」可填写此地址")
+                                .size(SZ_CAPTION)
+                                .color(p.text_muted),
+                        );
+                    });
+                });
+            }
         });
     }
 

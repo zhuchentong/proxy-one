@@ -12,6 +12,13 @@
 use std::path::PathBuf;
 
 #[cfg(unix)]
+mod session;
+#[cfg(unix)]
+pub use session::{
+    ConnectError, DEFAULT_REQUEST_TIMEOUT, EventReceiver, Incoming, RequestError, Session,
+};
+
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;

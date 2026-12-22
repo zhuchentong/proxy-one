@@ -26,6 +26,7 @@
 - [平台支持](#平台支持)
 - [快速开始](#快速开始)
 - [图形界面](#图形界面)
+- [Chrome 插件](#chrome-插件)
 - [系统代理](#系统代理)
 - [TUN 模式（Linux）](#tun-模式linux)
 - [开机启动](#开机启动)
@@ -79,6 +80,7 @@
 | TUN 模式 | — | ✅（IPv4 全局透明代理，需 `cap_net_admin`；见下文） |
 | 后台常驻 | 进程内引擎（GUI 退出即停） | ✅ 拆分 `proxyone --daemon` + 桌面 GUI，由 `proxyone.service` 托管 |
 | 无界面模式 | ✅（`--headless`） | ✅（`--daemon`，`--headless` 兼容别名） |
+| Chrome 插件（需 `install.sh` 安装支持组件） | — | ✅（弹窗查看状态与开关操作） |
 
 ## 快速开始
 
@@ -93,10 +95,11 @@ curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.
 - 默认安装到 `~/.local/bin/proxyone`；`--system` 安装到 `/usr/local/bin`（需 sudo），`--prefix DIR` 自定义位置；
 - 同时写入桌面项（`~/.local/share/applications/proxyone.desktop`），安装后即可在应用启动器（KRunner / rofi / wofi 等，如 Alt+Space 呼出）中搜索 `proxyone`；
 - 检测到可用的 systemd 用户实例时，安装脚本会生成并启用 `~/.config/systemd/user/proxyone.service`（`--no-service` 可跳过），让 `proxyone --daemon` 随用户管理器常驻（不依赖桌面登录）；启用 `Linger` 后未登录桌面也可代理，未启用时脚本会提示 `loginctl enable-linger`；检测到旧 `proxyone-headless.service` 时不会擅自停止，会打印迁移命令；
+- 默认同时安装 Chrome 插件支持组件 `proxyone-nmh` 并写入用户级 Chrome Host 清单（`--no-browser` 可跳过；支持 Beta / Dev 通道目录）；
 - 安装后自动尝试 `setcap cap_net_admin+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；更新后需重新授权（应用内「设置 → TUN 权限」可一键授权并重启后台服务）；
 - 自动下载 GitHub Releases 最新版并校验 sha256；下载遵循 `https_proxy` 环境变量，网络受限时设置代理后重试即可；
 - 需较新发行版（glibc ≥ 2.35、OpenSSL 3），安装后自动检查缺失动态库并提示；
-- 卸载：`systemctl --user disable --now proxyone.service`，删除安装的可执行文件、桌面项与 `~/.config/systemd/user/proxyone.service`。
+- 卸载：`systemctl --user disable --now proxyone.service`，删除安装的可执行文件、桌面项与 `~/.config/systemd/user/proxyone.service`；若安装过 Chrome 插件支持组件，同时删除 `proxyone-nmh` 与对应的 Chrome Host 清单。
 
 **方式二：手动下载**
 
@@ -123,6 +126,7 @@ cargo build --release
 | `--export-config <文件>` | 把当前配置导出为 TOML 文本（只读，不改动配置库）；还没有配置库时退出码 1 |
 | `--import-config <文件>` | 从 TOML 文本导入配置（导入前自动备份配置库）；文件有误时退出码 1 且不改动任何内容 |
 | `--no-service` | `install.sh` 选项：跳过 systemd 用户服务安装与启用 |
+| `--no-browser` | `install.sh` 选项：跳过 Chrome 插件支持组件（`proxyone-nmh`）与 Chrome Host 清单安装 |
 
 ### Linux 后台服务与桌面界面拆分
 
@@ -206,6 +210,49 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 | 健康检查 | 检查间隔、单次超时、连续失败/成功阈值、测试 URL |
 | TUN 模式（Linux） | TUN 开关（与系统代理互斥）、`cap_net_admin` 授权状态与「授权 TUN 权限」按钮、手动授权命令提示 |
 | 关于与更新 | 当前版本、检查更新、下载进度、重启并完成更新 |
+
+## Chrome 插件
+
+ProxyOne 提供 Chrome 插件，在浏览器工具栏弹出紧凑面板（仅 Linux 桌面端），主要用来快速查看和编辑本机代理的转发规则，无需打开桌面端：
+
+- **转发规则快捷编辑**：读取当前标签页域名（点击图标时通过 `activeTab` 读取，失败可手动输入），查看命中的规则和实际线路；一键把当前站点设为「直连 / 代理 / CF 优选」。命中同域名规则时直接改动作；命中父域、通配或未命中时在顶部新增当前域名规则，不修改范围更大的规则。
+- **完整规则管理**：弹窗与选项页支持添加、编辑、删除、启停、排序、单条测试；动作包含 `直连 / 代理 / CF 优选`，可填上游、CF 策略、候选 IP、探活路径，并显示命中次数、最近使用、CF 最近 IP 与最近测试结果。规则修改复用后台热更新，即时生效并同步到桌面端。
+- 查看后台服务版本、引擎阶段、监听地址、系统代理 / TUN 开关状态与上游健康 / 延迟；
+- 一键启动 / 停止引擎、测试全部上游、切换系统代理、切换 TUN 模式、清空日志、启动后台服务；
+- 支持在「连接设置（高级）」中修改 daemon 控制通道地址（Linux Unix socket 绝对路径，留空恢复默认），便于连接隔离测试实例；当前地址可在桌面端「设置 → 通用」查看并复制；
+- 后台服务未运行、未安装插件支持组件或版本不兼容时给出明确提示与重试 / 启动入口。
+
+**前提**：Linux 桌面端 v0.3.0 及以上（规则编辑需要 v0.4.0+ 插件支持组件 `proxyone-nmh`）；插件通过本机消息宿主 `com.zhuchentong.proxyone` 与本机后台服务通信。插件只申请 `nativeMessaging` 与 `activeTab` 权限，不控制浏览器代理，不访问网页内容，不收集任何数据（见[隐私政策](docs/privacy-policy.md)）。
+
+**安装**
+
+1. 运行 `install.sh`：默认安装插件支持组件 `proxyone-nmh`，并写入 Chrome Host 清单（默认 `~/.config/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json`；`--no-browser` 可跳过）。如果不存在 `google-chrome` 目录但存在 `google-chrome-beta` / `google-chrome-unstable`，会为每个已存在的通道目录各写一份清单；`--prefix` 使用相对路径时，清单里的 `path` 仍为绝对路径。
+2. 插件上架 Chrome 应用商店后可直接搜索 ProxyOne 安装；上架前可按以下步骤以开发者模式加载：
+
+   ```bash
+   cd extension
+   pnpm install
+   pnpm build
+   ```
+
+   打开 `chrome://extensions`，开启「开发者模式」，点击「加载已解压的扩展程序」并选择 `extension/.output/chrome-mv3`。扩展 ID 应为 `hjdlajoblilabnkgmlfhddnnifnkknfa`（由 `extension/wxt.config.ts` 中的 `manifest.key` 决定，与开发者后台公钥一致）。
+
+**转发规则快捷编辑**
+
+弹窗顶部即规则区：自动显示当前标签页域名与命中的规则，点击「直连 / 代理 / CF 优选」即可切换；也可输入任意域名查询或「添加条件/编辑命中规则」。规则列表支持启停、上下移动、编辑、删除与单条测试（需引擎运行中）。弹窗中的「全部规则」会打开完整管理选项页，支持搜索筛选与任意 `host[:port]` 命中查询。
+
+桌面端与插件同时修改规则时，后台会以配置版本阻止覆盖：插件提示冲突并刷新规则，保留当前表单内容供确认后重试。CF 优选规则使用桌面端「CF 优选」页配置的池，不支持含 `*` 的通配域名。
+
+**自定义控制通道地址（高级）**
+
+默认连接 `$XDG_RUNTIME_DIR/proxyone/control.sock`。需要连接隔离的测试 daemon 时，打开弹窗底部的「连接设置（高级）」，填写其 `control.sock` 绝对路径并保存；留空保存（或点击「恢复默认」）即回到默认地址。保存后会先清空旧实例的状态与日志并重连，地址不可用时显示「后台服务未运行」，可随时修改或恢复默认。桌面端 Linux GUI 的「设置 → 通用」会显示当前控制通道地址，并提供「复制」按钮。该设置需要新版插件支持组件（v0.4.0+）；旧版 Host 会自动隐藏入口。
+
+**常见问题**
+
+- **提示「未检测到桌面端的插件支持组件」**：重新运行 `install.sh`（不要加 `--no-browser`），确认安装目录下存在 `proxyone-nmh` 且 Chrome Host 清单已写入。
+- **提示「后台服务未运行」**：执行 `systemctl --user start proxyone.service`，或在面板中点击「启动后台服务」后重试。
+- **桌面端升级后仍不可用**：应用内自动更新**不会更新**插件支持组件（`proxyone-nmh`）和 Chrome Host 清单；从 v0.2.x 升级上来或之后桌面端有较大版本更新时，请重新运行 `install.sh`。插件本身由 Chrome 应用商店自动更新。
+- **自定义 Chrome 用户数据目录**：使用 `--user-data-dir` 或 `CHROME_USER_DATA_DIR` 时读不到用户级清单，请手动把 `com.zhuchentong.proxyone.json` 放到该用户数据目录下的 `NativeMessagingHosts/`（或系统级目录）。
 
 ## 系统代理
 
@@ -415,7 +462,8 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
     version.rs           版本号唯一来源（CURRENT_VERSION）
   proxyone-protocol/     本地 IPC wire 协议（只依赖 types）：JSON Lines 请求/响应/事件、规则行级请求、RuntimeView、日志 epoch 与时间线 wire DTO
   proxyone-store/        配置库（SQLite，内置；只依赖 types）：表结构与版本、事务读写、版本冲突检测、待确认提示
-  proxyone-ipc/          IPC 客户端底座：控制 socket 路径、握手 + SO_PEERCRED 同用户校验的一次性直连客户端（DirectClient）
+  proxyone-ipc/          IPC 客户端底座：控制 socket 路径、握手 + SO_PEERCRED 同用户校验的一次性直连客户端（DirectClient），以及长连接事件会话 Session
+  proxyone-nmh/          Chrome 原生消息宿主（仅 Linux）：复用 proxyone-ipc::Session，按白名单转发状态 / 日志 / 动作；不依赖 core / client / GUI
   proxyone-core/         后台核心：配置持久化、代理引擎、自动更新与系统侧平台能力
     store.rs             配置库引导：定位 config.db、从旧版 config.toml 自动迁移、提示簿记、TOML 导入 / 导出
     config.rs            配置清洗、规则规范化、旧排除名单迁移、备份文件名与即改即存字段
@@ -489,6 +537,7 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
       theme.rs          明暗两套配色、Visuals 定制、中文字体加载
       widgets.rs        基础组件：卡片、胶囊徽章、拨动开关、按钮、日志着色
       style_guard_tests.rs  样式守卫测试：页面代码不得绕过主题 token 直接写色值/字号/圆角/间距
+extension/              Chrome 插件（WXT + Vue 3 + TypeScript）：弹窗面板、Chrome 原生消息客户端、Vitest 单测与商店素材
 tests/
   test_install.sh         install.sh 行为测试（隔离 HOME/XDG，不触碰真实用户目录）
   test_dep_boundaries.sh  crate 分层门禁：用 cargo tree 断言依赖方向（CI 也运行）
@@ -511,7 +560,21 @@ sudo pacman -S --needed rust gtk3 openssl pkgconf
 cargo build --release
 ```
 
-GUI 依赖 Wayland 或 X11 会话；中文字体建议安装 `noto-fonts-cjk`。Debian/Ubuntu 系对应包为 `libgtk-3-dev pkg-config libssl-dev`。
+GUI 依赖 Wayland 或 X11 会话；中文字体建议安装 `noto-fonts-cjk`。Debian/Ubuntu 系对应包为 `libgtk-3-dev`、`pkg-config`、`libssl-dev`。
+
+### Chrome 插件构建
+
+需要 Node.js ≥ 22 与 pnpm：
+
+```bash
+cd extension
+pnpm install
+pnpm exec wxt prepare
+pnpm compile      # vue-tsc 类型检查
+pnpm test         # Vitest 单测
+pnpm build        # 输出 .output/chrome-mv3
+pnpm zip          # 输出 .output/proxyone-extension-<版本>-chrome.zip
+```
 
 ### 开发环境说明
 
@@ -539,6 +602,7 @@ GUI 依赖 Wayland 或 X11 会话；中文字体建议安装 `noto-fonts-cjk`。
 - **TUN 模式**：仅 Linux、仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）；回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin` 权限，更新后自动重授失败时需手动重授；不提供 root 后台服务
 - **单二进制 filecap 边界**：当前 Linux 首版 GUI 与 daemon 共用同一可执行文件，文件级 `cap_net_admin` 也会被 GUI 进程继承（受信任本地程序，不含远程内容）；后续可拆出无 GUI 的 daemon 专用二进制收敛边界
 - **Linux 拆分范围**：首版后台 daemon + IPC 仅 Linux；Windows 仍为进程内引擎，GUI 退出即停止代理；`proxyone.service` 不会自动停止旧 `proxyone-headless.service`（需按提示手动迁移）
+- **Chrome 插件**：仅支持 Linux 桌面端 v0.3.0+ 与本机后台服务；插件支持组件（`proxyone-nmh`）和 Chrome Host 清单不随应用内自动更新，桌面端升级后需重新运行 `install.sh`；自定义 Chrome 用户数据目录需手动放置清单
 
 ## 许可证
 

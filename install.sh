@@ -17,7 +17,9 @@
 #     应用启动器（KRunner / rofi / wofi 等，Alt+Space 呼出）即可搜索到 proxyone；
 #   - 自动尝试 setcap cap_net_admin+eip 授予 TUN 模式所需权限（失败会提示手动命令）；
 #   - 检测到可用的 systemd 用户实例时生成并启用 proxyone.service（--daemon），
-#     --no-service 可跳过；检测到旧 proxyone-headless.service 时只提示迁移，不擅自停机。
+#     --no-service 可跳过；检测到旧 proxyone-headless.service 时只提示迁移，不擅自停机；
+#   - 默认安装 Chrome 插件支持组件 proxyone-nmh 并写入用户级 Chrome Host 清单
+#     （--no-browser 可跳过；Host 失败只告警，不影响桌面端安装）。
 set -euo pipefail
 
 REPO="zhuchentong/proxy-one"
@@ -26,6 +28,7 @@ ASSET="proxyone-linux-x64"
 BASE="${PROXYONE_DOWNLOAD_BASE:-https://github.com/${REPO}/releases/latest/download}"
 
 log() { printf '==> %s\n' "$*"; }
+warn() { printf '警告: %s\n' "$*" >&2; }
 die() { printf '错误: %s\n' "$*" >&2; exit 1; }
 
 usage() {
@@ -37,6 +40,7 @@ usage() {
   --system       安装到 /usr/local/bin（需要 sudo/root 权限）
   --no-setcap    跳过自动授予 TUN 权限（cap_net_admin）
   --no-service   跳过 systemd 用户服务（proxyone.service）的生成与启用
+  --no-browser   跳过 Chrome 插件支持组件（proxyone-nmh）与 Chrome Host 清单安装
   -h, --help     显示本帮助
 
 一键安装:
@@ -49,6 +53,7 @@ PREFIX=""
 SYSTEM=0
 SETCAP=1
 SERVICE=1
+BROWSER=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix)
@@ -58,6 +63,7 @@ while [ $# -gt 0 ]; do
     --system) SYSTEM=1; shift ;;
     --no-setcap) SETCAP=0; shift ;;
     --no-service) SERVICE=0; shift ;;
+    --no-browser) BROWSER=0; shift ;;
     -h | --help) usage; exit 0 ;;
     *)
       printf '错误: 未知参数 %s\n\n' "$1" >&2
@@ -112,6 +118,137 @@ install_to() { # install_to <src> <dest_dir> <mode> <目标文件名>
 TMP_DL="$(mktemp -d "${TMPDIR:-/tmp}/proxyone-install.XXXXXX")"
 trap 'rm -rf "$TMP_DL"' EXIT
 
+INSTALLED_MANIFESTS=()
+
+# Chrome 用户配置根目录；以 root 执行 --system 时按 SUDO_USER 的原用户 home/config 定位
+browser_config_root() {
+  local sudo_user="${SUDO_USER:-}"
+  if [ "$(id -u)" -eq 0 ] && [ "$SYSTEM" -eq 1 ]; then
+    if [ -n "${CHROME_CONFIG_HOME:-}" ]; then
+      printf '%s\n' "$CHROME_CONFIG_HOME"
+      return 0
+    fi
+    if [ -z "$sudo_user" ] || [ "$sudo_user" = "root" ]; then
+      return 1
+    fi
+    local user_home=""
+    if command -v getent >/dev/null 2>&1; then
+      user_home="$(getent passwd "$sudo_user" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    [ -n "$user_home" ] || user_home="/home/$sudo_user"
+    printf '%s\n' "${XDG_CONFIG_HOME:-$user_home/.config}"
+  elif [ -n "${CHROME_CONFIG_HOME:-}" ]; then
+    printf '%s\n' "$CHROME_CONFIG_HOME"
+  else
+    printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}"
+  fi
+}
+
+write_chrome_manifests() {
+  local nmh="$INSTALL_DIR/proxyone-nmh"
+  local manifest_tmp="$TMP_DL/com.zhuchentong.proxyone.json"
+  local manifest_name="com.zhuchentong.proxyone.json"
+  local config_root
+  if ! config_root="$(browser_config_root)"; then
+    warn "无法确定原用户的 Chrome 配置目录（直接以 root 运行且无 SUDO_USER），跳过 Chrome Host 清单写入"
+    return 0
+  fi
+  if ! "$nmh" --print-manifest "$nmh" > "$manifest_tmp" 2>/dev/null || [ ! -s "$manifest_tmp" ]; then
+    warn "生成 Chrome Host 清单失败（$nmh --print-manifest）"
+    return 1
+  fi
+  local -a channel_dirs=()
+  if [ -d "$config_root/google-chrome" ]; then
+    channel_dirs=("$config_root/google-chrome")
+  else
+    local channel
+    for channel in google-chrome-beta google-chrome-unstable; do
+      if [ -d "$config_root/$channel" ]; then
+        channel_dirs+=("$config_root/$channel")
+      fi
+    done
+    if [ "${#channel_dirs[@]}" -eq 0 ]; then
+      channel_dirs=("$config_root/google-chrome")
+    fi
+  fi
+  local target_owner=""
+  if [ "$(id -u)" -eq 0 ] && [ "$SYSTEM" -eq 1 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    target_owner="${SUDO_USER}:$(id -gn "$SUDO_USER" 2>/dev/null || printf '%s' "$SUDO_USER")"
+  fi
+  local config_root_created=0
+  [ -d "$config_root" ] || config_root_created=1
+  # 先确保配置根目录存在，必要时在 root --system 路径下归还给原用户
+  if [ "$config_root_created" -eq 1 ]; then
+    if ! mkdir -p "$config_root"; then
+      warn "无法创建 Chrome 配置目录: $config_root"
+      return 1
+    fi
+    if [ -n "$target_owner" ]; then
+      chown "$target_owner" "$config_root" 2>/dev/null || true
+    fi
+  fi
+  local channel_dir manifest_dir manifest_file
+  for channel_dir in "${channel_dirs[@]}"; do
+    manifest_dir="$channel_dir/NativeMessagingHosts"
+    manifest_file="$manifest_dir/$manifest_name"
+    local channel_created=0 dir_created=0
+    [ -d "$channel_dir" ] || channel_created=1
+    [ -d "$manifest_dir" ] || dir_created=1
+    if ! mkdir -p "$manifest_dir"; then
+      warn "无法创建 Chrome Host 清单目录: $manifest_dir"
+      return 1
+    fi
+    if [ -n "$target_owner" ]; then
+      if [ "$channel_created" -eq 1 ]; then
+        chown "$target_owner" "$channel_dir" 2>/dev/null || true
+      fi
+      if [ "$dir_created" -eq 1 ]; then
+        chown "$target_owner" "$manifest_dir" 2>/dev/null || true
+      fi
+    fi
+    if ! chmod 700 "$manifest_dir"; then
+      warn "无法设置 Chrome Host 清单目录权限 0700: $manifest_dir"
+      return 1
+    fi
+    if [ -n "$target_owner" ]; then
+      if ! install -m 644 -o "${target_owner%%:*}" -g "${target_owner#*:}" "$manifest_tmp" "$manifest_file"; then
+        warn "写入 Chrome Host 清单失败: $manifest_file"
+        return 1
+      fi
+    else
+      if ! install -m 644 "$manifest_tmp" "$manifest_file"; then
+        warn "写入 Chrome Host 清单失败: $manifest_file"
+        return 1
+      fi
+    fi
+    INSTALLED_MANIFESTS+=("$manifest_file")
+    log "已写入 Chrome Host 清单: $manifest_file"
+  done
+}
+
+install_browser_support() {
+  local asset="proxyone-nmh-linux-x64"
+  log "下载 ${asset}（${BASE}）"
+  fetch "${BASE}/${asset}" "${TMP_DL}/${asset}" || {
+    warn "下载失败: ${BASE}/${asset}"
+    return 1
+  }
+  fetch "${BASE}/${asset}.sha256" "${TMP_DL}/${asset}.sha256" || {
+    warn "下载失败: ${BASE}/${asset}.sha256"
+    return 1
+  }
+  log "校验 ${asset} sha256"
+  if ! (cd "$TMP_DL" && sha256sum -c "${asset}.sha256" >/dev/null 2>&1); then
+    warn "sha256 校验失败: ${asset}"
+    return 1
+  fi
+  if ! install_to "${TMP_DL}/${asset}" "$INSTALL_DIR" 755 "proxyone-nmh"; then
+    warn "安装 proxyone-nmh 失败"
+    return 1
+  fi
+  write_chrome_manifests || return 1
+}
+
 log "下载 ${ASSET}（${BASE}）"
 fetch "${BASE}/${ASSET}" "${TMP_DL}/${ASSET}" ||
   die "下载失败: ${BASE}/${ASSET}（网络受限时可设置 https_proxy 环境变量后重试）"
@@ -125,6 +262,8 @@ fi
 
 # ---------------------------------------------------------------- 安装
 install_to "${TMP_DL}/${ASSET}" "$INSTALL_DIR" 755 "proxyone"
+# 相对 --prefix 也要保证后续清单里的路径是绝对路径
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
 
 # ---------------------------------------------------------------- TUN 权限（cap_net_admin）
 if [ "$SETCAP" -eq 1 ]; then
@@ -227,6 +366,17 @@ EOF
   fi
 fi
 
+# ---------------------------------------------------------------- Chrome 插件支持组件与 Host 清单
+if [ "$BROWSER" -eq 1 ]; then
+  if install_browser_support; then
+    log "已安装插件支持组件: ${INSTALL_DIR}/proxyone-nmh"
+  else
+    warn "插件支持组件或 Chrome Host 清单安装失败；桌面端本身已正常安装，可稍后重新运行 install.sh 重试"
+  fi
+else
+  log "跳过插件支持组件与 Chrome Host 清单安装（--no-browser）"
+fi
+
 # ---------------------------------------------------------------- 安装后检查
 log "检查动态库依赖"
 if command -v ldd >/dev/null 2>&1; then
@@ -251,5 +401,21 @@ printf '后台服务: systemctl --user status proxyone.service（默认启用；
 printf '启动界面: %s/proxyone（GUI）\n' "$INSTALL_DIR"
 printf '后台守护: %s/proxyone --daemon（兼容旧参数 --headless）\n' "$INSTALL_DIR"
 printf 'TUN 权限自检: %s/proxyone --check-tun-cap\n' "$INSTALL_DIR"
+if [ "$BROWSER" -eq 1 ] && [ -x "${INSTALL_DIR}/proxyone-nmh" ]; then
+  printf '插件支持组件: %s/proxyone-nmh\n' "$INSTALL_DIR"
+  if [ "${#INSTALLED_MANIFESTS[@]}" -gt 0 ]; then
+    for manifest in "${INSTALLED_MANIFESTS[@]}"; do
+      printf 'Chrome Host 清单: %s\n' "$manifest"
+    done
+  fi
+fi
 printf '卸载: systemctl --user disable --now proxyone.service 2>/dev/null; rm -f %s/proxyone %s/proxyone.desktop %s/proxyone.service\n' \
   "$INSTALL_DIR" "$DESKTOP_DIR" "$SYSTEMD_USER_DIR"
+if [ "$BROWSER" -eq 1 ] && [ -x "${INSTALL_DIR}/proxyone-nmh" ]; then
+  printf '卸载插件支持组件: rm -f %s/proxyone-nmh\n' "$INSTALL_DIR"
+  if [ "${#INSTALLED_MANIFESTS[@]}" -gt 0 ]; then
+    for manifest in "${INSTALLED_MANIFESTS[@]}"; do
+      printf '卸载 Chrome Host 清单: rm -f %s\n' "$manifest"
+    done
+  fi
+fi

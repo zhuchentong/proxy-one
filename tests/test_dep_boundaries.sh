@@ -43,7 +43,21 @@ for target in "" x86_64-pc-windows-msvc; do
   forbid proxyone-daemon 'proxyone-client|'"$GUI" 'client / GUI' $target
   forbid proxyone-client 'proxyone-(daemon|gui)|'"$GUI" 'daemon / GUI' $target
   forbid proxyone-gui 'proxyone-daemon' 'daemon' $target
+  # Native Messaging Host 只做控制通道桥接，不得拉入引擎、GUI 或网络/异步运行时。
+  forbid proxyone-nmh 'proxyone-(core|client|gui|daemon)|'"$GUI"'|tokio|native-tls' \
+    'core / client / daemon / GUI / tokio / native-tls' $target
 done
+
+# Chrome 扩展版本必须与 workspace 版本一致（发版时一起升）。
+ws_version="$(grep -A8 '^\[workspace\.package\]' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
+ext_version="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' extension/package.json | head -1)"
+if [ -n "$ws_version" ] && [ "$ws_version" = "$ext_version" ]; then
+  printf 'ok   - extension/package.json 版本与 workspace 一致（%s）\n' "$ext_version"
+  pass=$((pass + 1))
+else
+  printf 'FAIL - 版本不一致：Cargo.toml=[%s] extension/package.json=[%s]\n' "$ws_version" "$ext_version"
+  fail=$((fail + 1))
+fi
 
 printf '\n依赖门禁：%d 通过，%d 失败\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
