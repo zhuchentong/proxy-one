@@ -177,9 +177,15 @@ jobs:
       # 因此 release 由 create-release job 预先创建
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
-          bin: proxyone,proxyone-nmh
+          bin: proxyone
           target: x86_64-pc-windows-msvc
           include: README.md,install.ps1
+          token: ${{ secrets.GITHUB_TOKEN }}
+      # 多个 bin 不能共用默认归档名（含 $bin），插件支持组件单独一步上传
+      - uses: taiki-e/upload-rust-binary-action@v1
+        with:
+          bin: proxyone-nmh
+          target: x86_64-pc-windows-msvc
           token: ${{ secrets.GITHUB_TOKEN }}
       # 自动更新器下载的裸 exe + 校验和（crates/proxyone-core/src/update.rs 按固定文件名筛选）；
       # proxyone-nmh.exe 由 install.ps1 下载（自动更新不负责更新插件支持组件，与 Linux 一致）
@@ -191,7 +197,7 @@ jobs:
           cd target/x86_64-pc-windows-msvc/release
           sha256sum proxyone.exe > proxyone.exe.sha256
           sha256sum proxyone-nmh.exe > proxyone-nmh.exe.sha256
-          gh release upload "$GITHUB_REF_NAME" proxyone.exe proxyone.exe.sha256 proxyone-nmh.exe proxyone-nmh.exe.sha256 install.ps1 --clobber -R "$GITHUB_REPOSITORY"
+          gh release upload "$GITHUB_REF_NAME" proxyone.exe proxyone.exe.sha256 proxyone-nmh.exe proxyone-nmh.exe.sha256 "$GITHUB_WORKSPACE/install.ps1" --clobber -R "$GITHUB_REPOSITORY"
 
   release-extension:
     if: startsWith(github.ref, 'refs/tags/v')
