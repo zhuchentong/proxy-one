@@ -20,7 +20,7 @@ monorepo 改造把 IPC 协议与客户端底座抽成了独立 crate。下一步
 - 插件 v1 功能：运行状态、系统代理 / TUN / 引擎三个开关、「全部测试」、最近日志；
   以及几类未连接引导（插件支持组件未安装、后台服务未运行、版本不兼容）。
 - 上架 Chrome 应用商店（用户已确认，开发者账号已备好）。
-- 发布产物、`install.sh`、AUR 包同步提供 Host 与 Chrome Host 清单。
+- 发布产物与 `install.sh` 提供 Host 与 Chrome Host 清单。
 - 升级路径说得清楚：应用内自动更新**不会**带上 Host，插件要能明确告诉用户怎么补装或更新它。
 - 守住边界：Host 只依赖 `proxyone-protocol` / `proxyone-ipc` / `proxyone-types`；
   `PROTO_VERSION` 仍为 1；桌面 GUI、托盘、daemon 的现有行为不变。
@@ -78,7 +78,7 @@ monorepo 改造把 IPC 协议与客户端底座抽成了独立 crate。下一步
 - 应用内自动更新只认固定资产名 `proxyone-linux-x64` / `proxyone.exe`（及各自的 `.sha256`），
   并且只 rename 替换 `current_exe()`，也就是 `proxyone` 本体
   （`crates/proxyone-core/src/update.rs` 26–32、88–97、257–269 行）。
-- `proxyone-nmh` 只在用户重新运行 `install.sh` 或升级 AUR 包时才会更新；插件则由商店自动更新。
+- `proxyone-nmh` 只在用户重新运行 `install.sh` 时才会更新；插件则由商店自动更新。
   因此「旧 Host + 新 daemon」「新插件 + 旧 Host」是常态，不是异常。
 
 **Chrome Native Messaging（官方文档，2026-12-22 抓取）**
@@ -122,8 +122,6 @@ monorepo 改造把 IPC 协议与客户端底座抽成了独立 crate。下一步
   从 GitHub Releases `latest/download` 取 `proxyone-linux-x64` 与 `.sha256`，用 `install_to`
   安装到 `$PREFIX/bin`，再装桌面项与 systemd 用户单元；`tests/test_install.sh` 以隔离的
   HOME/XDG 与假 `systemctl` 做行为测试（现有 45 条）。
-- AUR `packaging/archlinuxcn/proxyone-bin/PKGBUILD`：预编译包，安装 `/usr/bin/proxyone` 与
-  `/usr/lib/systemd/user/proxyone.service`。
 - CI（`.github/workflows/ci.yml`）：`check`（Windows fmt/clippy/test/依赖门禁）、`build`
   （Windows release）、`build-linux`、tag 触发的 `create-release` / `release-windows` / `release-linux`。
 - 既有隐患：`build-linux` job 从不构建 release，却上传 `target/release/proxyone`。
@@ -158,8 +156,8 @@ monorepo 改造把 IPC 协议与客户端底座抽成了独立 crate。下一步
 | | A4 service worker 持有并向页面中转 | 能做角标；要处理 worker 生命周期、定时唤醒来重连 | 推迟到做角标时再改，改动只在一个模块内 |
 | daemon 未运行时 | A5 Host 常驻并按退避重试 daemon | 「启动后台服务」后能立刻接上；Host 进程在面板打开期间常驻 | **我的决定：A5** |
 | | A6 Host 报错即退出，插件定时重连 | 不留进程；但定时器最短 30 秒，恢复慢 | 排除 |
-| Host 清单安装 | A7 `install.sh` 写用户级；AUR 包写系统级 | 两种安装方式各走各的自然路径 | **我的决定：A7** |
-| Host 的更新 | A8 不纳入应用内更新；Host 按「兼容契约」设计成对上对下都兼容 | 不动 daemon 的更新流程；Host 有改进时要用户重跑 `install.sh` 或升级 AUR 包 | **我的决定：A8（v0.3.0）** |
+| Host 清单安装 | A7 `install.sh` 写用户级 | 只有一种安装方式 | **我的决定：A7** |
+| Host 的更新 | A8 不纳入应用内更新；Host 按「兼容契约」设计成对上对下都兼容 | 不动 daemon 的更新流程；Host 有改进时要用户重跑 `install.sh` | **我的决定：A8（v0.3.0）** |
 | | A9 扩展应用内更新器，让它一并替换 Host 并重写 Chrome 清单 | 用户无感；但要改 daemon 的更新流程、新增资产校验与失败回滚，属于反目标「为插件改 daemon」 | 推迟，等真的需要频繁改 Host 时再评估 |
 
 ## 5. 设计
@@ -370,7 +368,7 @@ v1 **没有** background service worker。面板宽 360 px，高度随内容，�
 | 状态 | 触发 | 页面内容 |
 |---|---|---|
 | `unsupported` | 系统不是 Linux | 「proxyone 插件目前仅支持 Linux 桌面端」 |
-| `not_installed` | 连接 Host 失败且原因是找不到 Host 或无法启动 | 「未检测到桌面端的插件支持组件」+「需要 Linux 桌面端 v0.3.0 及以上；如果是通过应用内更新升级的，请重新运行 install.sh 或升级 AUR 包（proxyone-bin）」+ 安装说明链接 + 重试 |
+| `not_installed` | 连接 Host 失败且原因是找不到 Host 或无法启动 | 「未检测到桌面端的插件支持组件」+「需要 Linux 桌面端 v0.3.0 及以上；如果是通过应用内更新升级的，请重新运行 install.sh」+ 安装说明链接 + 重试 |
 | `connecting` | 正在建立连接 | 轻量加载态 |
 | `disconnected` | Host 在，但 daemon 连不上 | 「后台服务未运行」+「启动后台服务」+「重试」 |
 | `connected` | 收到 `status{connected}` | 下图的面板 |
@@ -379,8 +377,8 @@ v1 **没有** background service worker。面板宽 360 px，高度随内容，�
 
 | 触发 | 文案 |
 |---|---|
-| `reason` 为 `version_mismatch`（daemon 协议版本与插件支持组件不一致） | 「插件与后台服务版本不兼容：请把桌面端更新到最新版，重新运行 install.sh 或升级 AUR 包，再把插件更新到最新版」 |
-| 结果的 `error.code` 是 `unknown_request`，或 `hello.capabilities` 缺少某功能所需的能力 | 「当前插件支持组件不支持这项功能：请重新运行 install.sh 或升级 AUR 包（proxyone-bin）」 |
+| `reason` 为 `version_mismatch`（daemon 协议版本与插件支持组件不一致） | 「插件与后台服务版本不兼容：请把桌面端更新到最新版，重新运行 install.sh，再把插件更新到最新版」 |
+| 结果的 `error.code` 是 `unknown_request`，或 `hello.capabilities` 缺少某功能所需的能力 | 「当前插件支持组件不支持这项功能：请重新运行 install.sh」 |
 | 结果的 `error.code` 是 `forbidden` | 「这项操作需要在桌面端进行」 |
 
 - 功能按 `hello.capabilities` 显隐（例如没有 `start_service` 就不显示「启动后台服务」）。
@@ -476,13 +474,6 @@ v1 **没有** background service worker。面板宽 360 px，高度随内容，�
 - `tests/test_install.sh` 按现有风格补用例：默认写清单且 `path` 为实际安装路径、
   `CHROME_CONFIG_HOME` 生效、Beta 通道目录、`--no-browser` 跳过、清单可重复生成。
 
-**AUR `proxyone-bin`**
-
-- tar.gz 内多出的 `proxyone-nmh` 装到 `/usr/bin/proxyone-nmh`。
-- `package()` 里用打包出的二进制 `--print-manifest /usr/bin/proxyone-nmh` 生成
-  `/etc/opt/chrome/native-messaging-hosts/com.zhuchentong.proxyone.json`。
-- systemd 单元与桌面项不变。
-
 **CI**
 
 - 先单独修掉 `build-linux` 的旧问题：上传前实际执行 `cargo build --release -p proxyone`。
@@ -497,9 +488,9 @@ v1 **没有** background service worker。面板宽 360 px，高度随内容，�
 必须写明两条容易踩的坑：
 
 - 应用内自动更新**不更新**插件支持组件；从 v0.2.x 升上来的用户要重新运行 `install.sh`
-  或升级 AUR 包才会装上它，之后桌面端有大的更新时也一样。
+  才会装上它，之后桌面端有大的更新时也一样。
 - 自己指定 Chrome 用户数据目录（`--user-data-dir` / `CHROME_USER_DATA_DIR`）的配置读不到
-  用户级清单，请改用 AUR 包（系统级清单）或手动放置清单。
+  用户级清单，请手动把清单放到该用户数据目录下的 `NativeMessagingHosts/`（或系统级目录）。
 
 ### 5.6 依赖门禁（追加到 `tests/test_dep_boundaries.sh`，host 与 Windows 两个 target）
 
@@ -561,12 +552,12 @@ cargo tree -p proxyone-nmh -e normal | grep -E 'tokio|eframe|egui|native-tls'   
 5. v1 界面只有中文；商店页也先只做中文。
 6. Host 名称 `com.zhuchentong.proxyone`，插件在商店里叫 `ProxyOne`。
 7. `install.sh` 默认安装 Host 并写用户级 Chrome 清单（含 Beta / Dev 通道的配置目录），`--no-browser`
-   可跳过；AUR 包写系统级清单。
+   可跳过。
 8. 版本号定为 v0.3.0；插件版本与 workspace 版本保持一致，CI 检查。
 9. release 里附带提交给商店的同一个插件 zip，方便存档与手动加载。
 10. CI 先修 `build-linux` 旧问题，再动发布流程。
 11. **v0.3.0 不把插件支持组件纳入应用内自动更新。** 桌面端以后更新时，用户需要重新运行
-    `install.sh` 或升级 AUR 包才会更新它。为了让这不成问题，Host 按「兼容契约」设计：
+    `install.sh` 才会更新它。为了让这不成问题，Host 按「兼容契约」设计：
     遇到不认识的事件原样转发、不认识的请求明确报错、告诉插件自己支持哪些功能，
     这样旧 Host 配新插件、新 daemon 都能正常工作，只是新功能要等用户更新后才出现。
     （另一个选择是改应用内更新器让它一并更新 Host，会动到 daemon 的更新流程，这次不做。）

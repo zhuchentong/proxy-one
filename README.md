@@ -226,7 +226,7 @@ TUN 模式通过内核虚拟网卡全局接管本机 IPv4 流量（TCP 与 DNS�
 - **权限（`cap_net_admin`）**：创建 TUN 设备与写入路由/nft 规则需要该能力。二选一：
   - `install.sh` 安装时自动执行 `setcap cap_net_admin+eip <可执行文件>`；
   - 设置页「授权 TUN 权限」按钮在桌面 GUI 会话中调用 `grant_tun_cap_at()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin+eip <路径>`），成功后自动重启后台服务使新 filecap 生效。
-  - 自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。AUR 包在 `post_install`/`post_upgrade` 中执行 setcap。
+  - 自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。
 - **环境要求与提示**：需要 `/dev/net/tun`（缺失时拒绝启用并提示 `modprobe tun`）；启动时若检测到 systemd-resolved stub（`127.0.0.53`）或存在全局 IPv6 默认路由，会分别记录 WARN 提示。当前实现仅接管 IPv4，IPv6 与 QUIC/非 DNS UDP 绕过 TUN。
 - **上游豁免（防环路）**：TUN 开启后本机回环上游的出站也必须绕过 TUN，否则会形成环路。引擎自动识别上游监听端口对应进程并写入 nft 表 `inet proxyone_tun`（chain `output`，标记后走旁路表）：
   - root 上游：按 `meta skuid 0` 豁免；
