@@ -111,7 +111,13 @@ pub fn latest_release(gateway: Option<&str>) -> Result<Option<Release>> {
     if status != 200 {
         bail!("GitHub API 返回 HTTP {status}");
     }
-    let rel: GhRelease = serde_json::from_slice(&body).context("解析 GitHub 响应失败")?;
+    let rel: GhRelease = serde_json::from_slice(&body).with_context(|| {
+        let n = body.len().min(120);
+        format!(
+            "解析 GitHub 响应失败（HTTP {status}，响应体前 {n} 字节：{:?}）",
+            String::from_utf8_lossy(&body[..n])
+        )
+    })?;
     Ok(pick_assets(&rel))
 }
 

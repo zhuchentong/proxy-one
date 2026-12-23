@@ -20,6 +20,52 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// 解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体。
+///
+/// 语法：`<hex>[;ext]\r\n<data>\r\n ... 0\r\n[trailers]\r\n`。
+/// 仅接受以 CRLF 严格分隔的块；截断 / 非法长度都视为响应损坏。
+fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = find(src, b"\r\n").ok_or_else(|| anyhow!("chunked 响应缺少块头 CRLF"))?;
+        let line = std::str::from_utf8(&src[..line_end]).context("chunked 块头不是合法 UTF-8")?;
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .with_context(|| format!("chunked 块长度非法：{size_str:?}"))?;
+        src = &src[line_end + 2..];
+        if size == 0 {
+            // 末尾可选 trailer：逐行消费到空行；容忍服务器直接结束而不发结尾空行
+            while !src.is_empty() {
+                let p = find(src, b"\r\n").ok_or_else(|| anyhow!("chunked trailer 不完整"))?;
+                if p == 0 {
+                    return Ok(out);
+                }
+                src = &src[p + 2..];
+            }
+            return Ok(out);
+        }
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("chunked 块长度过大"))?;
+        if src.len() < needed {
+            bail!("chunked 响应体不完整：缺少 {size} 字节块数据");
+        }
+        out.extend_from_slice(&src[..size]);
+        if &src[size..needed] != b"\r\n" {
+            bail!("chunked 块数据后缺少 CRLF");
+        }
+        src = &src[needed..];
+    }
+}
+
+fn has_chunked_transfer_encoding(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(k, _)| k == "transfer-encoding")
+        .flat_map(|(_, v)| v.split(','))
+        .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
+}
+
 fn parse_https_url(url: &str) -> Result<(String, String)> {
     let rest = url
         .strip_prefix("https://")
@@ -186,14 +232,32 @@ pub(crate) fn get_follow_timeout(
                 .ok_or_else(|| anyhow!("重定向缺少 Location"))?;
             continue;
         }
-        return Ok((status, headers, resp[hp + 4..].to_vec()));
+        let raw = &resp[hp + 4..];
+        let body = if has_chunked_transfer_encoding(&headers) {
+            decode_chunked(raw)?
+        } else {
+            // 有 Content-Length 时按其截断 / 校验不完整响应；无则读到 EOF
+            if let Some(cl) = headers
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            {
+                if raw.len() < cl {
+                    bail!("响应不完整：{}/{} 字节", raw.len(), cl);
+                }
+                raw[..cl].to_vec()
+            } else {
+                raw.to_vec()
+            }
+        };
+        return Ok((status, headers, body));
     }
     bail!("重定向次数过多")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_https_url;
+    use super::{decode_chunked, has_chunked_transfer_encoding, parse_https_url};
 
     #[test]
     fn https_url_splits_host_and_path() {
@@ -209,5 +273,40 @@ mod tests {
 
         assert!(parse_https_url("http://example.com/").is_err());
         assert!(parse_https_url("https:///path-only").is_err());
+    }
+
+    #[test]
+    fn chunked_body_decodes_single_and_multiple_chunks() {
+        // GitHub 偶发以 chunked 返回 JSON，首块长度多为 0x5xxx（形如 5bd4\r\n{...}）
+        let json = r#"{"tag_name":"v0.4.1","assets":[]}"#;
+        let mut wire = format!("{:x}\r\n", json.len());
+        wire.push_str(json);
+        wire.push_str("\r\n0\r\n\r\n");
+        assert_eq!(decode_chunked(wire.as_bytes()).unwrap(), json.as_bytes());
+
+        let multi = b"5\r\nhello\r\n7;ext=1\r\n, world\r\n0\r\nX-Trailer: y\r\n\r\n";
+        assert_eq!(decode_chunked(multi).unwrap(), b"hello, world");
+        assert_eq!(
+            decode_chunked(b"A\r\n0123456789\r\n0\r\n\r\n").unwrap(),
+            b"0123456789"
+        );
+    }
+
+    #[test]
+    fn chunked_body_rejects_malformed_input() {
+        assert!(decode_chunked(b"5\r\nabc").is_err()); // 数据不足
+        assert!(decode_chunked(b"5\r\nabcdeXX").is_err()); // 块后缺少 CRLF
+        assert!(decode_chunked(b"zz\r\n").is_err()); // 非法长度
+        assert!(decode_chunked(b"5").is_err()); // 缺少块头 CRLF
+    }
+
+    #[test]
+    fn detects_chunked_transfer_encoding_header() {
+        let hdr = |v: &str| vec![("transfer-encoding".to_string(), v.to_string())];
+        assert!(has_chunked_transfer_encoding(&hdr("chunked")));
+        assert!(has_chunked_transfer_encoding(&hdr("Chunked")));
+        assert!(has_chunked_transfer_encoding(&hdr("gzip, chunked")));
+        assert!(!has_chunked_transfer_encoding(&hdr("gzip")));
+        assert!(!has_chunked_transfer_encoding(&[]));
     }
 }
