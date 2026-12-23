@@ -4,6 +4,7 @@
 //! GeoData → 上游优先级链。本模块只负责数据解析、快照替换与缓存。
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -831,6 +832,12 @@ impl SplitMatcher {
     }
 }
 
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 /// 把一份数据原子写入目标文件：先写同目录临时文件，再替换；旧文件保留为 `.old`。
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > MAX_SPLIT_FILE {
@@ -847,10 +854,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         "{}.tmp",
         path.extension().and_then(|s| s.to_str()).unwrap_or("dat")
     ));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    if let Err(e) = std::fs::File::open(&tmp).and_then(|f| f.sync_all()) {
+    if let Err(e) = write_synced(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("刷新临时文件失败: {e}"));
+        return Err(format!("写入或刷新临时文件失败: {e}"));
     }
     let old = path.with_extension(format!(
         "{}.old",
@@ -900,10 +906,11 @@ pub fn commit_split_files(
     let old_path = |name: &str| dir.join(format!("{name}.old"));
     for (name, bytes) in names.iter().zip(payloads) {
         let tmp = tmp_path(name);
-        std::fs::write(&tmp, bytes).map_err(|e| format!("写入 {name}.tmp 失败: {e}"))?;
-        if let Err(e) = std::fs::File::open(&tmp).and_then(|f| f.sync_all()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("刷新 {name}.tmp 失败: {e}"));
+        if let Err(e) = write_synced(&tmp, bytes) {
+            for n in names {
+                let _ = std::fs::remove_file(tmp_path(n));
+            }
+            return Err(format!("写入或刷新 {name}.tmp 失败: {e}"));
         }
     }
     let mut backed_up: Vec<&str> = Vec::new();
