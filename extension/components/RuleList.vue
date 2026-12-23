@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { ref } from 'vue';
+import { nextTick, ref, watch } from 'vue';
 
 import { COPY } from '@/utils/copy';
 import type { RouteRule, RuleRuntime } from '@/utils/protocol';
@@ -34,6 +34,18 @@ const emit = defineEmits<{
 }>();
 
 const confirmDelete = ref<number | null>(null);
+const listRef = ref<HTMLElement | null>(null);
+
+watch(
+  [() => props.matchedRule, () => props.rules],
+  async ([matched]) => {
+    if (matched === null || matched === undefined) return;
+    await nextTick();
+    const row = listRef.value?.querySelector<HTMLElement>('.rule-row.matched');
+    row?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  },
+  { flush: 'post', immediate: true },
+);
 
 function originalIndex(index: number): number {
   return props.resolveIndex ? props.resolveIndex(index) : index;
@@ -109,7 +121,7 @@ function proxyTitle(rule: RouteRule): string {
 </script>
 
 <template>
-  <ul v-if="rules.length" class="rule-list">
+  <ul v-if="rules.length" ref="listRef" class="rule-list">
     <li
       v-for="(rule, index) in rules"
       :key="`${index}-${rule.host}-${rule.port ?? ''}-${rule.action}`"
@@ -214,8 +226,11 @@ function proxyTitle(rule: RouteRule): string {
 }
 
 .rule-row.matched {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent),
+    inset 3px 0 0 var(--accent);
 }
 
 .rule-main {

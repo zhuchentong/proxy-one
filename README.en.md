@@ -29,6 +29,7 @@
 - [Chrome extension](#chrome-extension)
 - [System proxy](#system-proxy)
 - [TUN mode (Linux)](#tun-mode-linux)
+- [Split routing (gfwlist + GeoData)](#split-routing-gfwlist--geodata)
 - [Run at login](#run-at-login)
 - [Auto-update](#auto-update)
 - [Configuration](#configuration)
@@ -46,6 +47,7 @@
 - **Transparent failover**: when an upstream dial fails, the router switches to the next upstream in-place *before* forwarding any byte to the client; new connections automatically return to higher-priority upstreams after recovery.
 - **Health checks**: periodic active probes with consecutive failure/success hysteresis thresholds to prevent flapping.
 - **Upstream authentication**: SOCKS5 RFC 1929 username/password and HTTP Basic, passed through per-upstream as configured.
+- **Automatic split routing (optional)**: when enabled, resolves in first-match order: manual rules → gfwlist (including `@@` exceptions) → GeoData (GeoSite CN / GeoIP CN direct, everything else proxied) → upstream priority chain. Off by default; automatically downloads and periodically updates gfwlist and Clash/Mihomo-compatible GeoData, skipping unavailable layers and falling back to the existing behavior.
 
 **System integration**
 
@@ -209,10 +211,11 @@ ProxyOne ships a Chrome extension that opens a compact popup from the browser to
 - **Full rule management**: add, edit, delete, reorder, enable/disable and test rules in both the popup and the options page. Actions include Direct / Proxy / CF optimization with upstream, CF strategy, candidate IPs and probe path fields, plus hit count, last used time, last CF IP and last test result. Rule changes use the daemon's live update path and stay in sync with the desktop app.
 - View the background service version, engine phase, listen address, system proxy / TUN switch state, and upstream health / latency.
 - Start / stop the engine, test all upstreams, toggle the system proxy and TUN mode, clear logs, and start the background service in one click.
-- Change the daemon control endpoint under "Connection settings (advanced)" (an absolute Linux Unix socket path; leave empty for the default), which is handy for connecting to an isolated test instance; the current endpoint can be viewed and copied in the desktop GUI under "Settings → General".
+- Change the daemon control endpoint in the "Settings" tab (an absolute Linux Unix socket path; leave empty for the default), which is handy for connecting to an isolated test instance; the current endpoint can be viewed and copied in the desktop GUI under "Settings → General".
+- Enable automatic split routing, adjust its auto-update interval, set custom HTTPS data sources, and inspect loaded data, last update time and errors in the "Settings" tab; site lookups show the matched source (manual rule / gfwlist / GeoSite / GeoIP, etc.).
 - Clear guidance plus retry / start actions when the background service is not running, the support host is missing, or versions are incompatible.
 
-**Requirements**: Linux or Windows desktop v0.4.0 or newer (including the support host `proxyone-nmh`). The extension talks to the local background service through the native messaging host `com.zhuchentong.proxyone`. It requests only `nativeMessaging` and `activeTab` permissions, does not control the browser proxy, does not access web content, and collects no data (see [privacy policy](docs/privacy-policy.md)).
+**Requirements**: Linux or Windows desktop v0.4.0 or newer (including the support host `proxyone-nmh`; automatic split routing requires desktop and support host v0.5.0 or newer, and the entry is hidden automatically on older versions). The extension talks to the local background service through the native messaging host `com.zhuchentong.proxyone`. It requests only `nativeMessaging` and `activeTab` permissions, does not control the browser proxy, does not access web content, and collects no data (see [privacy policy](docs/privacy-policy.md)).
 
 **Install**
 
@@ -237,7 +240,7 @@ When the desktop app and extension edit rules at the same time, the daemon rejec
 
 **Custom control endpoint (advanced)**
 
-The default endpoint is platform-specific: `$XDG_RUNTIME_DIR/proxyone/control.sock` on Linux and `\\.\pipe\proxyone-<user SID>` on Windows. To connect to an isolated test daemon, open "Connection settings (advanced)" at the bottom of the popup, enter the absolute control endpoint (starting with `/` on Linux, `\\.\pipe\` on Windows) and save; save an empty value (or click "Restore default") to return to the default endpoint. Switching clears the old instance's state and logs before reconnecting; if the endpoint is unavailable the popup shows "Background service is not running" and the setting can be changed or reset at any time. The desktop GUI under "Settings → General" displays the current control endpoint with a "Copy" button. This setting requires the updated support host (v0.4.0+); older hosts hide the entry automatically.
+The default endpoint is platform-specific: `$XDG_RUNTIME_DIR/proxyone/control.sock` on Linux and `\\.\pipe\proxyone-<user SID>` on Windows. To connect to an isolated test daemon, open the "Settings" tab in the popup or the rules management page, enter the absolute control endpoint (starting with `/` on Linux, `\\.\pipe\` on Windows) and save; save an empty value (or click "Restore default") to return to the default endpoint. Switching clears the old instance's state and logs before reconnecting; if the endpoint is unavailable the popup shows "Background service is not running" and the setting can be changed or reset at any time. The desktop GUI under "Settings → General" displays the current control endpoint with a "Copy" button. This setting requires the updated support host (v0.4.0+); older hosts hide the entry automatically.
 
 **Troubleshooting**
 
@@ -270,6 +273,23 @@ TUN mode transparently captures all local IPv4 traffic (TCP and DNS) through a k
 - **Fail-open**: `SIGTERM` cleans up the device, split routes, fwmark rules and nft table; after `kill -9` the device and split routes disappear with the process (system falls back to direct), and stale nft tables are cleaned on next start.
 
 See the Chinese README for the `[tun]` configuration example. **Known boundaries**: chained local proxies (upstream forwards to another local process) leave the actual egress process unexempted and are rejected on enable; same-user upstreams with filecap/setuid cannot be inspected via `/proc/<pid>/fd` and are rejected; every failed request triggers a health-check round while the upstream is down (pre-existing behavior); no Windows TUN, IPv6 capture, non-DNS UDP, or root daemon.
+
+## Split routing (gfwlist + GeoData)
+
+Disabled by default, so upgrading does not change existing routing. Enable it in the Chrome extension's "Settings" tab or via `[split_routing]` (`enabled = true`) in the config. When enabled, routing is resolved in first-match order:
+
+1. **Manual rules** `routes` (highest priority; can override automatic rules).
+2. Legacy `bypass_hosts` and the zero-upstream direct fallback (existing migration and behavior are preserved).
+3. **gfwlist**: matching proxy entries route through the upstream chain; `@@` exception entries route direct and take precedence over proxy entries within the gfwlist layer. Unsupported regex/path entries are ignored, counted and logged.
+4. **GeoData**: hostnames matching GeoSite CN / `geolocation-cn` route direct; IP literals matching CN in `Country.mmdb` route direct; everything else (non-CN or undetermined) is proxied.
+5. Default fallback to the upstream priority chain (global proxy); with no upstreams, the existing direct fallback still applies.
+
+The first release does not perform GeoIP fallback after DNS resolution. Data files live in the `split/` subdirectory of the data directory (Linux `~/.local/share/proxyone/split/`, Windows `%LOCALAPPDATA%\proxyone\split\`), not in `config.db`:
+
+- `gfwlist.txt`: the official raw gfwlist;
+- `geosite.dat`, `Country.mmdb`: Clash/Mihomo-compatible distributions from MetaCubeX `meta-rules-dat`.
+
+Data is downloaded in the background on first enablement or when files are missing, then updated automatically every `update_interval_hours` (1–720, default 24). Updates can also be triggered manually in the extension, or customized with HTTPS mirror URLs. Downloads are attempted through the gateway first with a direct fallback; files are checked for size (64 MiB limit) and format and replaced atomically, preserving old data and recording errors on failure. Missing or unparsable data skips that layer without affecting existing proxying. Data updates only affect new connections and never disconnect existing ones.
 
 ## Run at login
 
@@ -327,6 +347,16 @@ name = "clash"
 addr = "127.0.0.1:7890"
 type = "auto"
 priority = 2
+
+# Automatic split routing (disabled by default; also managed in the Chrome extension "Settings" tab)
+[split_routing]
+enabled = false
+auto_update = true
+update_interval_hours = 24   # 1–720
+# Optional HTTPS mirror overrides; leave empty to use the built-in sources
+# gfwlist_url = "https://..."
+# country_mmdb_url = "https://..."
+# geosite_url = "https://..."
 ```
 
 ### Where the config lives

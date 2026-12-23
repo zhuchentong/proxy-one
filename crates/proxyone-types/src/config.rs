@@ -160,6 +160,52 @@ fn d_true() -> bool {
     true
 }
 
+/// 自动分流（gfwlist + GeoData）配置；默认关闭，升级不改变既有分流行为。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitRouting {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    #[serde(default = "d_true", skip_serializing_if = "is_true")]
+    pub auto_update: bool,
+    #[serde(
+        default = "d_split_interval",
+        skip_serializing_if = "is_split_interval_default"
+    )]
+    pub update_interval_hours: u64,
+    /// 可选的镜像 URL；仅接受 https，留空使用内置源。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gfwlist_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_mmdb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geosite_url: Option<String>,
+}
+
+impl Default for SplitRouting {
+    fn default() -> Self {
+        SplitRouting {
+            enabled: false,
+            auto_update: true,
+            update_interval_hours: d_split_interval(),
+            gfwlist_url: None,
+            country_mmdb_url: None,
+            geosite_url: None,
+        }
+    }
+}
+
+fn d_split_interval() -> u64 {
+    24
+}
+
+fn is_split_interval_default(v: &u64) -> bool {
+    *v == d_split_interval()
+}
+
+fn split_is_default(s: &SplitRouting) -> bool {
+    *s == SplitRouting::default()
+}
+
 /// 转发动作：`proxy` 经上游链、`direct` 系统 DNS 直连、`cf` 拨 Cloudflare 优选 IP。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RouteAction {
@@ -542,6 +588,9 @@ pub struct Config {
     /// TUN 模式参数；全默认（enabled=false）时整个段不落盘。
     #[serde(default, skip_serializing_if = "tun_is_default")]
     pub tun: TunConfig,
+    /// 自动分流参数；全默认（enabled=false）时整个段不落盘。
+    #[serde(default, skip_serializing_if = "split_is_default")]
+    pub split_routing: SplitRouting,
 }
 
 impl Default for Config {
@@ -554,6 +603,7 @@ impl Default for Config {
             routes: Vec::new(),
             cf_pool: CfPool::default(),
             tun: TunConfig::default(),
+            split_routing: SplitRouting::default(),
         }
     }
 }
@@ -692,6 +742,28 @@ mod tests {
     fn theme_defaults_to_dark_for_old_configs() {
         let parsed: Config = toml::from_str("[general]\nlisten = \"127.0.0.1:1\"\n").unwrap();
         assert_ne!(parsed.general.theme, "light");
+    }
+
+    #[test]
+    fn split_routing_defaults_to_disabled_and_roundtrips_when_enabled() {
+        let cfg = Config::default();
+        assert!(!cfg.split_routing.enabled);
+        assert!(cfg.split_routing.auto_update);
+        assert_eq!(cfg.split_routing.update_interval_hours, 24);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("[split_routing]"));
+        let enabled = SplitRouting {
+            enabled: true,
+            update_interval_hours: 12,
+            gfwlist_url: Some("https://example.test/gfwlist.txt".into()),
+            ..SplitRouting::default()
+        };
+        let cfg2 = Config {
+            split_routing: enabled,
+            ..Config::default()
+        };
+        let round: Config = toml::from_str(&toml::to_string_pretty(&cfg2).unwrap()).unwrap();
+        assert_eq!(round, cfg2);
     }
 
     #[test]

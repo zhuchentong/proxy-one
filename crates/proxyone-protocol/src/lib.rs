@@ -27,7 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use proxyone_types::config::{Config, RouteAction, RouteRule};
+use proxyone_types::config::{Config, RouteAction, RouteRule, SplitRouting};
 use proxyone_types::engine::{CellKind, Snapshot};
 
 /// 当前 IPC 协议版本；不兼容版本写入类请求会被拒绝。
@@ -80,6 +80,20 @@ pub enum ClientMessage {
         id: u64,
         host: String,
         port: Option<u16>,
+    },
+    /// 查询自动分流数据与更新状态。
+    GetSplitStatus {
+        id: u64,
+    },
+    /// 手动触发自动分流数据更新。
+    SplitUpdate {
+        id: u64,
+    },
+    /// 保存自动分流配置（启用、自动更新间隔与可选镜像地址）。
+    SetSplitRouting {
+        id: u64,
+        base_revision: u64,
+        split_routing: SplitRouting,
     },
     /// 新增规则；`position` 为 `None` 时放在最前（first-match 语义下最优先）。
     RuleAdd {
@@ -144,6 +158,9 @@ impl ClientMessage {
             | ClientMessage::ReloadConfig { id }
             | ClientMessage::GetRules { id }
             | ClientMessage::RuleLookup { id, .. }
+            | ClientMessage::GetSplitStatus { id }
+            | ClientMessage::SplitUpdate { id }
+            | ClientMessage::SetSplitRouting { id, .. }
             | ClientMessage::RuleAdd { id, .. }
             | ClientMessage::RuleUpdate { id, .. }
             | ClientMessage::RuleDelete { id, .. }
@@ -193,6 +210,9 @@ pub enum ServerMessage {
         proto_version: u32,
         daemon_version: String,
         daemon_instance: u64,
+        /// 可选能力列表；旧客户端忽略未知字段，新客户端据此判断是否支持自动分流。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     State {
         id: u64,
@@ -236,6 +256,10 @@ pub enum ServerMessage {
     RuleLookupResult {
         id: u64,
         result: RuleLookupWire,
+    },
+    SplitStatus {
+        id: u64,
+        status: SplitStatusWire,
     },
     /// `ImportConfig` 的结果；`warnings` 是导入时的规范化告警，
     /// `backup` 是导入前留下的配置库一致性备份的路径。
@@ -314,15 +338,53 @@ pub struct NoticeWire {
 }
 
 /// `RuleLookup` 的结果：某个域名现在会怎么走。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleLookupWire {
     /// 命中的规则在规则表里的序号；没有规则命中时为 `None`。
     pub rule: Option<usize>,
-    /// 引擎运行时会走的线路。没有规则命中时：排除名单命中或没有上游 → `direct`，
-    /// 否则 `proxy`（上游优先级链）。
+    /// 引擎运行时会走的线路。没有规则命中时：排除名单命中/没有上游/自动直连 → `direct`，
+    /// 否则 `proxy`（上游优先级链或自动代理）。
     pub action: RouteAction,
     /// 引擎是否在运行；没在运行时 `action` 只是「启动后会这么走」。
     pub engine_running: bool,
+    /// 选路来源（`manual` / `gfwlist` / `geosite` / `geoip` / `geodata` / `bypass` / ...）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// 来源细节（命中的域名后缀、国家码等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// 自动分流数据与更新状态（作为 [`RuntimeView`] 的一部分随状态推送）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SplitStatusWire {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub updating: bool,
+    #[serde(default)]
+    pub gfwlist_loaded: bool,
+    #[serde(default)]
+    pub geosite_loaded: bool,
+    #[serde(default)]
+    pub geoip_loaded: bool,
+    #[serde(default)]
+    pub gfwlist_entries: usize,
+    #[serde(default)]
+    pub geosite_entries: usize,
+    #[serde(default)]
+    pub data_version: u64,
+    /// 最近一次成功更新/文件时间（Unix 秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update: Option<u64>,
+    /// 最近一次更新尝试（Unix 秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<u64>,
+    /// 最近一次更新失败原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// GUI 缓存的服务端运行视图（不含日志与时间线）。
@@ -342,6 +404,8 @@ pub struct RuntimeView {
     pub tun_cap_disk: bool,
     pub autostart: bool,
     pub update: UpdateStatusWire,
+    #[serde(default)]
+    pub split: SplitStatusWire,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -623,6 +687,13 @@ mod tests {
                 id: 1,
                 ids: vec![3, 5],
             },
+            ClientMessage::GetSplitStatus { id: 1 },
+            ClientMessage::SplitUpdate { id: 1 },
+            ClientMessage::SetSplitRouting {
+                id: 1,
+                base_revision: 2,
+                split_routing: SplitRouting::default(),
+            },
         ] {
             let line = serde_json::to_string(&req).unwrap();
             let back: ClientMessage = serde_json::from_str(&line).unwrap();
@@ -668,6 +739,7 @@ mod tests {
                     tun_cap_disk: false,
                     autostart: false,
                     update: UpdateStatusWire::default(),
+                    split: SplitStatusWire::default(),
                 },
                 config: Config::default(),
                 cfg_path: "/home/u/.config/proxyone/config.db".into(),
@@ -693,6 +765,8 @@ mod tests {
                 rule: Some(1),
                 action: RouteAction::Cf,
                 engine_running: true,
+                source: None,
+                detail: None,
             },
         };
         let lookup_line = reserialized(&lookup);

@@ -29,6 +29,7 @@
 - [Chrome 插件](#chrome-插件)
 - [系统代理](#系统代理)
 - [TUN 模式（Linux）](#tun-模式linux)
+- [自动分流（gfwlist + GeoData）](#自动分流gfwlist--geodata)
 - [开机启动](#开机启动)
 - [自动更新](#自动更新)
 - [配置文件](#配置文件)
@@ -48,6 +49,7 @@
 - **上游认证**：SOCKS5 RFC 1929 与 HTTP Basic，按配置按需透传。
 - **兼容旧排除名单**：旧配置中的 `general.bypass_hosts` 仍会被读取并自动迁移为置顶直连规则；新配置统一使用「转发规则」。
 - **转发规则**：按 host（可选端口）三态转发——代理 / 直连 / CF 优选，first-match 且优先于旧排除名单；规则页可视化编辑。
+- **自动分流（可选）**：开启后按「手动规则 → gfwlist（含 `@@` 例外）→ GeoData（GeoSite CN / GeoIP CN 直连，其余代理）→ 上游优先级链」判定；默认关闭，自动下载并定期更新 gfwlist 与 Clash/Mihomo 兼容 GeoData，数据缺失时跳过对应层并降级到原逻辑。
 - **CF 优选**：自动发现并验证 Cloudflare 边缘 IP，按延迟或吞吐排序、Top-K 轮换，失败自动回退上游链；无规则时以通用池（内置 `cloudflare.com`）持续维护；独立「CF 优选」页负责池启停、默认策略、刷新进度与候选明细。
 - **零上游直连**：未配置任何上游时，请求自动转为直连，网关仍可作为转发规则入口使用。
 
@@ -238,10 +240,11 @@ ProxyOne 提供 Chrome 插件，在浏览器工具栏弹出紧凑面板（Linux 
 - **完整规则管理**：弹窗与选项页支持添加、编辑、删除、启停、排序、单条测试；动作包含 `直连 / 代理 / CF 优选`，可填上游、CF 策略、候选 IP、探活路径，并显示命中次数、最近使用、CF 最近 IP 与最近测试结果。规则修改复用后台热更新，即时生效并同步到桌面端。
 - 查看后台服务版本、引擎阶段、监听地址、系统代理 / TUN 开关状态与上游健康 / 延迟；
 - 一键启动 / 停止引擎、测试全部上游、切换系统代理、切换 TUN 模式、清空日志、启动后台服务；
-- 支持在「连接设置（高级）」中修改 daemon 控制通道地址（Linux 为 Unix socket 绝对路径，Windows 为 `\\.\pipe\...` 命名管道路径，留空恢复默认），便于连接隔离测试实例；当前地址可在桌面端「设置 → 通用」查看并复制；
+- 支持在「设置」标签中修改 daemon 控制通道地址（Linux 为 Unix socket 绝对路径，Windows 为 `\\.\pipe\...` 命名管道路径，留空恢复默认），便于连接隔离测试实例；当前地址可在桌面端「设置 → 通用」查看并复制；
+- 支持在「设置」标签中启用自动分流、调整自动更新间隔、自定义数据源（仅 HTTPS）并查看数据加载状态、更新时间与错误信息；当前站点查询会显示命中来源（手动规则 / gfwlist / GeoSite / GeoIP 等）；
 - 后台服务未运行、未安装插件支持组件或版本不兼容时给出明确提示与重试 / 启动入口。
 
-**前提**：Linux 或 Windows 桌面端 v0.4.0 及以上（含插件支持组件 `proxyone-nmh`）；插件通过本机消息宿主 `com.zhuchentong.proxyone` 与本机后台服务通信。插件只申请 `nativeMessaging` 与 `activeTab` 权限，不控制浏览器代理，不访问网页内容，不收集任何数据（见[隐私政策](docs/privacy-policy.md)）。
+**前提**：Linux 或 Windows 桌面端 v0.4.0 及以上（含插件支持组件 `proxyone-nmh`；自动分流需要桌面端与支持组件 v0.5.0 及以上，旧版会自动隐藏入口）；插件通过本机消息宿主 `com.zhuchentong.proxyone` 与本机后台服务通信。插件只申请 `nativeMessaging` 与 `activeTab` 权限，不控制浏览器代理，不访问网页内容，不收集任何数据（见[隐私政策](docs/privacy-policy.md)）。
 
 **安装**
 
@@ -266,7 +269,7 @@ ProxyOne 提供 Chrome 插件，在浏览器工具栏弹出紧凑面板（Linux 
 
 **自定义控制通道地址（高级）**
 
-默认地址按平台：Linux 为 `$XDG_RUNTIME_DIR/proxyone/control.sock`，Windows 为 `\\.\pipe\proxyone-<用户 SID>`。需要连接隔离的测试 daemon 时，打开弹窗底部的「连接设置（高级）」，填写其控制通道绝对地址（Linux 以 `/` 开头，Windows 以 `\\.\pipe\` 开头）并保存；留空保存（或点击「恢复默认」）即回到默认地址。保存后会先清空旧实例的状态与日志并重连，地址不可用时显示「后台服务未运行」，可随时修改或恢复默认。桌面端 GUI 的「设置 → 通用」会显示当前控制通道地址，并提供「复制」按钮。该设置需要新版插件支持组件（v0.4.0+）；旧版 Host 会自动隐藏入口。
+默认地址按平台：Linux 为 `$XDG_RUNTIME_DIR/proxyone/control.sock`，Windows 为 `\\.\pipe\proxyone-<用户 SID>`。需要连接隔离的测试 daemon 时，打开弹窗或规则管理页的「设置」标签，填写其控制通道绝对地址（Linux 以 `/` 开头，Windows 以 `\\.\pipe\` 开头）并保存；留空保存（或点击「恢复默认」）即回到默认地址。保存后会先清空旧实例的状态与日志并重连，地址不可用时显示「后台服务未运行」，可随时修改或恢复默认。桌面端 GUI 的「设置 → 通用」会显示当前控制通道地址，并提供「复制」按钮。该设置需要新版插件支持组件（v0.4.0+）；旧版 Host 会自动隐藏入口。
 
 **常见问题**
 
@@ -320,6 +323,23 @@ drain_secs = 10
 ```
 
 **已知边界**：链式本地代理（上游再把流量转给另一个本机进程，如 fmclient）时实际出站进程不在豁免中，自检失败会回滚并拒绝启用；同用户带 filecap/setuid 的上游进程无法通过 `/proc/<pid>/fd` 识别，拒绝启用；上游短暂不可用时每个失败请求都会触发一轮健康检查（既有行为，短时高频）；不支持 Windows TUN、IPv6 接管与非 DNS UDP；无需/不提供 root 后台服务。
+
+## 自动分流（gfwlist + GeoData）
+
+默认关闭，升级不会改变现有路由。可在 Chrome 插件「设置」标签开启，或通过配置 `[split_routing]`（`enabled = true`）开启。开启后按 first-match 顺序判定：
+
+1. **手动规则** `routes`（最高优先级，可覆盖自动规则）；
+2. 旧版 `bypass_hosts` 与零上游回退直连（保留原有迁移与行为）；
+3. **gfwlist**：域名命中代理条目时走代理；`@@` 例外条目命中时直连，且在 gfwlist 层内优先于代理条目；不支持的正则/路径等条目会被忽略并计数记录日志；
+4. **GeoData**：域名命中 GeoSite CN / `geolocation-cn` 时直连；IP 字面量命中 `Country.mmdb` 中的 CN 时直连；其余（非国内或无法判断）走代理；
+5. 默认回退上游优先级链（全局代理）；无上游时仍按原逻辑直连。
+
+首版不做域名 DNS 解析后的 GeoIP 兜底。数据文件位于数据目录的 `split/` 子目录（Linux `~/.local/share/proxyone/split/`，Windows `%LOCALAPPDATA%\proxyone\split\`），不写入 `config.db`：
+
+- `gfwlist.txt`：gfwlist 官方原始列表；
+- `geosite.dat`、`Country.mmdb`：MetaCubeX `meta-rules-dat` 的 Clash/Mihomo 兼容分发版本。
+
+首次开启或缺少文件时会在后台下载，之后按 `update_interval_hours`（1–720，默认 24）自动更新；也可在扩展中手动触发，或配置自定义 HTTPS 镜像地址。下载优先经本网关转发，失败自动回退直连；写入前校验大小（上限 64 MiB）与格式并原子替换，失败时保留旧数据并记录错误。数据缺失或解析失败时跳过对应层，不影响原有代理。数据更新只影响新连接，不会主动断开已有连接。
 
 ## 开机启动
 
@@ -403,6 +423,16 @@ action = "proxy"
 [[routes]]
 host = "*.corp.example"
 action = "direct"
+
+# 自动分流（默认关闭；也可在 Chrome 插件「设置」标签中管理）
+[split_routing]
+enabled = false
+auto_update = true
+update_interval_hours = 24   # 1–720
+# 可选：仅支持 https 的自定义镜像地址，留空使用内置源
+# gfwlist_url = "https://..."
+# country_mmdb_url = "https://..."
+# geosite_url = "https://..."
 
 # CF 优选池：自动发现/验证/持久化（数据目录 ip_pool.json）。
 # 所有字段可省略；与默认值相同的字段不落盘。

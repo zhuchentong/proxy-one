@@ -14,6 +14,7 @@ use crate::config::{Config, RouteAction, RouteRule};
 use super::cf::{PoolRuntime, PoolStatus};
 use super::filelog::FileLogger;
 use super::upstream::ResolvedKind;
+use crate::split::SplitMatcher;
 
 pub use proxyone_types::engine::state::{
     CellKind, CheckSample, HealthStatus, LogEntry, LogLevel, Phase, RuleRuntime, Snapshot,
@@ -405,6 +406,8 @@ pub struct EngineCtx {
     pub rules: Arc<RuleTable>,
     /// 在途连接的选路登记；规则变化时据此断开结论变了的连接。
     pub conns: Arc<ConnRegistry>,
+    /// 自动分流快照；数据热更新通过共享的 Arc 对新连接即时生效。
+    pub split: Arc<SplitMatcher>,
 }
 
 impl EngineCtx {
@@ -420,11 +423,23 @@ impl EngineCtx {
     }
 
     /// 按给定的规则表构造（引擎启动路径）：池运行时与引擎共用同一张规则表。
+    #[allow(dead_code)]
     pub fn with_rules(
         cfg: Arc<Config>,
         state: Arc<StateStore>,
         health_tx: mpsc::UnboundedSender<()>,
         rules: Arc<RuleTable>,
+    ) -> Arc<Self> {
+        Self::with_rules_and_split(cfg, state, health_tx, rules, Arc::new(SplitMatcher::new()))
+    }
+
+    /// 按规则表与自动分流快照构造（引擎启动路径）。
+    pub fn with_rules_and_split(
+        cfg: Arc<Config>,
+        state: Arc<StateStore>,
+        health_tx: mpsc::UnboundedSender<()>,
+        rules: Arc<RuleTable>,
+        split: Arc<SplitMatcher>,
     ) -> Arc<Self> {
         let pool = PoolRuntime::with_rules(&cfg, state.clone(), rules.clone());
         Arc::new(EngineCtx {
@@ -437,6 +452,7 @@ impl EngineCtx {
             cf_miss_logged: Mutex::new(HashSet::new()),
             rules,
             conns: Arc::new(ConnRegistry::new()),
+            split,
         })
     }
 
@@ -451,7 +467,9 @@ impl EngineCtx {
         let (new, _) = self.rules.snapshot();
         self.state.realign_rules(&old, &new);
         self.cf_miss_logged.lock().unwrap().clear();
-        let cut = self.conns.rescan(&self.rules, &self.cfg);
+        let cut = self
+            .conns
+            .rescan_with_split(&self.rules, &self.cfg, Some(&self.split));
         for rule in new
             .iter()
             .filter(|r| r.enabled && r.action == RouteAction::Cf && !r.host.contains('*'))

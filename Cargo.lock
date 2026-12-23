@@ -2237,6 +2237,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "ipnetwork"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
+
+[[package]]
 name = "ipstack"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2577,6 +2583,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "maxminddb"
+version = "0.34.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50e2112ecc37812c977be0f9312bd570335b8b933497d2d6a1f35e51ffd63f0c"
+dependencies = [
+ "ipnetwork",
+ "memchr",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3623,7 +3641,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proxyone"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "proxyone-client",
  "proxyone-core",
@@ -3633,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-client"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "proxyone-core",
  "proxyone-ipc",
@@ -3644,7 +3662,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3652,6 +3670,7 @@ dependencies = [
  "futures",
  "libc",
  "log",
+ "maxminddb",
  "native-tls",
  "proxyone-store",
  "proxyone-types",
@@ -3671,7 +3690,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-daemon"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "libc",
  "proxyone-core",
@@ -3684,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-gui"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3702,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-ipc"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "libc",
  "proxyone-protocol",
@@ -3713,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-nmh"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "proxyone-ipc",
  "proxyone-protocol",
@@ -3724,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-protocol"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "proxyone-types",
  "serde",
@@ -3733,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-store"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "proxyone-types",
  "rusqlite",
@@ -3742,7 +3761,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-types"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",

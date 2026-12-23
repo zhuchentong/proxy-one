@@ -1,4 +1,4 @@
-//! 出站路由：转发规则（代理/直连/CF 优选）→ 排除名单 → 上游优先级链。
+//! 出站路由：转发规则（代理/直连/CF 优选）→ 排除名单 → gfwlist → GeoData → 上游优先级链。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::config::{RouteAction, RouteRule};
+use crate::split::{RuleSource, SplitMatcher};
 
-use super::rules::{ConnGuard, verdict_of};
+use super::rules::{ConnGuard, verdict_of_with_split};
 use super::state::{EngineCtx, HealthStatus, LogLevel};
 use super::stream::PrefixedStream;
 use super::upstream::{self, DialError};
@@ -141,6 +142,38 @@ async fn dial_rule_direct(
     }
 }
 
+/// 自动分流直连：日志标注来源，失败不回落。
+async fn dial_split_direct(
+    ctx: &Arc<EngineCtx>,
+    proto: &str,
+    host: &str,
+    port: u16,
+    source: RuleSource,
+    detail: Option<&str>,
+) -> Result<(Route, PrefixedStream), ConnectError> {
+    let timeout = Duration::from_secs(ctx.cfg.health.timeout_secs.max(1));
+    match upstream::connect_timeout(&format!("{host}:{port}"), timeout).await {
+        Ok(s) => {
+            if ctx.cfg.general.forward_log {
+                let tag = detail
+                    .map(|d| format!("{}({d})", source.label()))
+                    .unwrap_or_else(|| source.label().to_string());
+                ctx.log(
+                    LogLevel::Info,
+                    format!("→ {proto} {host}:{port} [自动分流 {tag} 直连]"),
+                );
+            }
+            Ok((
+                Route::SplitDirect { source },
+                PrefixedStream::new(s, Vec::new()),
+            ))
+        }
+        Err(e) => Err(ConnectError::Direct(format!(
+            "自动分流直连 {host}:{port} 失败: {e}"
+        ))),
+    }
+}
+
 /// 本连接的出站路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -154,6 +187,8 @@ pub enum Route {
     RuleUpstream { rule: usize, idx: usize },
     /// 规则命中 `cf`，拨优选 IP。
     Pinned { rule: usize, ip: std::net::IpAddr },
+    /// 自动分流判定直连（来源用于日志标注）。
+    SplitDirect { source: RuleSource },
 }
 
 impl Route {
@@ -162,7 +197,10 @@ impl Route {
         match self {
             Route::Upstream(idx) => Some(idx),
             Route::RuleUpstream { idx, .. } => Some(idx),
-            Route::Direct | Route::RuleDirect { .. } | Route::Pinned { .. } => None,
+            Route::Direct
+            | Route::RuleDirect { .. }
+            | Route::Pinned { .. }
+            | Route::SplitDirect { .. } => None,
         }
     }
 }
@@ -313,7 +351,7 @@ pub async fn connect_target(
     port: u16,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
     let (rules, _) = ctx.rules.snapshot();
-    connect_target_with(ctx, proto, host, port, &rules).await
+    connect_target_with(ctx, proto, host, port, &rules, Some(&ctx.split)).await
 }
 
 /// 按给定的一份规则表选路并建连接；规则表由调用方从 [`super::rules::RuleTable`] 取快照。
@@ -323,6 +361,7 @@ async fn connect_target_with(
     host: &str,
     port: u16,
     rules: &[RouteRule],
+    split: Option<&SplitMatcher>,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
     // TUN 环路看门狗：同一目标短时间反复出现是环路的特征
     if super::egress::bypass_active() {
@@ -392,9 +431,42 @@ async fn connect_target_with(
         }
     }
 
-    // 规则未命中：旧路径保持逐字节一致（零上游也走直连）
+    // 规则未命中：排除名单或零上游仍走直连
     if is_bypassed(host, &ctx.cfg.general.bypass_hosts) || ctx.cfg.upstreams.is_empty() {
         return dial_direct(ctx, proto, host, port).await;
+    }
+    if ctx.cfg.split_routing.enabled
+        && let Some(split) = split
+        && let Some(decision) = split.decide(host)
+    {
+        match decision.action {
+            RouteAction::Direct => {
+                return dial_split_direct(
+                    ctx,
+                    proto,
+                    host,
+                    port,
+                    decision.source,
+                    decision.detail.as_deref(),
+                )
+                .await;
+            }
+            RouteAction::Proxy => {
+                if ctx.cfg.general.forward_log {
+                    let tag = decision
+                        .detail
+                        .as_deref()
+                        .map(|d| format!("{}({d})", decision.source.label()))
+                        .unwrap_or_else(|| decision.source.label().to_string());
+                    ctx.log(
+                        LogLevel::Info,
+                        format!("→ {proto} {host}:{port} [自动分流 {tag} 代理]"),
+                    );
+                }
+                return connect_chain(ctx, proto, host, port, None).await;
+            }
+            RouteAction::Cf | RouteAction::Unknown => {}
+        }
     }
     connect_chain(ctx, proto, host, port, None).await
 }
@@ -415,11 +487,18 @@ pub async fn connect_tracked(
     port: u16,
 ) -> Result<Connected, ConnectError> {
     let (rules, version) = ctx.rules.snapshot();
-    let verdict = verdict_of(&rules, &ctx.cfg, host, port);
-    let (route, stream) = connect_target_with(ctx, proto, host, port, &rules).await?;
-    let guard = ctx
-        .conns
-        .register(&ctx.rules, &ctx.cfg, host, port, verdict, version);
+    let verdict = verdict_of_with_split(&rules, &ctx.cfg, Some(&ctx.split), host, port);
+    let (route, stream) =
+        connect_target_with(ctx, proto, host, port, &rules, Some(&ctx.split)).await?;
+    let guard = ctx.conns.register_with_split(
+        &ctx.rules,
+        &ctx.cfg,
+        Some(&ctx.split),
+        host,
+        port,
+        verdict,
+        version,
+    );
     Ok(Connected {
         route,
         stream,
@@ -445,20 +524,41 @@ pub fn plan_route_with(
     host: &str,
     port: u16,
 ) -> RoutePlan {
-    match effective_rule(rules, host, port) {
-        Some((index, rule)) => RoutePlan::Rule {
+    plan_route_with_split(rules, cfg, None, host, port)
+}
+
+/// 带自动分流快照的选路结论；`split = None` 时仅评估手动规则与旧回退路径。
+pub fn plan_route_with_split(
+    rules: &[RouteRule],
+    cfg: &crate::config::Config,
+    split: Option<&SplitMatcher>,
+    host: &str,
+    port: u16,
+) -> RoutePlan {
+    if let Some((index, rule)) = effective_rule(rules, host, port) {
+        return RoutePlan::Rule {
             index,
             action: rule.action,
-        },
-        None if is_bypassed(host, &cfg.general.bypass_hosts) || cfg.upstreams.is_empty() => {
-            RoutePlan::DirectWithoutRule
-        }
-        None => RoutePlan::Chain,
+        };
     }
+    if is_bypassed(host, &cfg.general.bypass_hosts) || cfg.upstreams.is_empty() {
+        return RoutePlan::DirectWithoutRule;
+    }
+    if cfg.split_routing.enabled
+        && let Some(split) = split
+        && let Some(decision) = split.decide(host)
+    {
+        return RoutePlan::Split {
+            action: decision.action,
+            source: decision.source,
+            detail: decision.detail,
+        };
+    }
+    RoutePlan::Chain
 }
 
 /// 一次选路的结论（不建连接）：后台用它回答「这个域名会走哪条线路」。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutePlan {
     /// 命中第 `index` 条规则（从 0 起），按规则的动作走。
     Rule { index: usize, action: RouteAction },
@@ -466,6 +566,12 @@ pub enum RoutePlan {
     DirectWithoutRule,
     /// 没有命中规则：走上游优先级链。
     Chain,
+    /// 自动分流（gfwlist / GeoData）给出的代理或直连结论。
+    Split {
+        action: RouteAction,
+        source: RuleSource,
+        detail: Option<String>,
+    },
 }
 
 /// 判断 `host:port` 会走哪条线路，不建连接。

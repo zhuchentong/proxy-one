@@ -10,6 +10,7 @@
   --muted: #5b6472;
   --accent: #15803d;
   --accent-fg: #ffffff;
+  --accent-soft: #dcfce7;
   --success: #15803d;
   --success-soft: #dcfce7;
   --warning: #b45309;
@@ -37,6 +38,7 @@
     --muted: #a0a7b2;
     --accent: #4ade80;
     --accent-fg: #052e16;
+    --accent-soft: #143322;
     --success: #4ade80;
     --success-soft: #143322;
     --warning: #fbbf24;
@@ -75,13 +77,70 @@ textarea {
   font-family: inherit;
 }
 
-.options-page {
+.options-root {
+  min-height: 100vh;
+  background: var(--bg);
+}
+
+.options-full {
   max-width: 980px;
   margin: 0 auto;
   padding: 22px 20px 40px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.options-shell {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 22px 20px 40px;
+  display: flex;
+  align-items: flex-start;
+  gap: 20px;
+}
+
+.options-workspace {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.options-panels {
+  min-width: 0;
+}
+
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.notices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.notices .toast,
+.notices .banner {
+  margin: 0;
+}
+
+.notices-screen {
+  margin-bottom: 12px;
+}
+
+@media (max-width: 720px) {
+  .options-shell {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 14px 12px 30px;
+    gap: 12px;
+  }
 }
 
 .page-head {
@@ -219,8 +278,6 @@ textarea {
 }
 
 .toast {
-  position: sticky;
-  top: 8px;
   z-index: 2;
   font-weight: 600;
 }

@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
 use crate::config::{Config, RouteAction, RouteRule};
+use crate::split::SplitMatcher;
 
 /// 转发规则表：可整体替换，每次替换版本号加一。
 pub struct RuleTable {
@@ -68,7 +69,19 @@ pub enum Verdict {
 
 /// 按 `rules` 判定 `host:port` 的选路结论，不建连接。
 /// 顺序与引擎实际选路一致：动作未知的规则视同未命中。
+#[allow(dead_code)]
 pub fn verdict_of(rules: &[RouteRule], cfg: &Config, host: &str, port: u16) -> Verdict {
+    verdict_of_with_split(rules, cfg, None, host, port)
+}
+
+/// 按当前自动分流快照判定选路结论：自动代理映射为 `Chain`，自动直连映射为 `Direct`。
+pub fn verdict_of_with_split(
+    rules: &[RouteRule],
+    cfg: &Config,
+    split: Option<&SplitMatcher>,
+    host: &str,
+    port: u16,
+) -> Verdict {
     if let Some((_, rule)) = super::router::effective_rule(rules, host, port) {
         return Verdict::Rule {
             action: rule.action,
@@ -76,10 +89,19 @@ pub fn verdict_of(rules: &[RouteRule], cfg: &Config, host: &str, port: u16) -> V
         };
     }
     if super::router::is_bypassed(host, &cfg.general.bypass_hosts) || cfg.upstreams.is_empty() {
-        Verdict::Direct
-    } else {
-        Verdict::Chain
+        return Verdict::Direct;
     }
+    if cfg.split_routing.enabled
+        && let Some(split) = split
+        && let Some(decision) = split.decide(host)
+    {
+        return match decision.action {
+            RouteAction::Direct => Verdict::Direct,
+            RouteAction::Proxy => Verdict::Chain,
+            RouteAction::Cf | RouteAction::Unknown => Verdict::Chain,
+        };
+    }
+    Verdict::Chain
 }
 
 /// 进行中的连接登记表。
@@ -108,10 +130,26 @@ impl ConnRegistry {
 
     /// 登记一条连接。`recorded_version` 是选路时看到的规则版本；登记时规则已经
     /// 换过的话就按当前规则重判，结论不同则这条连接一登记就被取消。
+    #[allow(dead_code)]
     pub fn register(
         self: &Arc<Self>,
         rules: &RuleTable,
         cfg: &Config,
+        host: &str,
+        port: u16,
+        verdict: Verdict,
+        recorded_version: u64,
+    ) -> ConnGuard {
+        self.register_with_split(rules, cfg, None, host, port, verdict, recorded_version)
+    }
+
+    /// 与 [`Self::register`] 相同，但重判时使用给定的自动分流快照。
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_with_split(
+        self: &Arc<Self>,
+        rules: &RuleTable,
+        cfg: &Config,
+        split: Option<&SplitMatcher>,
         host: &str,
         port: u16,
         verdict: Verdict,
@@ -124,7 +162,7 @@ impl ConnRegistry {
         let verdict = if recorded_version == version {
             verdict
         } else {
-            let now = verdict_of(&current, cfg, host, port);
+            let now = verdict_of_with_split(&current, cfg, split, host, port);
             if now != verdict {
                 let _ = cancel.send(true);
             }
@@ -150,7 +188,18 @@ impl ConnRegistry {
 
     /// 规则变化后重新判定已登记的连接：版本已是当前的跳过；结论变了的取消，
     /// 没变的把记录更新到当前版本。返回取消的连接数。
+    #[allow(dead_code)]
     pub fn rescan(&self, rules: &RuleTable, cfg: &Config) -> usize {
+        self.rescan_with_split(rules, cfg, None)
+    }
+
+    /// 规则变化后重新判定；自动分流判定使用给定的最新快照。
+    pub fn rescan_with_split(
+        &self,
+        rules: &RuleTable,
+        cfg: &Config,
+        split: Option<&SplitMatcher>,
+    ) -> usize {
         let mut inner = self.inner.lock().unwrap();
         let (current, version) = rules.snapshot();
         let mut cancelled = 0;
@@ -158,7 +207,7 @@ impl ConnRegistry {
             if entry.version == version {
                 continue;
             }
-            let now = verdict_of(&current, cfg, &entry.host, entry.port);
+            let now = verdict_of_with_split(&current, cfg, split, &entry.host, entry.port);
             entry.version = version;
             if now != entry.verdict {
                 entry.verdict = now;
@@ -303,13 +352,24 @@ mod tests {
         ] {
             let plan = super::super::router::plan_route_with(table, &cfg, host, 1);
             let verdict = verdict_of(table, &cfg, host, 1);
-            match (plan, verdict) {
+            match (&plan, &verdict) {
                 (
                     super::super::router::RoutePlan::Rule { action, .. },
                     Verdict::Rule { action: a, .. },
                 ) => assert_eq!(action, a, "{host}"),
                 (super::super::router::RoutePlan::DirectWithoutRule, Verdict::Direct) => {}
                 (super::super::router::RoutePlan::Chain, Verdict::Chain) => {}
+                (
+                    super::super::router::RoutePlan::Split { action, .. },
+                    Verdict::Direct | Verdict::Chain,
+                ) => {
+                    let expected = if *action == RouteAction::Direct {
+                        Verdict::Direct
+                    } else {
+                        Verdict::Chain
+                    };
+                    assert_eq!(verdict, expected, "{host}");
+                }
                 other => panic!("{host}: {other:?}"),
             }
         }

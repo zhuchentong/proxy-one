@@ -23,15 +23,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use proxyone_core::IncidentalChange;
-use proxyone_core::config::{self, Config, RouteAction, RouteRule};
-use proxyone_core::engine::{EngineHandle, LogEntry, Phase, RoutePlan, Snapshot, plan_route};
+use proxyone_core::config::{self, Config, RouteAction, RouteRule, SplitRouting};
+use proxyone_core::engine::{
+    EngineHandle, LogEntry, Phase, RoutePlan, Snapshot, plan_route_with_split,
+};
+use proxyone_core::split::{SplitLoadReport, SplitMatcher, default_split_dir, update_split_data};
 use proxyone_core::store::{self, Boot, Updated};
 use proxyone_core::update;
 use proxyone_ipc::transport::{LocalListener, LocalStream};
 use proxyone_protocol::{
     Action, ActionOutcomeWire, ClientMessage, DaemonNoticeKind, ErrorCode, NoticeWire,
     PROTO_VERSION, ProtocolError, RuleLookupWire, RuntimeView, SaveOutcomeWire, ServerMessage,
-    StateResponse, ToastTone, UpdateStatusWire, UpdateUiWire, timeline_to_wire,
+    SplitStatusWire, StateResponse, ToastTone, UpdateStatusWire, UpdateUiWire, timeline_to_wire,
 };
 
 /// systemd 托管下更新/显式重启使用的非零退出码，`Restart=on-failure` 拉起新进程。
@@ -104,6 +107,23 @@ impl UpdateRuntime {
     }
 }
 
+/// 自动分流运行状态：共享快照 + 协议状态 + 更新节流。
+struct SplitRuntime {
+    matcher: Arc<SplitMatcher>,
+    status: SplitStatusWire,
+    last_attempt_instant: Option<Instant>,
+}
+
+impl SplitRuntime {
+    fn new() -> Self {
+        Self {
+            matcher: Arc::new(SplitMatcher::new()),
+            status: SplitStatusWire::default(),
+            last_attempt_instant: None,
+        }
+    }
+}
+
 struct Subscriber {
     id: u64,
     writer: Arc<Mutex<LocalStream>>,
@@ -116,6 +136,7 @@ struct Shared {
     timeline: Mutex<Vec<Vec<proxyone_protocol::TimelineCellWire>>>,
     subscribers: Mutex<Vec<Subscriber>>,
     update: Mutex<UpdateRuntime>,
+    split: Mutex<SplitRuntime>,
     state_dirty: AtomicBool,
     exit_requested: AtomicBool,
     exit_code: AtomicI32,
@@ -148,6 +169,7 @@ impl Shared {
             tun_cap_disk: false,
             autostart: false,
             update: UpdateStatusWire::default(),
+            split: SplitStatusWire::default(),
         };
         let state = StateResponse {
             runtime_view: view,
@@ -165,12 +187,39 @@ impl Shared {
             timeline: Mutex::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
             update: Mutex::new(UpdateRuntime::default()),
+            split: Mutex::new(SplitRuntime::new()),
             state_dirty: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
             shutdown_requested: AtomicBool::new(false),
             next_sub_id: AtomicU64::new(1),
         }
+    }
+
+    fn split_matcher(&self) -> Arc<SplitMatcher> {
+        self.split.lock().unwrap().matcher.clone()
+    }
+
+    /// 把加载/更新报告写入共享状态；不修改 `updating` 以外的更新控制字段。
+    fn set_split_report(
+        &self,
+        cfg: &SplitRouting,
+        report: &SplitLoadReport,
+        updating: bool,
+        last_error: Option<String>,
+    ) {
+        let mut rt = self.split.lock().unwrap();
+        rt.status.enabled = cfg.enabled;
+        rt.status.auto_update = cfg.auto_update;
+        rt.status.updating = updating;
+        rt.status.gfwlist_loaded = report.gfwlist_loaded;
+        rt.status.geosite_loaded = report.geosite_loaded;
+        rt.status.geoip_loaded = report.geoip_loaded;
+        rt.status.gfwlist_entries = report.gfwlist_entries;
+        rt.status.geosite_entries = report.geosite_entries;
+        rt.status.data_version = report.data_version;
+        rt.status.last_update = report.last_update;
+        rt.status.last_error = last_error;
     }
 
     fn mark_dirty(&self) {
@@ -234,6 +283,7 @@ struct ViewSig {
     pool_job_seq: u64,
     pool_busy: bool,
     update: UpdateStatusWire,
+    split: SplitStatusWire,
     sysproxy_on: bool,
     sysproxy_active: bool,
     tun_cap: bool,
@@ -255,16 +305,39 @@ fn overlap_len(old: &[LogEntry], new: &[LogEntry]) -> usize {
 
 /// `RuleLookup` 的答复：这个域名命中哪条规则、引擎运行时会走哪条线路。
 /// 没有规则命中时，`action` 是引擎实际会走的线路（排除名单或没有上游 → 直连，否则上游链）。
-fn rule_lookup(cfg: &Config, host: &str, port: u16, engine_running: bool) -> RuleLookupWire {
-    let (rule, action) = match plan_route(cfg, host, port) {
-        RoutePlan::Rule { index, action } => (Some(index), action),
-        RoutePlan::DirectWithoutRule => (None, RouteAction::Direct),
-        RoutePlan::Chain => (None, RouteAction::Proxy),
-    };
+fn rule_lookup(
+    cfg: &Config,
+    split: Option<&SplitMatcher>,
+    host: &str,
+    port: u16,
+    engine_running: bool,
+) -> RuleLookupWire {
+    let (rule, action, source, detail) =
+        match plan_route_with_split(&cfg.routes, cfg, split, host, port) {
+            RoutePlan::Rule { index, action } => {
+                (Some(index), action, Some("manual".to_string()), None)
+            }
+            RoutePlan::DirectWithoutRule => {
+                let source = if cfg.upstreams.is_empty() {
+                    "no_upstream"
+                } else {
+                    "bypass"
+                };
+                (None, RouteAction::Direct, Some(source.to_string()), None)
+            }
+            RoutePlan::Chain => (None, RouteAction::Proxy, Some("default".to_string()), None),
+            RoutePlan::Split {
+                action,
+                source,
+                detail,
+            } => (None, action, Some(source.key().to_string()), detail),
+        };
     RuleLookupWire {
         rule,
         action,
         engine_running,
+        source,
+        detail,
     }
 }
 
@@ -324,7 +397,7 @@ pub struct DaemonCore {
 }
 
 impl DaemonCore {
-    fn new(boot: Boot, is_systemd: bool, exe_path: PathBuf) -> Self {
+    fn new(boot: Boot, is_systemd: bool, exe_path: PathBuf, shared: &Shared) -> Self {
         let Boot {
             store,
             db_path,
@@ -361,8 +434,11 @@ impl DaemonCore {
         let tun_cap_disk = proxyone_core::platform::tun_auth::file_has_tun_cap(&exe_path);
         let autostart = proxyone_core::platform::autostart::is_enabled();
         let sysproxy_on = cfg.general.sysproxy;
+        let split_matcher = shared.split_matcher();
+        let split_report = split_matcher.reload(&cfg.split_routing);
+        shared.set_split_report(&cfg.split_routing, &split_report, false, None);
         let mut core = Self {
-            engine: EngineHandle::new(&cfg),
+            engine: EngineHandle::new_with_split(&cfg, split_matcher),
             config: cfg,
             db_path,
             store,
@@ -474,6 +550,17 @@ impl DaemonCore {
         let old = std::mem::replace(&mut self.config, new_cfg);
         self.warnings = warnings;
         self.config_revision = revision;
+        if old.split_routing != self.config.split_routing {
+            let report = self.engine.reload_split(&self.config);
+            let mut last_error = None;
+            if self.config.split_routing.enabled
+                && !report.any_loaded()
+                && !report.messages.is_empty()
+            {
+                last_error = Some(report.messages.join("；"));
+            }
+            shared.set_split_report(&self.config.split_routing, &report, false, last_error);
+        }
         self.broadcast_config_changed(shared);
         let (restarted, applied_live) = self.engine.apply_config(&old, &self.config, restart);
         if restarted {
@@ -720,6 +807,127 @@ impl DaemonCore {
             self.auto_check_spawned = true;
             let _ = self.start_update_check(shared, false);
         }
+        self.maybe_start_split_update(shared);
+    }
+
+    fn split_update_due(&self, shared: &Shared) -> bool {
+        let cfg = &self.config.split_routing;
+        if !cfg.enabled {
+            return false;
+        }
+        let rt = shared.split.lock().unwrap();
+        if rt.status.updating {
+            return false;
+        }
+        // 失败后至少间隔 60 秒再自动重试，避免每个周期重复下载。
+        if let Some(t) = rt.last_attempt_instant
+            && t.elapsed() < Duration::from_secs(60)
+        {
+            return false;
+        }
+        let missing =
+            !rt.status.gfwlist_loaded || !rt.status.geosite_loaded || !rt.status.geoip_loaded;
+        if missing {
+            return true;
+        }
+        if !cfg.auto_update {
+            return false;
+        }
+        match rt.status.last_update {
+            None => true,
+            Some(ts) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                now.saturating_sub(ts) >= cfg.update_interval_hours.saturating_mul(3600)
+            }
+        }
+    }
+
+    fn maybe_start_split_update(&self, shared: &Arc<Shared>) {
+        if !self.split_update_due(shared) {
+            return;
+        }
+        if let Err(e) = self.start_split_update(shared, false) {
+            eprintln!("[WARN] 自动分流自动更新未启动: {}", e.message);
+        }
+    }
+
+    fn start_split_update(&self, shared: &Arc<Shared>, manual: bool) -> Result<(), ProtocolError> {
+        {
+            let mut rt = shared.split.lock().unwrap();
+            if rt.status.updating {
+                return Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "自动分流数据正在更新中",
+                ));
+            }
+            if !self.config.split_routing.enabled && !manual {
+                return Err(ProtocolError::failed("自动分流未启用"));
+            }
+            rt.status.updating = true;
+            rt.status.last_error = None;
+            rt.status.last_attempt = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs());
+            rt.last_attempt_instant = Some(Instant::now());
+        }
+        shared.mark_dirty();
+        let cfg = self.config.split_routing.clone();
+        let gateway = self.update_gateway();
+        let shared2 = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("proxyone-split-update".into())
+            .spawn(move || {
+                let dir = default_split_dir().unwrap_or_else(|| PathBuf::from(".").join("split"));
+                let result = update_split_data(&cfg, gateway.as_deref(), &dir);
+                match result {
+                    Ok(_report) => {
+                        let matcher = shared2.split_matcher();
+                        let loaded = proxyone_core::split::load_rules_from_dir(&dir, true);
+                        matcher.replace(loaded);
+                        let report = matcher.snapshot().report.clone();
+                        {
+                            let mut rt = shared2.split.lock().unwrap();
+                            rt.status.updating = false;
+                            rt.status.last_error = None;
+                            rt.status.gfwlist_loaded = report.gfwlist_loaded;
+                            rt.status.geosite_loaded = report.geosite_loaded;
+                            rt.status.geoip_loaded = report.geoip_loaded;
+                            rt.status.gfwlist_entries = report.gfwlist_entries;
+                            rt.status.geosite_entries = report.geosite_entries;
+                            rt.status.data_version = report.data_version;
+                            rt.status.last_update = report.last_update;
+                        }
+                        shared2.mark_dirty();
+                        shared2.broadcast(ServerMessage::Toast {
+                            tone: ToastTone::Ok,
+                            message: "自动分流数据已更新".into(),
+                        });
+                    }
+                    Err(err) => {
+                        {
+                            let mut rt = shared2.split.lock().unwrap();
+                            rt.status.updating = false;
+                            rt.status.last_error = Some(err.clone());
+                        }
+                        shared2.mark_dirty();
+                        shared2.broadcast(ServerMessage::Toast {
+                            tone: ToastTone::Error,
+                            message: format!("自动分流数据更新失败: {err}"),
+                        });
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            let mut rt = shared.split.lock().unwrap();
+            rt.status.updating = false;
+            rt.status.last_error = Some(format!("启动更新线程失败: {e}"));
+            return Err(ProtocolError::failed(format!("启动更新线程失败: {e}")));
+        }
+        Ok(())
     }
 
     fn sync_logs(&mut self, shared: &Shared, current: &[LogEntry]) {
@@ -795,6 +1003,7 @@ impl DaemonCore {
                 update: update_wire.clone(),
             });
         }
+        let split_wire = shared.split.lock().unwrap().status.clone();
         let sysproxy_active =
             proxyone_core::platform::sysproxy::is_active(&self.config.general.listen);
         let sig = ViewSig {
@@ -804,6 +1013,7 @@ impl DaemonCore {
             pool_job_seq: snapshot.pool.job_seq,
             pool_busy: snapshot.pool.busy,
             update: update_wire.clone(),
+            split: split_wire.clone(),
             sysproxy_on: self.sysproxy_on,
             sysproxy_active,
             tun_cap: self.tun_cap,
@@ -828,6 +1038,7 @@ impl DaemonCore {
             tun_cap_disk: self.tun_cap_disk,
             autostart: self.autostart,
             update: update_wire,
+            split: split_wire,
         };
         let state = StateResponse {
             runtime_view: view,
@@ -1386,6 +1597,78 @@ impl DaemonCore {
             } => self.rule_command(shared, id, move |st| {
                 st.rule_set_enabled(index, on, base_revision)
             }),
+            ClientMessage::GetSplitStatus { .. } => {
+                let status = shared.split.lock().unwrap().status.clone();
+                (ServerMessage::SplitStatus { id, status }, None)
+            }
+            ClientMessage::SplitUpdate { .. } => match self.start_split_update(shared, true) {
+                Ok(()) => (
+                    ServerMessage::ActionDone {
+                        id,
+                        outcome: ActionOutcomeWire {
+                            restarted: false,
+                            message: Some("已开始更新自动分流数据".into()),
+                            revision: self.config_revision,
+                        },
+                    },
+                    None,
+                ),
+                Err(error) => (ServerMessage::Error { id, error }, None),
+            },
+            ClientMessage::SetSplitRouting {
+                base_revision,
+                split_routing,
+                ..
+            } => {
+                if base_revision != self.config_revision {
+                    (
+                        ServerMessage::Error {
+                            id,
+                            error: ProtocolError::new(
+                                ErrorCode::Conflict,
+                                format!(
+                                    "配置已被其他操作修改（当前版本 {}，请求基于 {}），请重新加载后重试",
+                                    self.config_revision, base_revision
+                                ),
+                            ),
+                        },
+                        None,
+                    )
+                } else {
+                    let mut split_routing = split_routing;
+                    let mut invalid = !(1..=720).contains(&split_routing.update_interval_hours);
+                    for url in [
+                        &mut split_routing.gfwlist_url,
+                        &mut split_routing.country_mmdb_url,
+                        &mut split_routing.geosite_url,
+                    ] {
+                        *url = url
+                            .take()
+                            .map(|u| u.trim().to_string())
+                            .filter(|u| !u.is_empty());
+                        if let Some(u) = url.as_deref()
+                            && (!u.starts_with("https://") || u.len() <= "https://".len())
+                        {
+                            invalid = true;
+                        }
+                    }
+                    if invalid {
+                        return error_reply(
+                            id,
+                            ProtocolError::new(
+                                ErrorCode::InvalidConfig,
+                                "自动分流配置无效：镜像地址仅支持 https，更新间隔须为 1–720 小时",
+                            ),
+                        );
+                    }
+                    let mut cfg = self.config.clone();
+                    cfg.split_routing = split_routing;
+                    match self.commit_config(shared, cfg, true) {
+                        Ok(outcome) => (ServerMessage::ConfigSaved { id, outcome }, None),
+                        Err(error) => (ServerMessage::Error { id, error }, None),
+                    }
+                }
+            }
             ClientMessage::ImportConfig { path, .. } => {
                 match self.import_config(shared, Path::new(&path)) {
                     Ok((outcome, warnings, backup)) => (
@@ -1546,6 +1829,7 @@ fn handle_connection(
                         proto_version: PROTO_VERSION,
                         daemon_version: update::CURRENT_VERSION.into(),
                         daemon_instance: shared.daemon_instance,
+                        capabilities: vec!["split_routing".into()],
                     },
                 );
             }
@@ -1588,9 +1872,20 @@ fn handle_connection(
                         cache.runtime_view.snapshot.phase,
                         Phase::Running | Phase::Starting
                     );
-                    rule_lookup(&cache.config, &host, port.unwrap_or(443), engine_running)
+                    let matcher = shared.split.lock().unwrap().matcher.clone();
+                    rule_lookup(
+                        &cache.config,
+                        Some(&matcher),
+                        &host,
+                        port.unwrap_or(443),
+                        engine_running,
+                    )
                 };
                 let _ = send_msg(&writer, &ServerMessage::RuleLookupResult { id, result });
+            }
+            ClientMessage::GetSplitStatus { id } => {
+                let status = shared.split.lock().unwrap().status.clone();
+                let _ = send_msg(&writer, &ServerMessage::SplitStatus { id, status });
             }
             ClientMessage::Subscribe { id } => {
                 if proto_ok == Some(false) {
@@ -1629,6 +1924,8 @@ fn handle_connection(
             | ClientMessage::RuleDelete { .. }
             | ClientMessage::RuleMove { .. }
             | ClientMessage::RuleSetEnabled { .. }
+            | ClientMessage::SplitUpdate { .. }
+            | ClientMessage::SetSplitRouting { .. }
             | ClientMessage::ImportConfig { .. }
             | ClientMessage::NoticeAck { .. } => {
                 if proto_ok.is_none() {
@@ -1758,7 +2055,7 @@ pub fn run(boot: Boot, is_systemd: bool) -> i32 {
         .unwrap_or(0);
     let daemon_instance = nanos ^ ((std::process::id() as u64) << 32);
     let shared = Arc::new(Shared::new(daemon_instance, &boot.db_path));
-    let mut core = DaemonCore::new(boot, is_systemd, exe_path);
+    let mut core = DaemonCore::new(boot, is_systemd, exe_path, &shared);
     core.flush(&shared, true);
 
     let (job_tx, job_rx) = mpsc::channel();
@@ -1901,49 +2198,55 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            rule_lookup(&cfg, "www.example.com", 443, true),
+            rule_lookup(&cfg, None, "www.example.com", 443, true),
             RuleLookupWire {
                 rule: Some(1),
                 action: RouteAction::Direct,
                 engine_running: true,
+                source: Some("manual".into()),
+                detail: None,
             },
             "命中的规则：序号与动作都给界面"
         );
         assert_eq!(
-            rule_lookup(&cfg, "api.example.com", 8443, false),
+            rule_lookup(&cfg, None, "api.example.com", 8443, false),
             RuleLookupWire {
                 rule: Some(0),
                 action: RouteAction::Cf,
                 engine_running: false,
+                source: Some("manual".into()),
+                detail: None,
             }
         );
         assert_eq!(
-            rule_lookup(&cfg, "printer.lan", 8080, true),
+            rule_lookup(&cfg, None, "printer.lan", 8080, true),
             RuleLookupWire {
                 rule: None,
                 action: RouteAction::Proxy,
                 engine_running: true,
+                source: Some("default".into()),
+                detail: None,
             },
             "没有规则命中、有上游：走上游链"
         );
         assert_eq!(
-            rule_lookup(&cfg, "broken.example.com", 443, true).rule,
+            rule_lookup(&cfg, None, "broken.example.com", 443, true).rule,
             Some(1),
             "动作未知的规则被跳过，继续往后匹配"
         );
         assert_eq!(
-            rule_lookup(&cfg, "broken.test", 443, true).rule,
+            rule_lookup(&cfg, None, "broken.test", 443, true).rule,
             None,
             "只有动作未知的规则匹配时，等于没有规则命中"
         );
         cfg.upstreams.clear();
         assert_eq!(
-            rule_lookup(&cfg, "printer.lan", 8080, true).action,
+            rule_lookup(&cfg, None, "printer.lan", 8080, true).action,
             RouteAction::Direct,
             "没有上游：直连"
         );
         assert_eq!(
-            rule_lookup(&cfg, "localhost", 80, true).action,
+            rule_lookup(&cfg, None, "localhost", 80, true).action,
             RouteAction::Direct,
             "排除名单：直连"
         );

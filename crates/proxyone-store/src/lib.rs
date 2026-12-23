@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxyone_types::config::{
-    CfPool, Config, General, Health, RouteRule, TunConfig, UpdateCfg, UpstreamConfig,
+    CfPool, Config, General, Health, RouteRule, SplitRouting, TunConfig, UpdateCfg, UpstreamConfig,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
@@ -28,7 +28,14 @@ pub const SCHEMA_VERSION: i32 = 1;
 /// 另一个进程正好在写时最多等这么久（导出命令会在后台运行时读同一个库）。
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SETTINGS_SECTIONS: [&str; 5] = ["general", "health", "update", "cf_pool", "tun"];
+const SETTINGS_SECTIONS: [&str; 6] = [
+    "general",
+    "health",
+    "update",
+    "cf_pool",
+    "tun",
+    "split_routing",
+];
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE rules (
@@ -718,6 +725,7 @@ fn section_json(config: &Config, section: &str) -> Result<String, StoreError> {
         "update" => serde_json::to_string(&config.update),
         "cf_pool" => serde_json::to_string(&config.cf_pool),
         "tun" => serde_json::to_string(&config.tun),
+        "split_routing" => serde_json::to_string(&config.split_routing),
         _ => unreachable!("未知的设置段 {section}"),
     };
     value.map_err(bad)
@@ -731,6 +739,9 @@ fn apply_section(config: &mut Config, section: &str, value: &str) -> Result<(), 
         "update" => config.update = serde_json::from_str::<UpdateCfg>(value).map_err(bad)?,
         "cf_pool" => config.cf_pool = serde_json::from_str::<CfPool>(value).map_err(bad)?,
         "tun" => config.tun = serde_json::from_str::<TunConfig>(value).map_err(bad)?,
+        "split_routing" => {
+            config.split_routing = serde_json::from_str::<SplitRouting>(value).map_err(bad)?;
+        }
         // 不认识的段留给更新的程序：读的时候当它不存在，写的时候也不碰它。
         _ => {}
     }
@@ -887,6 +898,9 @@ mod tests {
                 password: None,
             },
         ];
+        config.split_routing.enabled = true;
+        config.split_routing.update_interval_hours = 6;
+        config.split_routing.gfwlist_url = Some("https://example.test/gfwlist.txt".into());
         config.routes = vec![
             RouteRule {
                 action: RouteAction::Direct,

@@ -103,6 +103,21 @@ describe('规则解析与容错', () => {
       action: 'direct',
       engine_running: false,
     });
+    expect(
+      parseLookupResult({
+        rule: null,
+        action: 'direct',
+        engine_running: true,
+        source: 'geosite',
+        detail: 'example.cn',
+      }),
+    ).toEqual({
+      rule: null,
+      action: 'direct',
+      engine_running: true,
+      source: 'geosite',
+      detail: 'example.cn',
+    });
     expect(parseLookupResult({ rule: 0, action: 'bad', engine_running: true })).toBeNull();
   });
 

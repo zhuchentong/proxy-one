@@ -274,6 +274,7 @@ pub struct Session {
     initial_state: StateResponse,
     initial_logs: Vec<LogEntry>,
     initial_logs_epoch: u64,
+    daemon_capabilities: Vec<String>,
 }
 
 impl Drop for Session {
@@ -354,8 +355,12 @@ impl Session {
                 return Err(handshake_request_error(e));
             }
         };
-        let daemon_proto = match resp {
-            ServerMessage::Hello { proto_version, .. } => proto_version,
+        let (daemon_proto, daemon_capabilities) = match resp {
+            ServerMessage::Hello {
+                proto_version,
+                capabilities,
+                ..
+            } => (proto_version, capabilities),
             ServerMessage::Error { error, .. } => {
                 conn.close();
                 return Err(protocol_connect_error(error, None));
@@ -438,12 +443,18 @@ impl Session {
             initial_state,
             initial_logs,
             initial_logs_epoch,
+            daemon_capabilities,
         })
     }
 
     /// 主动关闭连接（幂等）；事件通道随之关闭。
     pub fn close(&self) {
         self.conn.close();
+    }
+
+    /// 后台在握手响应里声明支持的可选能力。
+    pub fn daemon_capabilities(&self) -> &[String] {
+        &self.daemon_capabilities
     }
 
     /// 握手时拿到的完整状态。

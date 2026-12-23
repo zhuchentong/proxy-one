@@ -55,6 +55,21 @@ export interface UpdateStatusWire {
   total: number;
 }
 
+export interface SplitStatusWire {
+  enabled: boolean;
+  auto_update: boolean;
+  updating: boolean;
+  gfwlist_loaded: boolean;
+  geosite_loaded: boolean;
+  geoip_loaded: boolean;
+  gfwlist_entries: number;
+  geosite_entries: number;
+  data_version: number;
+  last_update?: number | null;
+  last_attempt?: number | null;
+  last_error?: string | null;
+}
+
 export interface RuntimeView {
   proto_version: number;
   daemon_version: string;
@@ -68,6 +83,7 @@ export interface RuntimeView {
   tun_cap_disk: boolean;
   autostart: boolean;
   update: UpdateStatusWire;
+  split?: SplitStatusWire;
 }
 
 export interface TunConfig {
@@ -80,6 +96,16 @@ export interface TunConfig {
   route_table?: number;
   bypass_cidrs?: string[];
   drain_secs?: number;
+}
+
+export interface SplitRouting {
+  enabled: boolean;
+  auto_update: boolean;
+  update_interval_hours: number;
+  gfwlist_url?: string;
+  country_mmdb_url?: string;
+  geosite_url?: string;
+  [key: string]: unknown;
 }
 
 export type RouteAction = 'proxy' | 'direct' | 'cf';
@@ -113,6 +139,7 @@ export interface UpstreamConfig {
 export interface Config {
   /** 全默认时 `tun` 段会被省略；读取时按关闭处理。 */
   tun?: TunConfig;
+  split_routing?: SplitRouting;
   upstreams?: UpstreamConfig[];
   routes?: RouteRule[];
   [key: string]: unknown;
@@ -149,6 +176,8 @@ export interface RuleLookupResult {
   rule: number | null;
   action: RouteAction;
   engine_running: boolean;
+  source?: string | null;
+  detail?: string | null;
 }
 
 export interface RulesResult {
@@ -191,7 +220,8 @@ export type Capability =
   | 'action'
   | 'start_service'
   | 'custom_endpoint'
-  | 'rules';
+  | 'rules'
+  | 'split_routing';
 
 export interface HelloMessage {
   kind: 'hello';
@@ -292,6 +322,9 @@ export type RequestKind =
   | 'start_service'
   | 'set_endpoint'
   | 'get_rules'
+  | 'get_split_status'
+  | 'split_update'
+  | 'set_split_routing'
   | 'rule_lookup'
   | 'rule_add'
   | 'rule_update'

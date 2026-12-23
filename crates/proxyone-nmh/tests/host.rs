@@ -12,10 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use proxyone_ipc::transport::{LocalListener, LocalStream};
 use proxyone_protocol::{
     Action, ActionOutcomeWire, ClientMessage, ErrorCode, PROTO_VERSION, ProtocolError,
-    RuleLookupWire, RuntimeView, SaveOutcomeWire, ServerMessage, StateResponse, ToastTone,
-    UpdateStatusWire,
+    RuleLookupWire, RuntimeView, SaveOutcomeWire, ServerMessage, SplitStatusWire, StateResponse,
+    ToastTone, UpdateStatusWire,
 };
-use proxyone_types::config::{Config, RouteAction, RouteRule};
+use proxyone_types::config::{Config, RouteAction, RouteRule, SplitRouting};
 use proxyone_types::engine::{LogEntry, LogLevel, Phase, Snapshot};
 use serde_json::{Value, json};
 
@@ -51,6 +51,7 @@ fn sample_state() -> StateResponse {
             tun_cap_disk: true,
             autostart: false,
             update: UpdateStatusWire::default(),
+            split: Default::default(),
         },
         config: Config::default(),
         cfg_path: "/tmp/proxyone-nmh-test/config.db".into(),
@@ -367,6 +368,7 @@ fn host_flows_messages_and_respects_compatibility_contract() {
                         proto_version: PROTO_VERSION,
                         daemon_version: "0.4.0".into(),
                         daemon_instance: 77,
+                        capabilities: Vec::new(),
                     },
                 ),
                 ClientMessage::GetState { id } => {
@@ -437,6 +439,8 @@ fn host_flows_messages_and_respects_compatibility_contract() {
                             rule: Some(0),
                             action: RouteAction::Cf,
                             engine_running: true,
+                            source: None,
+                            detail: None,
                         },
                     },
                 ),
@@ -788,6 +792,7 @@ fn host_reconnects_after_daemon_disconnect() {
                         proto_version: PROTO_VERSION,
                         daemon_version: "0.4.0".into(),
                         daemon_instance: 77,
+                        capabilities: Vec::new(),
                     },
                 ),
                 ClientMessage::GetState { id } => send_protocol(
@@ -905,6 +910,7 @@ fn labeled_daemon(
                         proto_version: PROTO_VERSION,
                         daemon_version: version.into(),
                         daemon_instance: instance,
+                        capabilities: Vec::new(),
                     },
                 ),
                 ClientMessage::GetState { id } => {
@@ -1082,6 +1088,297 @@ fn host_switches_endpoint_and_isolates_old_session() {
     drop(ev_b);
     drop(daemon_a);
     drop(daemon_b);
+}
+
+#[test]
+fn host_hides_and_blocks_split_routing_when_daemon_lacks_capability() {
+    let received: Arc<Mutex<Vec<ClientMessage>>> = Arc::new(Mutex::new(Vec::new()));
+    let received2 = received.clone();
+    let daemon = spawn_daemon(move |stream, _idx| {
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        let writer = Arc::new(Mutex::new(stream));
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<ClientMessage>(&line) else {
+                continue;
+            };
+            received2.lock().unwrap().push(msg.clone());
+            match msg {
+                ClientMessage::Hello { id, .. } => send_protocol(
+                    &writer,
+                    &ServerMessage::Hello {
+                        id,
+                        proto_version: PROTO_VERSION,
+                        daemon_version: "0.4.0".into(),
+                        daemon_instance: 77,
+                        capabilities: Vec::new(),
+                    },
+                ),
+                ClientMessage::GetState { id } => send_protocol(
+                    &writer,
+                    &ServerMessage::State {
+                        id,
+                        state: sample_state(),
+                    },
+                ),
+                ClientMessage::GetLogs { id } => send_protocol(
+                    &writer,
+                    &ServerMessage::Logs {
+                        id,
+                        epoch: 5,
+                        entries: Vec::new(),
+                    },
+                ),
+                ClientMessage::Subscribe { id } => send_protocol(
+                    &writer,
+                    &ServerMessage::Subscribed {
+                        id,
+                        proto_version: PROTO_VERSION,
+                        daemon_version: "0.4.0".into(),
+                    },
+                ),
+                other => send_protocol(
+                    &writer,
+                    &ServerMessage::Error {
+                        id: other.id(),
+                        error: ProtocolError::new(ErrorCode::BadRequest, "unexpected"),
+                    },
+                ),
+            }
+        }
+    });
+
+    let mut host = HostChild::spawn(&daemon.endpoint_env, None);
+    let hello = host.recv(Duration::from_secs(2));
+    assert_eq!(hello["kind"], "hello");
+    let caps = hello["capabilities"].as_array().unwrap();
+    assert_eq!(caps.len(), 6);
+    assert!(!caps.iter().any(|v| v == "split_routing"));
+    // 旧 daemon 不应收到带 split_routing 的第二个 hello，connected 后下一帧即 status。
+    let status = host.recv(Duration::from_secs(2));
+    assert_eq!(status["kind"], "status");
+    assert_eq!(status["state"], "connected");
+    host.recv_kind("state", Duration::from_secs(2));
+    host.recv_kind("logs_snapshot", Duration::from_secs(2));
+
+    host.send(&json!({"kind":"get_split_status","id":20}));
+    let (res, others) = host.recv_result(20, Duration::from_secs(2));
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["error"]["code"], "unknown_request");
+    assert!(
+        !others
+            .iter()
+            .any(|frame| frame.get("kind").and_then(Value::as_str) == Some("hello")),
+        "旧 daemon 不应触发带能力的 hello: {others:?}"
+    );
+
+    host.send(&json!({
+        "kind":"set_split_routing","id":21,"base_revision":3,
+        "split_routing":{"enabled":true,"auto_update":false,"update_interval_hours":12}
+    }));
+    let res = host.recv_kind("result", Duration::from_secs(2));
+    assert_eq!(res["id"], 21);
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["error"]["code"], "unknown_request");
+
+    host.send(&json!({"kind":"split_update","id":22}));
+    let res = host.recv_kind("result", Duration::from_secs(2));
+    assert_eq!(res["id"], 22);
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["error"]["code"], "unknown_request");
+
+    let code = host.close_stdin_and_wait();
+    assert_eq!(code, 0);
+    let seen = received.lock().unwrap();
+    assert!(
+        !seen.iter().any(|msg| matches!(
+            msg,
+            ClientMessage::GetSplitStatus { .. }
+                | ClientMessage::SplitUpdate { .. }
+                | ClientMessage::SetSplitRouting { .. }
+        )),
+        "旧 daemon 不应收到自动分流请求"
+    );
+    drop(seen);
+    drop(daemon);
+}
+
+#[test]
+fn host_advertises_split_routing_only_with_capable_daemon() {
+    let received: Arc<Mutex<Vec<ClientMessage>>> = Arc::new(Mutex::new(Vec::new()));
+    let received2 = received.clone();
+    let daemon = spawn_daemon(move |stream, _idx| {
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        let writer = Arc::new(Mutex::new(stream));
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<ClientMessage>(&line) else {
+                continue;
+            };
+            received2.lock().unwrap().push(msg.clone());
+            match msg {
+                ClientMessage::Hello { id, .. } => send_protocol(
+                    &writer,
+                    &ServerMessage::Hello {
+                        id,
+                        proto_version: PROTO_VERSION,
+                        daemon_version: "0.4.0".into(),
+                        daemon_instance: 77,
+                        capabilities: vec!["split_routing".into()],
+                    },
+                ),
+                ClientMessage::GetState { id } => send_protocol(
+                    &writer,
+                    &ServerMessage::State {
+                        id,
+                        state: sample_state(),
+                    },
+                ),
+                ClientMessage::GetLogs { id } => send_protocol(
+                    &writer,
+                    &ServerMessage::Logs {
+                        id,
+                        epoch: 5,
+                        entries: Vec::new(),
+                    },
+                ),
+                ClientMessage::Subscribe { id } => send_protocol(
+                    &writer,
+                    &ServerMessage::Subscribed {
+                        id,
+                        proto_version: PROTO_VERSION,
+                        daemon_version: "0.4.0".into(),
+                    },
+                ),
+                ClientMessage::GetSplitStatus { id } => send_protocol(
+                    &writer,
+                    &ServerMessage::SplitStatus {
+                        id,
+                        status: SplitStatusWire {
+                            enabled: true,
+                            auto_update: false,
+                            updating: false,
+                            gfwlist_loaded: true,
+                            geosite_loaded: true,
+                            geoip_loaded: true,
+                            gfwlist_entries: 4187,
+                            geosite_entries: 111654,
+                            data_version: 42,
+                            last_update: Some(1700),
+                            last_attempt: Some(1700),
+                            last_error: None,
+                        },
+                    },
+                ),
+                ClientMessage::SetSplitRouting {
+                    id, base_revision, ..
+                } => send_protocol(
+                    &writer,
+                    &ServerMessage::ConfigSaved {
+                        id,
+                        outcome: SaveOutcomeWire {
+                            restarted: true,
+                            applied_live: false,
+                            revision: base_revision + 1,
+                        },
+                    },
+                ),
+                ClientMessage::SplitUpdate { id } => send_protocol(
+                    &writer,
+                    &ServerMessage::ActionDone {
+                        id,
+                        outcome: ActionOutcomeWire {
+                            restarted: false,
+                            message: Some("自动分流数据已更新".into()),
+                            revision: 4,
+                        },
+                    },
+                ),
+                other => send_protocol(
+                    &writer,
+                    &ServerMessage::Error {
+                        id: other.id(),
+                        error: ProtocolError::new(ErrorCode::BadRequest, "unexpected"),
+                    },
+                ),
+            }
+        }
+    });
+
+    let mut host = HostChild::spawn(&daemon.endpoint_env, None);
+    let initial = host.recv(Duration::from_secs(2));
+    assert_eq!(initial["kind"], "hello");
+    assert_eq!(initial["capabilities"].as_array().unwrap().len(), 6);
+    assert!(
+        !initial["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "split_routing")
+    );
+
+    let upgraded = host.recv(Duration::from_secs(2));
+    assert_eq!(upgraded["kind"], "hello");
+    let caps = upgraded["capabilities"].as_array().unwrap();
+    assert_eq!(caps.len(), 7);
+    assert!(caps.iter().any(|v| v == "split_routing"));
+
+    let status = host.recv(Duration::from_secs(2));
+    assert_eq!(status["kind"], "status");
+    assert_eq!(status["state"], "connected");
+    host.recv_kind("state", Duration::from_secs(2));
+    host.recv_kind("logs_snapshot", Duration::from_secs(2));
+
+    host.send(&json!({"kind":"get_split_status","id":30}));
+    let (res, _) = host.recv_result(30, Duration::from_secs(2));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["result"]["enabled"], true);
+    assert_eq!(res["result"]["gfwlist_entries"], 4187);
+    assert_eq!(res["result"]["data_version"], 42);
+
+    host.send(&json!({
+        "kind":"set_split_routing","id":31,"base_revision":3,
+        "split_routing":{"enabled":true,"auto_update":false,"update_interval_hours":12}
+    }));
+    let (res, _) = host.recv_result(31, Duration::from_secs(2));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["result"]["revision"], 4);
+    assert_eq!(res["result"]["restarted"], true);
+
+    host.send(&json!({"kind":"split_update","id":32}));
+    let (res, _) = host.recv_result(32, Duration::from_secs(2));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["result"]["message"], "自动分流数据已更新");
+
+    let seen = received.lock().unwrap();
+    assert!(seen.iter().any(|msg| matches!(
+        msg,
+        ClientMessage::SetSplitRouting {
+            base_revision: 3,
+            split_routing: SplitRouting {
+                enabled: true,
+                auto_update: false,
+                update_interval_hours: 12,
+                ..
+            },
+            ..
+        }
+    )));
+    assert!(
+        seen.iter()
+            .any(|msg| matches!(msg, ClientMessage::SplitUpdate { .. }))
+    );
+    drop(seen);
+
+    let code = host.close_stdin_and_wait();
+    assert_eq!(code, 0);
+    drop(daemon);
 }
 
 #[test]

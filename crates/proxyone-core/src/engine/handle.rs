@@ -10,6 +10,7 @@ use crate::config::{Config, RouteRule};
 use crate::platform::tun_embed::TunEmbedHandle;
 use crate::platform::tun_exempt::ExemptWatcher;
 use crate::platform::tun_routes_spec::TunRouteSpec;
+use crate::split::{SplitLoadReport, SplitMatcher};
 
 use super::health;
 use super::rules::RuleTable;
@@ -29,10 +30,19 @@ pub struct EngineHandle {
     rule_test_tx: Option<mpsc::UnboundedSender<usize>>,
     /// 规则热更新通道：把新规则表交给运行中的引擎（不在 = 引擎未运行）。
     rules_tx: Option<mpsc::UnboundedSender<(Vec<RouteRule>, std::sync::mpsc::Sender<usize>)>>,
+    /// 自动分流快照；daemon 与引擎共享同一个 Arc，以便下载更新后新连接即时生效。
+    split: Arc<SplitMatcher>,
 }
 
 impl EngineHandle {
     pub fn new(cfg: &Config) -> Self {
+        let split = Arc::new(SplitMatcher::new());
+        split.reload(&cfg.split_routing);
+        Self::new_with_split(cfg, split)
+    }
+
+    /// 使用外部共享的自动分流快照构造（daemon 用它统一更新状态与引擎）。
+    pub fn new_with_split(cfg: &Config, split: Arc<SplitMatcher>) -> Self {
         EngineHandle {
             state: Arc::new(StateStore::new(cfg)),
             worker: None,
@@ -40,7 +50,17 @@ impl EngineHandle {
             pool_tx: None,
             rule_test_tx: None,
             rules_tx: None,
+            split,
         }
+    }
+
+    pub fn split_matcher(&self) -> Arc<SplitMatcher> {
+        self.split.clone()
+    }
+
+    /// 重新加载自动分流数据；返回加载报告供 daemon 更新状态/日志。
+    pub fn reload_split(&self, cfg: &Config) -> SplitLoadReport {
+        self.split.reload(&cfg.split_routing)
     }
 
     /// 触发一次 CF 优选池的手动刷新（引擎运行中才有效）。
@@ -122,6 +142,7 @@ impl EngineHandle {
         let (pool_tx, pool_rx) = mpsc::unbounded_channel();
         let (rule_test_tx, rule_test_rx) = mpsc::unbounded_channel();
         let (rules_tx, rules_rx) = mpsc::unbounded_channel();
+        let split = self.split.clone();
         let channels = EngineChannels {
             test_rx,
             pool_rx,
@@ -143,7 +164,7 @@ impl EngineHandle {
                         return;
                     }
                 };
-                rt.block_on(engine_main(cfg, state, rules, channels));
+                rt.block_on(engine_main(cfg, state, rules, split, channels));
                 rt.shutdown_timeout(Duration::from_secs(1));
                 let _ = done_tx.send(());
             });
@@ -184,6 +205,9 @@ impl EngineHandle {
             && self.set_rules(new.routes.clone()).is_some()
         {
             return (false, true);
+        }
+        if old.split_routing != new.split_routing {
+            self.split.reload(&new.split_routing);
         }
         self.stop();
         self.start(new.clone());
@@ -275,6 +299,7 @@ async fn engine_main(
     cfg: Arc<Config>,
     state: Arc<StateStore>,
     rules: Vec<RouteRule>,
+    split: Arc<SplitMatcher>,
     channels: EngineChannels,
 ) {
     let EngineChannels {
@@ -303,11 +328,12 @@ async fn engine_main(
 
     let (health_tx, health_rx) = mpsc::unbounded_channel();
     let rule_count = rules.len();
-    let ctx = EngineCtx::with_rules(
+    let ctx = EngineCtx::with_rules_and_split(
         cfg.clone(),
         state.clone(),
         health_tx.clone(),
         Arc::new(RuleTable::new(rules)),
+        split.clone(),
     );
 
     state.set_phase(Phase::Running, &addr, None);
@@ -323,6 +349,33 @@ async fn engine_main(
             LogLevel::Info,
             format!("转发规则 {rule_count} 条（first-match）"),
         );
+    }
+    if cfg.split_routing.enabled {
+        let report = split.snapshot().report.clone();
+        state.log(
+            LogLevel::Info,
+            format!(
+                "自动分流已启用：gfwlist {}，GeoSite {}，GeoIP {}",
+                if report.gfwlist_loaded {
+                    "已加载"
+                } else {
+                    "缺失"
+                },
+                if report.geosite_loaded {
+                    "已加载"
+                } else {
+                    "缺失"
+                },
+                if report.geoip_loaded {
+                    "已加载"
+                } else {
+                    "缺失"
+                },
+            ),
+        );
+        for msg in &report.messages {
+            state.log(LogLevel::Warn, format!("自动分流：{msg}"));
+        }
     }
 
     let srv = tokio::spawn(server::run(listener, ctx.clone(), stop_rx.clone()));

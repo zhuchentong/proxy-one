@@ -9,6 +9,7 @@ pub mod engine;
 #[cfg(not(target_os = "linux"))]
 mod headless;
 pub mod platform;
+pub mod split;
 pub mod store;
 pub mod update;
 pub mod util;

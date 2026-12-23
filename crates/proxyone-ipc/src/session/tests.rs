@@ -37,6 +37,7 @@ fn sample_state() -> StateResponse {
             tun_cap_disk: true,
             autostart: false,
             update: UpdateStatusWire::default(),
+            split: Default::default(),
         },
         config: Config::default(),
         cfg_path: "/tmp/proxyone-test/config.db".into(),
@@ -156,6 +157,7 @@ fn handshake_responder(
                     proto_version,
                     daemon_version: "0.4.0".into(),
                     daemon_instance: 42,
+                    capabilities: Vec::new(),
                 },
                 ClientMessage::GetState { id } => ServerMessage::State {
                     id,
@@ -325,6 +327,7 @@ fn malformed_lines_are_skipped_and_unknown_events_are_forwarded() {
                         proto_version: PROTO_VERSION,
                         daemon_version: "0.4.0".into(),
                         daemon_instance: 1,
+                        capabilities: Vec::new(),
                     },
                 ),
                 ClientMessage::GetState { id } => write_msg(
@@ -400,6 +403,7 @@ fn unknown_response_with_matching_id_is_unrecognized_and_connection_stays_usable
                         proto_version: PROTO_VERSION,
                         daemon_version: "0.4.0".into(),
                         daemon_instance: 1,
+                        capabilities: Vec::new(),
                     },
                 ),
                 ClientMessage::GetState { id } => write_msg(
@@ -478,6 +482,7 @@ fn request_timeout_does_not_close_connection_or_accept_late_response() {
                         proto_version: PROTO_VERSION,
                         daemon_version: "0.4.0".into(),
                         daemon_instance: 1,
+                        capabilities: Vec::new(),
                     },
                 ),
                 ClientMessage::GetState { id } => write_msg(
@@ -551,6 +556,7 @@ fn eof_closes_events_and_fails_pending_requests() {
                         proto_version: PROTO_VERSION,
                         daemon_version: "0.4.0".into(),
                         daemon_instance: 1,
+                        capabilities: Vec::new(),
                     },
                 ),
                 ClientMessage::GetState { id } => write_msg(

@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxyone_ipc::{ConnectError, Incoming, RequestError, Session};
 use proxyone_protocol::{Action, ClientMessage, ServerMessage, StateResponse};
-use proxyone_types::config::RouteRule;
+use proxyone_types::config::{RouteRule, SplitRouting};
 use proxyone_types::engine::LogEntry;
 use proxyone_types::version::CURRENT_VERSION;
 use serde_json::{Value, json};
@@ -215,6 +215,8 @@ struct HostState {
     endpoint: Mutex<Option<PathBuf>>,
     generation: AtomicU64,
     stop: AtomicBool,
+    /// 当前 daemon 是否支持自动分流（握手 capabilities 包含 split_routing）。
+    split_capable: AtomicBool,
 }
 
 impl HostState {
@@ -224,6 +226,7 @@ impl HostState {
             endpoint: Mutex::new(None),
             generation: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            split_capable: AtomicBool::new(false),
         }
     }
 
@@ -397,6 +400,12 @@ enum RequestKind {
     GetLogs,
     Action(Action),
     GetRules,
+    GetSplitStatus,
+    SplitUpdate,
+    SetSplitRouting {
+        base_revision: u64,
+        split_routing: SplitRouting,
+    },
     RuleLookup {
         host: String,
         port: Option<u16>,
@@ -433,6 +442,16 @@ fn execute_request(session: &Session, kind: RequestKind) -> Result<Value, Value>
         RequestKind::GetLogs => ClientMessage::GetLogs { id: rid },
         RequestKind::Action(action) => ClientMessage::Action { id: rid, action },
         RequestKind::GetRules => ClientMessage::GetRules { id: rid },
+        RequestKind::GetSplitStatus => ClientMessage::GetSplitStatus { id: rid },
+        RequestKind::SplitUpdate => ClientMessage::SplitUpdate { id: rid },
+        RequestKind::SetSplitRouting {
+            base_revision,
+            split_routing,
+        } => ClientMessage::SetSplitRouting {
+            id: rid,
+            base_revision,
+            split_routing,
+        },
         RequestKind::RuleLookup { host, port } => ClientMessage::RuleLookup {
             id: rid,
             host,
@@ -500,6 +519,8 @@ fn execute_request(session: &Session, kind: RequestKind) -> Result<Value, Value>
             Ok(json!({ "rules": rules, "outcome": outcome }))
         }
         Ok(ServerMessage::RuleLookupResult { result, .. }) => Ok(to_value(&result)),
+        Ok(ServerMessage::SplitStatus { status, .. }) => Ok(to_value(&status)),
+        Ok(ServerMessage::ConfigSaved { outcome, .. }) => Ok(to_value(&outcome)),
         Ok(ServerMessage::Error { error, .. }) => Err(to_value(&error)),
         Ok(_) => Err(json!({
             "code": "failed",
@@ -628,6 +649,29 @@ fn parse_rules_request(
     Ok(Some(parsed))
 }
 
+fn parse_split_request(
+    kind: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<RequestKind>, String> {
+    let parsed = match kind {
+        "get_split_status" => RequestKind::GetSplitStatus,
+        "split_update" => RequestKind::SplitUpdate,
+        "set_split_routing" => {
+            let raw = obj
+                .get("split_routing")
+                .ok_or_else(|| "缺少 split_routing 字段".to_string())?;
+            let split_routing = serde_json::from_value::<SplitRouting>(raw.clone())
+                .map_err(|e| format!("自动分流配置无效: {e}"))?;
+            RequestKind::SetSplitRouting {
+                base_revision: require_u64(obj, "base_revision")?,
+                split_routing,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(parsed))
+}
+
 fn spawn_session_request(
     writer: &Arc<SharedWriter>,
     state: &Arc<HostState>,
@@ -728,6 +772,29 @@ fn handle_browser_frame(
             ),
             Err(message) => send_result_error(writer, state, id, "failed", message),
         },
+        "get_split_status" | "split_update" | "set_split_routing" => {
+            if !state.split_capable.load(Ordering::SeqCst) {
+                send_result_error(
+                    writer,
+                    state,
+                    id,
+                    "unknown_request",
+                    "当前后台服务版本不支持自动分流",
+                );
+            } else {
+                match parse_split_request(kind, obj) {
+                    Ok(Some(kind)) => spawn_session_request(writer, state, id, kind),
+                    Ok(None) => send_result_error(
+                        writer,
+                        state,
+                        id,
+                        "unknown_request",
+                        "当前支持组件不支持这项操作",
+                    ),
+                    Err(message) => send_result_error(writer, state, id, "failed", message),
+                }
+            }
+        }
         "set_endpoint" => match obj.get("endpoint").and_then(Value::as_str) {
             Some(raw) => match validate_endpoint_override(raw) {
                 Ok(new_endpoint) => {
@@ -761,6 +828,33 @@ fn handle_browser_frame(
             );
         }
     }
+}
+
+fn hello_message(capabilities: &[&str]) -> Value {
+    json!({
+        "kind": "hello",
+        "wire_version": NM_WIRE_VERSION,
+        "host_version": CURRENT_VERSION,
+        "capabilities": capabilities,
+    })
+}
+
+fn send_hello_with_split(writer: &SharedWriter, state: &HostState, enabled: bool) -> bool {
+    let value = if enabled {
+        let mut caps: Vec<&str> = CAPABILITIES.to_vec();
+        caps.push("split_routing");
+        hello_message(&caps)
+    } else {
+        hello_message(CAPABILITIES)
+    };
+    send_message(writer, state, &value)
+}
+
+fn daemon_has_split(session: &Session) -> bool {
+    session
+        .daemon_capabilities()
+        .iter()
+        .any(|cap| cap == "split_routing")
 }
 
 fn send_status_connected(
@@ -954,6 +1048,15 @@ fn connection_loop(writer: Arc<SharedWriter>, state: Arc<HostState>) {
                 // 先安装会话再发初始帧：浏览器收到 state 后可能立刻发规则查询等请求，
                 // 若此时会话仍为空，Host 会误回 daemon_not_running。
                 *state.session.lock().unwrap() = Some(session.clone());
+                let split_capable = daemon_has_split(&session);
+                let previous = state.split_capable.swap(split_capable, Ordering::SeqCst);
+                if (split_capable != previous || split_capable)
+                    && !send_hello_with_split(&writer, &state, split_capable)
+                {
+                    clear_session(&state, &session);
+                    session.close();
+                    break;
+                }
                 if !send_status_connected(&writer, &state, session.initial_state())
                     || !send_state_message(&writer, &state, session.initial_state())
                     || !send_logs_snapshot(
@@ -990,6 +1093,9 @@ fn connection_loop(writer: Arc<SharedWriter>, state: Arc<HostState>) {
                             failures = 0;
                             continue;
                         }
+                        if state.split_capable.swap(false, Ordering::SeqCst) {
+                            let _ = send_hello_with_split(&writer, &state, false);
+                        }
                         if !send_status_disconnected(&writer, &state, reason) {
                             break;
                         }
@@ -1013,6 +1119,9 @@ fn connection_loop(writer: Arc<SharedWriter>, state: Arc<HostState>) {
                     continue;
                 }
                 let reason = connect_reason(&err);
+                if state.split_capable.swap(false, Ordering::SeqCst) {
+                    let _ = send_hello_with_split(&writer, &state, false);
+                }
                 if !send_status_disconnected(&writer, &state, reason) {
                     break;
                 }
@@ -1083,16 +1192,7 @@ fn run_host<R: Read, W: Write + Send + 'static>(
     }
     let writer = Arc::new(SharedWriter::new(writer));
     let state = Arc::new(HostState::new());
-    if !send_message(
-        &writer,
-        &state,
-        &json!({
-            "kind": "hello",
-            "wire_version": NM_WIRE_VERSION,
-            "host_version": CURRENT_VERSION,
-            "capabilities": CAPABILITIES,
-        }),
-    ) {
+    if !send_message(&writer, &state, &hello_message(CAPABILITIES)) {
         return 0;
     }
     let conn_writer = writer.clone();

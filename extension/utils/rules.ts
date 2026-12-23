@@ -119,11 +119,14 @@ export function parseLookupResult(raw: unknown): RuleLookupResult | null {
   if (!isRouteAction(raw.action)) return null;
   const rule =
     typeof raw.rule === 'number' && Number.isInteger(raw.rule) && raw.rule >= 0 ? raw.rule : null;
-  return {
+  const result: RuleLookupResult = {
     rule,
     action: raw.action,
     engine_running: raw.engine_running === true,
   };
+  if (typeof raw.source === 'string' && raw.source) result.source = raw.source;
+  if (typeof raw.detail === 'string' && raw.detail) result.detail = raw.detail;
+  return result;
 }
 
 export function formFromRule(rule: RouteRule): RuleForm {

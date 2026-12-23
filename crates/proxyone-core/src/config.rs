@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 
 pub use proxyone_types::config::{
-    CfPool, Config, LoadError, LoadErrorKind, RouteAction, RouteRule, RouteStrategy, TunConfig,
-    UpstreamConfig, UpstreamKind, candidate_paths, default_config_path,
+    CfPool, Config, LoadError, LoadErrorKind, RouteAction, RouteRule, RouteStrategy, SplitRouting,
+    TunConfig, UpstreamConfig, UpstreamKind, candidate_paths, default_config_path,
 };
 
 /// 加载期清洗：丢弃非法规则、降级未知取值、收敛数值参数。
@@ -163,6 +163,24 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
     }
     t.bypass_cidrs = kept_cidrs;
     t.drain_secs = t.drain_secs.clamp(0, 60);
+
+    let s = &mut cfg.split_routing;
+    s.update_interval_hours = s.update_interval_hours.clamp(1, 720);
+    for (label, url) in [
+        ("gfwlist_url", &mut s.gfwlist_url),
+        ("country_mmdb_url", &mut s.country_mmdb_url),
+        ("geosite_url", &mut s.geosite_url),
+    ] {
+        let raw = url.take().map(|u| u.trim().to_string());
+        *url = match raw {
+            Some(u) if u.starts_with("https://") && u.len() > "https://".len() => Some(u),
+            Some(_) => {
+                warnings.push(format!("自动分流 {label} 仅支持 https，已回退默认地址"));
+                None
+            }
+            None => None,
+        };
+    }
 
     warnings
 }
