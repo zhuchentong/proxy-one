@@ -509,7 +509,8 @@ pub(crate) fn page_header(
     }
 }
 
-/// 卡片内分节标题行（标题 + 副标题 + 右侧动作）。
+/// 卡片内分节标题行（标题 + 副标题 + 右侧动作）：窄窗改为纵向堆叠，
+/// 避免长标题/副标题与右侧动作重叠（与 [`page_header`] 的窄窗策略一致）。
 pub(crate) fn section_header(
     ui: &mut egui::Ui,
     dark: bool,
@@ -518,16 +519,26 @@ pub(crate) fn section_header(
     actions: impl FnOnce(&mut egui::Ui),
 ) {
     let muted = palette(dark).text_muted;
-    ui.horizontal(|ui| {
+    if ui.available_width() < NARROW_BREAKPOINT {
         ui.label(egui::RichText::new(title).size(SZ_SECTION).strong());
         if let Some(s) = subtitle {
-            ui.add_space(SPACE_SM);
             ui.label(egui::RichText::new(s).size(SZ_CAPTION).color(muted));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.horizontal_wrapped(|ui| {
             actions(ui);
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).size(SZ_SECTION).strong());
+            if let Some(s) = subtitle {
+                ui.add_space(SPACE_SM);
+                ui.label(egui::RichText::new(s).size(SZ_CAPTION).color(muted));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                actions(ui);
+            });
+        });
+    }
 }
 
 /// 页面滚动区：统一预算页脚高度与最小高度。
@@ -576,6 +587,8 @@ pub(crate) fn empty_state(
 }
 
 /// 表单行：宽屏为「标签 + 控件」横排，窄窗自动改为纵向。
+/// 横排用 `horizontal_wrapped`：内容超出剩余宽度时自动换行（换行内容自容纳区左缘起排），
+/// 不再向右溢出裁剪。
 pub(crate) fn form_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     let dark = ui.visuals().dark_mode;
     let muted = palette(dark).text_muted;
@@ -583,7 +596,7 @@ pub(crate) fn form_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egu
         ui.label(egui::RichText::new(label).size(SZ_SMALL).color(muted));
         add(ui);
     } else {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(96.0, CTRL_MD),
                 egui::Layout::left_to_right(egui::Align::Center),

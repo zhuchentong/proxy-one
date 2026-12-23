@@ -51,19 +51,22 @@ impl App {
             section_header(ui, self.dark, "通用", None, |_| {});
             ui.add_space(SPACE_SM);
             form_row(ui, "监听地址", |ui| {
-                let w = (ui.available_width() - 8.0).max(120.0);
-                if text_input(ui, &mut self.cfg.general.listen, w, "127.0.0.1:8888", true).changed()
-                {
-                    self.dirty = true;
-                }
-                ui.label(
-                    egui::RichText::new("格式 host:port；无效地址会在保存时被拦下")
-                        .size(SZ_CAPTION)
-                        .color(p.text_muted),
-                );
+                ui.vertical(|ui| {
+                    let w = ui.available_width().max(120.0);
+                    if text_input(ui, &mut self.cfg.general.listen, w, "127.0.0.1:8888", true)
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
+                    ui.label(
+                        egui::RichText::new("格式 host:port；无效地址会在保存时被拦下")
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
+                    );
+                });
             });
             ui.add_space(SPACE_SM);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("直连目标请在「转发规则」中配置")
                         .size(SZ_SMALL)
@@ -222,7 +225,7 @@ impl App {
             });
             ui.add_space(SPACE_XS);
             form_row(ui, "测试 URL", |ui| {
-                let w = (ui.available_width() - 8.0).max(120.0);
+                let w = ui.available_width().max(120.0);
                 if text_input(ui, &mut self.cfg.health.test_url, w, "", true).changed() {
                     self.dirty = true;
                 }
