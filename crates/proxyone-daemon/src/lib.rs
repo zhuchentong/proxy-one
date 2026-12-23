@@ -591,7 +591,10 @@ impl DaemonCore {
                 ),
             ));
         }
-        self.commit_config(shared, cfg.clone(), restart_if_running)
+        let mut cfg = cfg.clone();
+        cfg.split_routing = config::validate_split_routing(&cfg.split_routing)
+            .map_err(|m| ProtocolError::new(ErrorCode::InvalidConfig, m))?;
+        self.commit_config(shared, cfg, restart_if_running)
     }
 
     fn persist_incidental(
@@ -1194,7 +1197,7 @@ impl DaemonCore {
                         }
                         shared2.broadcast(ServerMessage::Toast {
                             tone: ToastTone::Ok,
-                            message: format!("v{tag} 已下载就绪，重启后生效"),
+                            message: format!("{tag} 已下载就绪，重启后生效"),
                         });
                     }
                     Err(e) => {
@@ -1635,32 +1638,15 @@ impl DaemonCore {
                         None,
                     )
                 } else {
-                    let mut split_routing = split_routing;
-                    let mut invalid = !(1..=720).contains(&split_routing.update_interval_hours);
-                    for url in [
-                        &mut split_routing.gfwlist_url,
-                        &mut split_routing.country_mmdb_url,
-                        &mut split_routing.geosite_url,
-                    ] {
-                        *url = url
-                            .take()
-                            .map(|u| u.trim().to_string())
-                            .filter(|u| !u.is_empty());
-                        if let Some(u) = url.as_deref()
-                            && (!u.starts_with("https://") || u.len() <= "https://".len())
-                        {
-                            invalid = true;
+                    let split_routing = match config::validate_split_routing(&split_routing) {
+                        Ok(v) => v,
+                        Err(message) => {
+                            return error_reply(
+                                id,
+                                ProtocolError::new(ErrorCode::InvalidConfig, message),
+                            );
                         }
-                    }
-                    if invalid {
-                        return error_reply(
-                            id,
-                            ProtocolError::new(
-                                ErrorCode::InvalidConfig,
-                                "自动分流配置无效：镜像地址仅支持 https，更新间隔须为 1–720 小时",
-                            ),
-                        );
-                    }
+                    };
                     let mut cfg = self.config.clone();
                     cfg.split_routing = split_routing;
                     match self.commit_config(shared, cfg, true) {

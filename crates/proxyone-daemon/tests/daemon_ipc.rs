@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use proxyone_protocol::{Action, ClientMessage, PROTO_VERSION, ServerMessage};
+use proxyone_protocol::{Action, ClientMessage, ErrorCode, PROTO_VERSION, ServerMessage};
 
 /// 把配置 / 数据 / 运行时目录全部指向隔离的临时目录，返回该目录。
 ///
@@ -86,6 +86,117 @@ fn daemon_serves_ipc_and_stops_cleanly() {
     {
         ServerMessage::Pong { .. } => {}
         other => panic!("unexpected ping reply: {other:?}"),
+    }
+
+    // 自动分流配置在 SaveConfig 路径中使用共享校验，并规范化后落库。
+    let mut bad_cfg = state.config.clone();
+    bad_cfg.split_routing.gfwlist_url = Some("http://mirror.example/gfwlist.txt".into());
+    match session
+        .request(|id| ClientMessage::SaveConfig {
+            id,
+            base_revision: state.config_revision,
+            config: bad_cfg,
+            restart_if_running: false,
+        })
+        .expect("bad SaveConfig 应有响应")
+    {
+        ServerMessage::Error { error, .. } => {
+            assert!(matches!(error.code, ErrorCode::InvalidConfig));
+            assert!(error.message.contains("仅支持 https"), "{}", error.message);
+        }
+        other => panic!("unexpected bad save reply: {other:?}"),
+    }
+
+    let mut next_cfg = state.config.clone();
+    next_cfg.split_routing.enabled = false;
+    next_cfg.split_routing.auto_update = false;
+    next_cfg.split_routing.gfwlist_url = Some("  https://mirror.example/gfwlist.txt  ".into());
+    next_cfg.split_routing.country_mmdb_url = Some("   ".into());
+    let route_index = next_cfg.routes.len();
+    next_cfg.routes.push(proxyone_core::config::RouteRule {
+        host: "api.example.com".into(),
+        action: proxyone_core::config::RouteAction::Direct,
+        ..Default::default()
+    });
+    let saved_revision = match session
+        .request(|id| ClientMessage::SaveConfig {
+            id,
+            base_revision: state.config_revision,
+            config: next_cfg,
+            restart_if_running: false,
+        })
+        .expect("SaveConfig 应有响应")
+    {
+        ServerMessage::ConfigSaved { outcome, .. } => {
+            assert_eq!(outcome.revision, state.config_revision + 1);
+            outcome.revision
+        }
+        other => panic!("unexpected save reply: {other:?}"),
+    };
+    match session
+        .request(|id| ClientMessage::ReloadConfig { id })
+        .expect("ReloadConfig 应有响应")
+    {
+        ServerMessage::Reloaded {
+            config,
+            config_revision,
+            ..
+        } => {
+            assert_eq!(config_revision, saved_revision);
+            assert_eq!(
+                config.split_routing.gfwlist_url.as_deref(),
+                Some("https://mirror.example/gfwlist.txt")
+            );
+            assert_eq!(config.split_routing.country_mmdb_url, None);
+            assert!(!config.split_routing.enabled);
+            assert!(!config.split_routing.auto_update);
+        }
+        other => panic!("unexpected reload reply: {other:?}"),
+    }
+    match session
+        .request(|id| ClientMessage::GetSplitStatus { id })
+        .expect("GetSplitStatus 应有响应")
+    {
+        ServerMessage::SplitStatus { status, .. } => {
+            assert!(!status.enabled);
+            assert!(!status.auto_update);
+            assert!(!status.updating);
+        }
+        other => panic!("unexpected split status reply: {other:?}"),
+    }
+    let bad_split = proxyone_core::config::SplitRouting {
+        enabled: false,
+        gfwlist_url: Some("http://mirror.example/gfwlist.txt".into()),
+        ..Default::default()
+    };
+    match session
+        .request(|id| ClientMessage::SetSplitRouting {
+            id,
+            base_revision: saved_revision,
+            split_routing: bad_split,
+        })
+        .expect("SetSplitRouting 应有响应")
+    {
+        ServerMessage::Error { error, .. } => {
+            assert!(matches!(error.code, ErrorCode::InvalidConfig));
+            assert!(error.message.contains("仅支持 https"), "{}", error.message);
+        }
+        other => panic!("unexpected bad split reply: {other:?}"),
+    }
+    match session
+        .request(|id| ClientMessage::RuleLookup {
+            id,
+            host: "api.example.com".into(),
+            port: Some(443),
+        })
+        .expect("RuleLookup 应有响应")
+    {
+        ServerMessage::RuleLookupResult { result, .. } => {
+            assert_eq!(result.rule, Some(route_index));
+            assert_eq!(result.action, proxyone_core::config::RouteAction::Direct);
+            assert_eq!(result.source.as_deref(), Some("manual"));
+        }
+        other => panic!("unexpected lookup reply: {other:?}"),
     }
 
     match session

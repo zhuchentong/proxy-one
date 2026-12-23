@@ -230,7 +230,7 @@ impl App {
                 proxyone_core::update::Msg::Ready(Ok(tag)) => {
                     self.update_ui = UpdateUi::Ready;
                     self.notify((
-                        format!("v{tag} 已下载就绪，重启后生效"),
+                        format!("{tag} 已下载就绪，重启后生效"),
                         theme::palette(self.dark).tone(theme::Tone::Success).fg,
                     ));
                 }

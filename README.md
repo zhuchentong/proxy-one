@@ -49,7 +49,7 @@
 - **上游认证**：SOCKS5 RFC 1929 与 HTTP Basic，按配置按需透传。
 - **兼容旧排除名单**：旧配置中的 `general.bypass_hosts` 仍会被读取并自动迁移为置顶直连规则；新配置统一使用「转发规则」。
 - **转发规则**：按 host（可选端口）三态转发——代理 / 直连 / CF 优选，first-match 且优先于旧排除名单；规则页可视化编辑。
-- **自动分流（可选）**：开启后按「手动规则 → gfwlist（含 `@@` 例外）→ GeoData（GeoSite CN / GeoIP CN 直连，其余代理）→ 上游优先级链」判定；默认关闭，自动下载并定期更新 gfwlist 与 Clash/Mihomo 兼容 GeoData，数据缺失时跳过对应层并降级到原逻辑。
+- **自动分流（可选）**：开启后按「手动规则 → gfwlist（含 `@@` 例外）→ GeoData（GeoSite CN / GeoIP CN 直连，其余代理）→ 上游优先级链」判定；默认关闭，自动下载并定期更新 gfwlist 与 Clash/Mihomo 兼容 GeoData，数据缺失时跳过对应层并降级到原逻辑；桌面端提供独立「自动分流」页管理开关、更新间隔、数据源与加载状态。
 - **CF 优选**：自动发现并验证 Cloudflare 边缘 IP，按延迟或吞吐排序、Top-K 轮换，失败自动回退上游链；无规则时以通用池（内置 `cloudflare.com`）持续维护；独立「CF 优选」页负责池启停、默认策略、刷新进度与候选明细。
 - **零上游直连**：未配置任何上游时，请求自动转为直连，网关仍可作为转发规则入口使用。
 
@@ -326,7 +326,7 @@ drain_secs = 10
 
 ## 自动分流（gfwlist + GeoData）
 
-默认关闭，升级不会改变现有路由。可在 Chrome 插件「设置」标签开启，或通过配置 `[split_routing]`（`enabled = true`）开启。开启后按 first-match 顺序判定：
+默认关闭，升级不会改变现有路由。可在桌面端「自动分流」标签页或 Chrome 插件「设置」标签开启，也可通过配置 `[split_routing]`（`enabled = true`）开启。开启后按 first-match 顺序判定：
 
 1. **手动规则** `routes`（最高优先级，可覆盖自动规则）；
 2. 旧版 `bypass_hosts` 与零上游回退直连（保留原有迁移与行为）；
@@ -339,7 +339,7 @@ drain_secs = 10
 - `gfwlist.txt`：gfwlist 官方原始列表；
 - `geosite.dat`、`Country.mmdb`：MetaCubeX `meta-rules-dat` 的 Clash/Mihomo 兼容分发版本。
 
-首次开启或缺少文件时会在后台下载，之后按 `update_interval_hours`（1–720，默认 24）自动更新；也可在扩展中手动触发，或配置自定义 HTTPS 镜像地址。下载优先经本网关转发，失败自动回退直连；写入前校验大小（上限 64 MiB）与格式并原子替换，失败时保留旧数据并记录错误。数据缺失或解析失败时跳过对应层，不影响原有代理。数据更新只影响新连接，不会主动断开已有连接。
+首次开启或缺少文件时会在后台下载，之后按 `update_interval_hours`（1–720，默认 24）自动更新；也可在桌面端「自动分流」页或扩展中手动触发，或配置自定义 HTTPS 镜像地址。下载优先经本网关转发，失败自动回退直连；写入前校验大小（上限 64 MiB）与格式并原子替换，失败时保留旧数据并记录错误。数据缺失或解析失败时跳过对应层，不影响原有代理。数据更新只影响新连接，不会主动断开已有连接。
 
 ## 开机启动
 
@@ -424,7 +424,7 @@ action = "proxy"
 host = "*.corp.example"
 action = "direct"
 
-# 自动分流（默认关闭；也可在 Chrome 插件「设置」标签中管理）
+# 自动分流（默认关闭；也可在桌面端「自动分流」页或 Chrome 插件「设置」标签中管理）
 [split_routing]
 enabled = false
 auto_update = true

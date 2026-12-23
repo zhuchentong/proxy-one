@@ -47,7 +47,7 @@
 - **Transparent failover**: when an upstream dial fails, the router switches to the next upstream in-place *before* forwarding any byte to the client; new connections automatically return to higher-priority upstreams after recovery.
 - **Health checks**: periodic active probes with consecutive failure/success hysteresis thresholds to prevent flapping.
 - **Upstream authentication**: SOCKS5 RFC 1929 username/password and HTTP Basic, passed through per-upstream as configured.
-- **Automatic split routing (optional)**: when enabled, resolves in first-match order: manual rules → gfwlist (including `@@` exceptions) → GeoData (GeoSite CN / GeoIP CN direct, everything else proxied) → upstream priority chain. Off by default; automatically downloads and periodically updates gfwlist and Clash/Mihomo-compatible GeoData, skipping unavailable layers and falling back to the existing behavior.
+- **Automatic split routing (optional)**: when enabled, resolves in first-match order: manual rules → gfwlist (including `@@` exceptions) → GeoData (GeoSite CN / GeoIP CN direct, everything else proxied) → upstream priority chain. Off by default; automatically downloads and periodically updates gfwlist and Clash/Mihomo-compatible GeoData, skipping unavailable layers and falling back to the existing behavior; the desktop app provides a dedicated "Split routing" page for the switch, update interval, data sources and loaded status.
 
 **System integration**
 
@@ -276,7 +276,7 @@ See the Chinese README for the `[tun]` configuration example. **Known boundaries
 
 ## Split routing (gfwlist + GeoData)
 
-Disabled by default, so upgrading does not change existing routing. Enable it in the Chrome extension's "Settings" tab or via `[split_routing]` (`enabled = true`) in the config. When enabled, routing is resolved in first-match order:
+Disabled by default, so upgrading does not change existing routing. Enable it in the desktop app's "Split routing" tab, the Chrome extension's "Settings" tab, or via `[split_routing]` (`enabled = true`) in the config. When enabled, routing is resolved in first-match order:
 
 1. **Manual rules** `routes` (highest priority; can override automatic rules).
 2. Legacy `bypass_hosts` and the zero-upstream direct fallback (existing migration and behavior are preserved).
@@ -289,7 +289,7 @@ The first release does not perform GeoIP fallback after DNS resolution. Data fil
 - `gfwlist.txt`: the official raw gfwlist;
 - `geosite.dat`, `Country.mmdb`: Clash/Mihomo-compatible distributions from MetaCubeX `meta-rules-dat`.
 
-Data is downloaded in the background on first enablement or when files are missing, then updated automatically every `update_interval_hours` (1–720, default 24). Updates can also be triggered manually in the extension, or customized with HTTPS mirror URLs. Downloads are attempted through the gateway first with a direct fallback; files are checked for size (64 MiB limit) and format and replaced atomically, preserving old data and recording errors on failure. Missing or unparsable data skips that layer without affecting existing proxying. Data updates only affect new connections and never disconnect existing ones.
+Data is downloaded in the background on first enablement or when files are missing, then updated automatically every `update_interval_hours` (1–720, default 24). Updates can also be triggered manually in the desktop app's "Split routing" page or the extension, or customized with HTTPS mirror URLs. Downloads are attempted through the gateway first with a direct fallback; files are checked for size (64 MiB limit) and format and replaced atomically, preserving old data and recording errors on failure. Missing or unparsable data skips that layer without affecting existing proxying. Data updates only affect new connections and never disconnect existing ones.
 
 ## Run at login
 
@@ -348,7 +348,7 @@ addr = "127.0.0.1:7890"
 type = "auto"
 priority = 2
 
-# Automatic split routing (disabled by default; also managed in the Chrome extension "Settings" tab)
+# Automatic split routing (disabled by default; also managed in the desktop "Split routing" page or the Chrome extension "Settings" tab)
 [split_routing]
 enabled = false
 auto_update = true

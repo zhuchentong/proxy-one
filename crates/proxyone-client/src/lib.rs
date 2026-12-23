@@ -21,7 +21,8 @@ pub use remote::RemoteBackend;
 use proxyone_core::config::Config;
 use proxyone_core::engine::{EngineHandle, Snapshot, TimelineCell};
 use proxyone_protocol::{
-    ActionOutcomeWire, DaemonNoticeKind, NoticeWire, StateResponse, ToastTone, UpdateStatusWire,
+    ActionOutcomeWire, DaemonNoticeKind, NoticeWire, RuleLookupWire, SplitStatusWire,
+    StateResponse, ToastTone, UpdateStatusWire,
 };
 
 pub use proxyone_core::{IncidentalChange, ReloadInfo};
@@ -77,6 +78,7 @@ pub struct RuntimeSummary {
     pub tun_cap_disk: bool,
     pub autostart: bool,
     pub update: UpdateStatusWire,
+    pub split: SplitStatusWire,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +164,33 @@ impl Backend {
             Backend::Local(_) => None,
             #[cfg(any(unix, windows))]
             Backend::Remote(r) => r.runtime_summary(),
+        }
+    }
+
+    /// 自动分流状态：远程模式读取缓存视图，本地回退模式读取本地 matcher 与持久化配置。
+    pub fn split_status(&self) -> Option<SplitStatusWire> {
+        match self {
+            Backend::Local(l) => Some(l.split_status()),
+            #[cfg(any(unix, windows))]
+            Backend::Remote(r) => r.split_status(),
+        }
+    }
+
+    /// 手动触发自动分流数据更新；本地回退模式没有后台更新线程。
+    pub fn split_update(&mut self) -> Result<(), String> {
+        match self {
+            Backend::Local(_) => Err("本地回退模式不支持更新自动分流数据".into()),
+            #[cfg(any(unix, windows))]
+            Backend::Remote(r) => r.split_update(),
+        }
+    }
+
+    /// 查询域名按已保存配置会走的线路；本地回退模式直接使用本地 matcher。
+    pub fn rule_lookup(&mut self, host: &str, port: Option<u16>) -> Result<RuleLookupWire, String> {
+        match self {
+            Backend::Local(l) => l.rule_lookup(host, port),
+            #[cfg(any(unix, windows))]
+            Backend::Remote(r) => r.rule_lookup(host, port),
         }
     }
 

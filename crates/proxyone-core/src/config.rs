@@ -185,6 +185,91 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
     warnings
 }
 
+/// 校验并规范化自动分流配置；后台与桌面端保存前共用。
+///
+/// 与 [`sanitize`] 的宽松回退不同，这里是写入前的严格校验：间隔越界、
+/// 非 HTTPS 或缺少主机名的镜像地址都会返回可展示给用户的错误。
+pub fn validate_split_routing(split: &SplitRouting) -> Result<SplitRouting, String> {
+    if !(1..=720).contains(&split.update_interval_hours) {
+        return Err("自动分流配置无效：更新间隔须为 1–720 小时".into());
+    }
+    let mut out = split.clone();
+    for (label, slot) in [
+        ("gfwlist 地址", &mut out.gfwlist_url),
+        ("Country.mmdb 地址", &mut out.country_mmdb_url),
+        ("geosite.dat 地址", &mut out.geosite_url),
+    ] {
+        let Some(raw) = slot.as_deref() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            *slot = None;
+            continue;
+        }
+        if let Err(reason) = validate_split_url(trimmed) {
+            return Err(format!("自动分流配置无效：{label} {reason}"));
+        }
+        *slot = Some(trimmed.to_string());
+    }
+    Ok(out)
+}
+
+fn validate_split_url(url: &str) -> Result<(), String> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("仅支持 https 地址".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("缺少主机名".into());
+    }
+    if authority
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("主机名或端口非法".into());
+    }
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(after) = hostport.strip_prefix('[') {
+        let Some(end) = after.find(']') else {
+            return Err("IPv6 主机名缺少 ]".into());
+        };
+        if end == 0 {
+            return Err("缺少主机名".into());
+        }
+        let suffix = &after[end + 1..];
+        if !suffix.is_empty() {
+            let Some(port) = suffix.strip_prefix(':') else {
+                return Err("主机名或端口非法".into());
+            };
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return Err("主机名或端口非法".into());
+            }
+        }
+        &after[..end]
+    } else {
+        let mut parts = hostport.splitn(2, ':');
+        let host = parts.next().unwrap_or_default();
+        if let Some(port) = parts.next()
+            && (port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Err("主机名或端口非法".into());
+        }
+        host
+    };
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\'))
+    {
+        return Err("缺少主机名或主机名非法".into());
+    }
+    Ok(())
+}
+
 /// 校验并规范化一条转发规则；后台的规则操作与桌面端共用。
 ///
 /// 与 [`sanitize`] 的分工：`sanitize` 是加载期的宽松清洗（能修就修、修不了就丢），
@@ -715,5 +800,65 @@ use_pool = false
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn validate_split_routing_normalizes_urls_and_interval() {
+        let mut split = SplitRouting {
+            enabled: true,
+            auto_update: false,
+            update_interval_hours: 720,
+            gfwlist_url: Some("  https://mirror.example/gfwlist.txt  ".into()),
+            country_mmdb_url: Some("   ".into()),
+            geosite_url: None,
+        };
+        let normalized = validate_split_routing(&split).unwrap();
+        assert_eq!(normalized.update_interval_hours, 720);
+        assert_eq!(
+            normalized.gfwlist_url.as_deref(),
+            Some("https://mirror.example/gfwlist.txt")
+        );
+        assert_eq!(normalized.country_mmdb_url, None);
+        assert_eq!(normalized.geosite_url, None);
+
+        split.update_interval_hours = 1;
+        assert!(validate_split_routing(&split).is_ok());
+        split.update_interval_hours = 0;
+        assert!(
+            validate_split_routing(&split)
+                .unwrap_err()
+                .contains("1–720")
+        );
+        split.update_interval_hours = 721;
+        assert!(
+            validate_split_routing(&split)
+                .unwrap_err()
+                .contains("1–720")
+        );
+    }
+
+    #[test]
+    fn validate_split_routing_rejects_insecure_or_hostless_urls() {
+        let mut split = SplitRouting::default();
+        for bad in [
+            "http://mirror.example/x",
+            "https://",
+            "https:///path",
+            "https://?query",
+            "https://example.com:abc",
+            "https://[::1",
+            "https://exa mple.com/x",
+        ] {
+            split.gfwlist_url = Some(bad.into());
+            assert!(validate_split_routing(&split).is_err(), "{bad} 应被拒绝");
+        }
+        for good in [
+            "https://example.com/x",
+            "https://example.com:8443/x",
+            "https://[2001:db8::1]:443/x",
+        ] {
+            split.gfwlist_url = Some(good.into());
+            assert!(validate_split_routing(&split).is_ok(), "{good} 应被接受");
+        }
     }
 }

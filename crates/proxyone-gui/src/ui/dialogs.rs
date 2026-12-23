@@ -374,13 +374,25 @@ impl App {
         info: proxyone_client::ReloadInfo,
         replace_draft: bool,
     ) {
-        self.persisted_cfg = info.config.clone();
+        let old_persisted = self.persisted_cfg.clone();
+        let old_revision = self.config_revision;
+        let loaded = info.config;
+        self.persisted_cfg = loaded.clone();
         if replace_draft {
-            self.cfg = info.config;
+            self.cfg = loaded;
             self.dirty = false;
             self.apply_wait = None;
         }
         self.config_revision = info.revision;
+        let new_persisted = self.persisted_cfg.clone();
+        self.clear_lookup_on_config_change(
+            &old_persisted,
+            &new_persisted,
+            old_revision,
+            info.revision,
+        );
+        let status = self.engine.split_status();
+        self.sync_split_status(status);
         self.load_warnings = info.warnings;
         if !self.load_warnings.is_empty() {
             self.show_warnings = true;

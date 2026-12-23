@@ -10,6 +10,7 @@ mod logs;
 mod nav;
 mod rules;
 mod settings;
+mod split;
 mod stats;
 #[cfg(test)]
 mod style_guard_tests;
@@ -26,7 +27,9 @@ use proxyone_client::{
 };
 use proxyone_core::config;
 use proxyone_core::engine::{EngineHandle, Phase};
-use proxyone_protocol::{DaemonNoticeKind, StateResponse, ToastTone, UpdateUiWire};
+use proxyone_protocol::{
+    DaemonNoticeKind, SplitStatusWire, StateResponse, ToastTone, UpdateUiWire,
+};
 
 pub use theme::{apply_theme, install_fonts};
 
@@ -39,6 +42,8 @@ use update_flow::UpdateUi;
 pub(crate) enum Page {
     Main,
     Rules,
+    /// 自动分流页：启用开关、更新间隔、数据源与数据状态。
+    Split,
     /// CF 优选池管理页：池启停、默认策略、刷新状态与候选明细。
     CfPool,
     Stats,
@@ -184,6 +189,12 @@ fn merge_config(draft: &mut config::Config, old: &config::Config, new: &config::
         &mut conflict,
     );
     merge_val(&mut draft.tun, &old.tun, &new.tun, &mut conflict);
+    merge_val(
+        &mut draft.split_routing,
+        &old.split_routing,
+        &new.split_routing,
+        &mut conflict,
+    );
     conflict
 }
 
@@ -229,9 +240,10 @@ fn incidental_snapshot(
 
 impl Page {
     /// 侧栏导航项：(页面, 悬停提示)，顺序即侧栏自上而下的顺序。
-    pub(crate) const NAV: [(Page, &'static str); 6] = [
+    pub(crate) const NAV: [(Page, &'static str); 7] = [
         (Page::Main, "主页"),
         (Page::Rules, "转发规则"),
+        (Page::Split, "自动分流"),
         (Page::CfPool, "CF 优选"),
         (Page::Stats, "统计"),
         (Page::Logs, "日志"),
@@ -242,7 +254,7 @@ impl Page {
     pub(crate) fn shows_footer(self) -> bool {
         matches!(
             self,
-            Page::Main | Page::Rules | Page::CfPool | Page::Settings
+            Page::Main | Page::Rules | Page::Split | Page::CfPool | Page::Settings
         )
     }
 }
@@ -279,6 +291,20 @@ pub struct App {
     /// 新增规则草稿（常驻，打开添加卡时使用）
     pub(crate) new_rule: rules::RuleEdit,
     pub(crate) show_add_rule: bool,
+    /// 自动分流状态（远程来自 RuntimeSummary.split，本地来自 LocalBackend 只读状态）。
+    pub(crate) split_status: Option<SplitStatusWire>,
+    /// 自动分流配置校验/保存错误，展示在自动分流页卡片内。
+    pub(crate) split_error: Option<String>,
+    /// 手动触发更新后的本地 pending 状态机。
+    pub(crate) split_update_pending: bool,
+    pub(crate) split_update_baseline: Option<(Option<u64>, u64)>,
+    pub(crate) split_update_started: Option<std::time::Instant>,
+    /// 规则页选路查询输入与结果。
+    pub(crate) lookup_host: String,
+    pub(crate) lookup_port: String,
+    pub(crate) lookup_error: Option<String>,
+    pub(crate) lookup_notice: Option<String>,
+    pub(crate) lookup_result: Option<rules::LookupResult>,
     pub(crate) autostart: bool,
     /// 独立日志页：筛选条件（关键字 + 级别点亮），跨开合保留
     pub(crate) log_search: String,
@@ -369,6 +395,7 @@ impl App {
         let autostart = proxyone_core::platform::autostart::is_enabled();
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         let show_warnings = !warnings.is_empty();
+        let split_status = engine.split_status();
         App {
             engine,
             cfg,
@@ -391,6 +418,16 @@ impl App {
             rule_edit: None,
             new_rule: rules::RuleEdit::blank(),
             show_add_rule: false,
+            split_status,
+            split_error: None,
+            split_update_pending: false,
+            split_update_baseline: None,
+            split_update_started: None,
+            lookup_host: String::new(),
+            lookup_port: "443".into(),
+            lookup_error: None,
+            lookup_notice: None,
+            lookup_result: None,
             autostart,
             log_search: String::new(),
             log_levels: logs::LevelFilter::default(),
@@ -584,6 +621,8 @@ impl App {
         first: bool,
         ctx: Option<&egui::Context>,
     ) {
+        let old_persisted = self.persisted_cfg.clone();
+        let old_revision = self.config_revision;
         self.version_error = self.engine.version_mismatch();
         self.config_revision = st.config_revision;
         self.cfg_path = std::path::PathBuf::from(&st.cfg_path);
@@ -618,6 +657,13 @@ impl App {
         self.autostart = st.runtime_view.autostart;
         self.update_ui = update_ui_from_wire(st.runtime_view.update.state);
         self.remote_update_tag = st.runtime_view.update.pending_tag.clone();
+        self.clear_lookup_on_config_change(
+            &old_persisted,
+            &st.config,
+            old_revision,
+            st.config_revision,
+        );
+        self.sync_split_status(Some(st.runtime_view.split.clone()));
         let new_dark = self.cfg.general.theme != "light";
         if new_dark != self.dark {
             self.dark = new_dark;
@@ -635,6 +681,7 @@ impl App {
         self.update_ui = update_ui_from_wire(sum.update.state);
         self.remote_update_tag = sum.update.pending_tag.clone();
         self.version_error = self.engine.version_mismatch();
+        self.sync_split_status(Some(sum.split.clone()));
     }
 
     fn handle_backend_events(&mut self, ctx: &egui::Context, events: Vec<BackendEvent>) {
@@ -673,9 +720,17 @@ impl App {
                     warnings,
                 } => {
                     let old = self.persisted_cfg.clone();
+                    let old_revision = self.config_revision;
                     let conflict = merge_config(&mut self.cfg, &old, &config);
                     self.persisted_cfg = config;
                     self.config_revision = revision;
+                    let new_persisted = self.persisted_cfg.clone();
+                    self.clear_lookup_on_config_change(
+                        &old,
+                        &new_persisted,
+                        old_revision,
+                        revision,
+                    );
                     self.cfg_path = std::path::PathBuf::from(cfg_path);
                     self.load_warnings = warnings.clone();
                     if !warnings.is_empty() {
@@ -725,6 +780,76 @@ impl App {
                     };
                     self.notify((message, color));
                 }
+            }
+        }
+    }
+
+    /// 后台/外部配置变化且路由相关字段变化时，清空规则页旧查询结果。
+    fn clear_lookup_on_config_change(
+        &mut self,
+        old: &config::Config,
+        new: &config::Config,
+        old_revision: u64,
+        new_revision: u64,
+    ) {
+        if old_revision != new_revision
+            && (old.routes != new.routes
+                || old.upstreams != new.upstreams
+                || old.general.bypass_hosts != new.general.bypass_hosts
+                || old.split_routing != new.split_routing)
+        {
+            self.invalidate_lookup("配置已变化，请重新查询");
+        }
+    }
+
+    fn invalidate_lookup(&mut self, notice: &str) {
+        if self.lookup_result.is_some() || self.lookup_error.is_some() {
+            self.lookup_result = None;
+            self.lookup_error = None;
+            self.lookup_notice = Some(notice.to_string());
+        }
+    }
+
+    /// 同步自动分流状态，处理查询结果失效与「立即更新」pending 状态机。
+    pub(crate) fn sync_split_status(&mut self, status: Option<SplitStatusWire>) {
+        let stale_lookup = self.lookup_result.as_ref().is_some_and(|result| {
+            status.as_ref().is_some_and(|s| {
+                result.split_data_version != s.data_version
+                    || result.split_loaded != [s.gfwlist_loaded, s.geosite_loaded, s.geoip_loaded]
+                    || result.split_enabled != s.enabled
+            })
+        });
+        if stale_lookup {
+            self.invalidate_lookup("自动分流数据或状态已变化，请重新查询");
+        }
+        self.split_status = status;
+        if self.split_update_pending {
+            let now = std::time::Instant::now();
+            let started = self.split_update_started.unwrap_or(now);
+            let current = self.split_status.clone();
+            let mut finished = false;
+            if let Some(st) = &current {
+                if st.updating {
+                    // 状态已进入更新中，按钮由 updating 接管禁用。
+                    finished = true;
+                } else if let Some((last_attempt, data_version)) = self.split_update_baseline
+                    && (st.last_attempt != last_attempt || st.data_version != data_version)
+                {
+                    finished = true;
+                }
+            }
+            if finished {
+                self.split_update_pending = false;
+                self.split_update_baseline = None;
+                self.split_update_started = None;
+            } else if started.elapsed() >= std::time::Duration::from_secs(30) {
+                self.split_update_pending = false;
+                self.split_update_baseline = None;
+                self.split_update_started = None;
+                self.notify((
+                    "等待自动分流更新状态超时，请稍后重新查询状态".into(),
+                    palette(self.dark).tone(theme::Tone::Warning).fg,
+                ));
             }
         }
     }
@@ -904,11 +1029,29 @@ impl App {
         if let Some(msg) = self.version_error.clone() {
             return Err(SaveError::VersionMismatch(msg));
         }
+        let normalized =
+            config::validate_split_routing(&self.cfg.split_routing).map_err(|msg| {
+                self.split_error = Some(msg.clone());
+                SaveError::Message(msg)
+            })?;
+        self.cfg.split_routing = normalized;
+        self.split_error = None;
+        let old_persisted = self.persisted_cfg.clone();
+        let old_revision = self.config_revision;
         match self.engine.save_config(&self.cfg, restart_if_running) {
             Ok(outcome) => {
                 self.persisted_cfg = self.cfg.clone();
                 self.dirty = false;
                 self.config_revision = outcome.revision;
+                let new_persisted = self.persisted_cfg.clone();
+                self.clear_lookup_on_config_change(
+                    &old_persisted,
+                    &new_persisted,
+                    old_revision,
+                    outcome.revision,
+                );
+                let status = self.engine.split_status();
+                self.sync_split_status(status);
                 Ok(outcome)
             }
             Err(SaveError::Conflict(msg)) => {
@@ -920,7 +1063,14 @@ impl App {
                 self.version_error = Some(msg.clone());
                 Err(SaveError::VersionMismatch(msg))
             }
-            Err(e @ SaveError::Message(_)) => Err(e),
+            Err(e @ SaveError::Message(_)) => {
+                if let SaveError::Message(msg) = &e
+                    && msg.contains("自动分流")
+                {
+                    self.split_error = Some(msg.clone());
+                }
+                Err(e)
+            }
         }
     }
 
@@ -1162,6 +1312,9 @@ impl eframe::App for App {
                     self.show_window(ctx);
                 }
             }
+        } else {
+            let status = self.engine.split_status();
+            self.sync_split_status(status);
         }
         let mut msgs = Vec::new();
         if let Some(tray) = &self.tray {
@@ -1331,7 +1484,12 @@ impl eframe::App for App {
             || busy_snap.pool.busy
             || busy_snap.upstreams.iter().any(|u| u.testing)
             || self.update_ui == UpdateUi::Checking
-            || self.update_ui == UpdateUi::Downloading;
+            || self.update_ui == UpdateUi::Downloading
+            || self.split_update_pending
+            || self
+                .split_status
+                .as_ref()
+                .is_some_and(|status| status.updating);
         if spinning {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else {
@@ -1374,6 +1532,7 @@ impl eframe::App for App {
                             match self.page {
                                 Page::Main => self.main_view(ui, &snap),
                                 Page::Rules => self.rules_view(ui, &snap),
+                                Page::Split => self.split_view(ui),
                                 Page::CfPool => self.cf_pool_view(ui, &snap),
                                 Page::Stats => self.stats_view(ui, &snap),
                                 Page::Logs => self.logs_view(ui, &snap),
@@ -1774,6 +1933,7 @@ mod tests {
     fn footer_shows_only_on_editing_pages() {
         assert!(Page::Main.shows_footer());
         assert!(Page::Rules.shows_footer());
+        assert!(Page::Split.shows_footer());
         assert!(Page::CfPool.shows_footer());
         assert!(Page::Settings.shows_footer());
         assert!(!Page::Stats.shows_footer());
@@ -1781,12 +1941,13 @@ mod tests {
     }
 
     #[test]
-    fn nav_lists_six_pages_in_order() {
+    fn nav_lists_seven_pages_in_order() {
         assert_eq!(
             Page::NAV.map(|(p, _)| p),
             [
                 Page::Main,
                 Page::Rules,
+                Page::Split,
                 Page::CfPool,
                 Page::Stats,
                 Page::Logs,
@@ -1795,8 +1956,9 @@ mod tests {
         );
         assert_eq!(Page::NAV[0].1, "主页");
         assert_eq!(Page::NAV[1].1, "转发规则");
-        assert_eq!(Page::NAV[2].1, "CF 优选");
-        assert_eq!(Page::NAV[5].1, "设置");
+        assert_eq!(Page::NAV[2].1, "自动分流");
+        assert_eq!(Page::NAV[3].1, "CF 优选");
+        assert_eq!(Page::NAV[6].1, "设置");
     }
 
     #[test]
@@ -1855,6 +2017,32 @@ mod tests {
         let conflict = merge_config(&mut draft, &old, &new);
         assert!(conflict);
         assert_eq!(draft.cf_pool.max_candidates, 99);
+    }
+
+    #[test]
+    fn merge_config_merges_split_routing_and_flags_same_field_conflict() {
+        use super::merge_config;
+        let old = Config::default();
+        let mut draft = old.clone();
+        draft.split_routing.gfwlist_url = Some("https://draft.example/gfwlist.txt".into());
+        let mut new = old.clone();
+        new.split_routing.gfwlist_url = Some("https://backend.example/gfwlist.txt".into());
+        let conflict = merge_config(&mut draft, &old, &new);
+        assert!(conflict);
+        assert_eq!(
+            draft.split_routing.gfwlist_url.as_deref(),
+            Some("https://draft.example/gfwlist.txt"),
+            "同字段冲突必须保留本地草稿"
+        );
+
+        let mut draft = old.clone();
+        let mut new = old.clone();
+        new.split_routing.enabled = true;
+        new.split_routing.update_interval_hours = 48;
+        let conflict = merge_config(&mut draft, &old, &new);
+        assert!(!conflict);
+        assert!(draft.split_routing.enabled);
+        assert_eq!(draft.split_routing.update_interval_hours, 48);
     }
 
     #[test]

@@ -18,8 +18,8 @@ use proxyone_core::config::Config;
 use proxyone_core::engine::{CellKind, CheckSample, LogEntry, Snapshot, TimelineCell};
 use proxyone_ipc::{DirectClient, control_socket_path};
 use proxyone_protocol::{
-    Action, ActionOutcomeWire, CellKindWire, ClientMessage, ProtocolError, ServerMessage,
-    StateResponse, TimelineCellWire, UpdateStatusWire,
+    Action, ActionOutcomeWire, CellKindWire, ClientMessage, ProtocolError, RuleLookupWire,
+    ServerMessage, SplitStatusWire, StateResponse, TimelineCellWire, UpdateStatusWire,
 };
 
 use super::{BackendEvent, IncidentalChange, ReloadInfo, RuntimeSummary, SaveError, SaveOutcome};
@@ -185,6 +185,7 @@ fn response_id(msg: &ServerMessage) -> Option<u64> {
         | ServerMessage::Rules { id, .. }
         | ServerMessage::RuleChanged { id, .. }
         | ServerMessage::RuleLookupResult { id, .. }
+        | ServerMessage::SplitStatus { id, .. }
         | ServerMessage::Imported { id, .. }
         | ServerMessage::NoticesAcked { id }
         | ServerMessage::Pong { id }
@@ -253,7 +254,14 @@ impl RemoteBackend {
             tun_cap_disk: v.tun_cap_disk,
             autostart: v.autostart,
             update: d.update.clone(),
+            split: v.split.clone(),
         })
+    }
+
+    /// 缓存的自动分流状态；尚未连接或尚未收到初始状态时为 `None`。
+    pub fn split_status(&self) -> Option<SplitStatusWire> {
+        let d = self.shared.data.lock().unwrap();
+        d.state.as_ref().map(|st| st.runtime_view.split.clone())
     }
 
     pub fn update_status(&self) -> UpdateStatusWire {
@@ -514,6 +522,34 @@ impl RemoteBackend {
             {
                 self.shared.data.lock().unwrap().timeline = upstreams;
             }
+        }
+    }
+
+    pub fn split_update(&mut self) -> Result<(), String> {
+        if let Some(msg) = self.version_mismatch() {
+            return Err(msg);
+        }
+        match self.request(|id| ClientMessage::SplitUpdate { id }) {
+            Ok(ServerMessage::ActionDone { .. }) => Ok(()),
+            Ok(ServerMessage::Error { error, .. }) => Err(error.message),
+            Ok(other) => Err(format!("意外响应: {other:?}")),
+            Err(e) => Err(request_error_message(e)),
+        }
+    }
+
+    pub fn rule_lookup(&mut self, host: &str, port: Option<u16>) -> Result<RuleLookupWire, String> {
+        if let Some(msg) = self.version_mismatch() {
+            return Err(msg);
+        }
+        match self.request(|id| ClientMessage::RuleLookup {
+            id,
+            host: host.to_string(),
+            port,
+        }) {
+            Ok(ServerMessage::RuleLookupResult { result, .. }) => Ok(result),
+            Ok(ServerMessage::Error { error, .. }) => Err(error.message),
+            Ok(other) => Err(format!("意外响应: {other:?}")),
+            Err(e) => Err(request_error_message(e)),
         }
     }
 

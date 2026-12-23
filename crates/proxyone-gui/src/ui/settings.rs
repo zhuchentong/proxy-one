@@ -1,4 +1,4 @@
-//! 独立设置页：通用、健康检查与「关于与更新」三张卡片。
+//! 独立设置页：通用、健康检查、「TUN 模式」与「关于与更新」卡片。
 //!
 //! 已移除旧「排除名单」编辑入口：直连目标统一在转发规则页配置，
 //! 旧 `bypass_hosts` 仍由配置加载层自动迁移为 direct 规则。
@@ -36,11 +36,9 @@ impl App {
             self.about_card(ui, &p);
             ui.add_space(SPACE_MD);
             ui.label(
-                egui::RichText::new(
-                    "上游按优先级取第一个存活者；转发规则优先于上游链；修改后需「保存并应用」重启引擎生效",
-                )
-                .size(SZ_CAPTION)
-                .color(p.text_muted),
+                egui::RichText::new("修改后需通过底部保存按钮应用。")
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
             );
         });
     }
@@ -443,7 +441,7 @@ impl App {
                     let tag = self.pending_update_tag().unwrap_or_default();
                     ui.add_space(SPACE_XS);
                     ui.label(
-                        egui::RichText::new(format!("v{tag} 已就绪，点击「重启并完成更新」生效"))
+                        egui::RichText::new(format!("{tag} 已就绪，点击「重启并完成更新」生效"))
                             .size(SZ_SMALL)
                             .color(p.tone(Tone::Success).fg),
                     );
@@ -452,7 +450,7 @@ impl App {
                     let tag = self.pending_update_tag().unwrap_or_default();
                     ui.add_space(SPACE_XS);
                     ui.label(
-                        egui::RichText::new(format!("发现新版本 v{tag}"))
+                        egui::RichText::new(format!("发现新版本 {tag}"))
                             .size(SZ_SMALL)
                             .color(p.tone(Tone::Success).fg),
                     );

@@ -7,9 +7,11 @@
 use std::path::{Path, PathBuf};
 
 use proxyone_core::config;
-use proxyone_core::engine::{EngineHandle, Phase, Snapshot, TimelineCell};
+use proxyone_core::engine::{
+    EngineHandle, Phase, RoutePlan, Snapshot, TimelineCell, plan_route_with_split,
+};
 use proxyone_core::store::{Boot, STORE_UNAVAILABLE_HINT, Store};
-use proxyone_protocol::{NoticeWire, UpdateStatusWire};
+use proxyone_protocol::{NoticeWire, RuleLookupWire, SplitStatusWire, UpdateStatusWire};
 
 use super::{IncidentalChange, ReloadInfo, SaveError, SaveOutcome};
 
@@ -134,13 +136,90 @@ impl LocalBackend {
         cfg: &config::Config,
         restart_if_running: bool,
     ) -> Result<SaveOutcome, SaveError> {
+        let normalized =
+            config::validate_split_routing(&cfg.split_routing).map_err(SaveError::Message)?;
+        let mut cfg = cfg.clone();
+        cfg.split_routing = normalized;
         let old = self.persisted_cfg.clone();
-        let revision = self.write_config(cfg)?;
-        let (restarted, applied_live) = self.engine.apply_config(&old, cfg, restart_if_running);
+        let split_changed = old.split_routing != cfg.split_routing;
+        let revision = self.write_config(&cfg)?;
+        // 引擎运行且要求应用时，apply_config 会重载 split；其余路径（退出前只保存、
+        // 引擎未运行）需要显式刷新 matcher，保证本地状态与持久化配置一致。
+        if split_changed && (!restart_if_running || !self.engine.is_running()) {
+            self.engine.reload_split(&cfg);
+        }
+        let (restarted, applied_live) = self.engine.apply_config(&old, &cfg, restart_if_running);
         Ok(SaveOutcome {
             restarted,
             applied_live,
             revision,
+        })
+    }
+
+    /// 本地回退模式的只读自动分流状态：配置来自持久化快照，数据状态来自本地 matcher。
+    pub fn split_status(&self) -> SplitStatusWire {
+        let report = self.engine.split_matcher().snapshot().report.clone();
+        SplitStatusWire {
+            enabled: self.persisted_cfg.split_routing.enabled,
+            auto_update: self.persisted_cfg.split_routing.auto_update,
+            updating: false,
+            gfwlist_loaded: report.gfwlist_loaded,
+            geosite_loaded: report.geosite_loaded,
+            geoip_loaded: report.geoip_loaded,
+            gfwlist_entries: report.gfwlist_entries,
+            geosite_entries: report.geosite_entries,
+            data_version: report.data_version,
+            last_update: report.last_update,
+            last_attempt: None,
+            last_error: None,
+        }
+    }
+
+    /// 本地回退模式的选路查询：按已保存配置和当前 matcher 快照判断。
+    pub fn rule_lookup(&self, host: &str, port: Option<u16>) -> Result<RuleLookupWire, String> {
+        let matcher = self.engine.split_matcher();
+        let plan = plan_route_with_split(
+            &self.persisted_cfg.routes,
+            &self.persisted_cfg,
+            Some(&matcher),
+            host,
+            port.unwrap_or(443),
+        );
+        let (rule, action, source, detail) = match plan {
+            RoutePlan::Rule { index, action } => {
+                (Some(index), action, Some("manual".to_string()), None)
+            }
+            RoutePlan::DirectWithoutRule => {
+                let source = if self.persisted_cfg.upstreams.is_empty() {
+                    "no_upstream"
+                } else {
+                    "bypass"
+                };
+                (
+                    None,
+                    config::RouteAction::Direct,
+                    Some(source.to_string()),
+                    None,
+                )
+            }
+            RoutePlan::Chain => (
+                None,
+                config::RouteAction::Proxy,
+                Some("default".to_string()),
+                None,
+            ),
+            RoutePlan::Split {
+                action,
+                source,
+                detail,
+            } => (None, action, Some(source.key().to_string()), detail),
+        };
+        Ok(RuleLookupWire {
+            rule,
+            action,
+            engine_running: self.engine.is_running(),
+            source,
+            detail,
         })
     }
 
@@ -372,6 +451,105 @@ mod tests {
         let reloaded = reopen(&db_path);
         assert_eq!(reloaded.config, ahead);
         assert_eq!(reloaded.revision, revision + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_config_validates_and_normalizes_split_routing() {
+        let dir = temp_dir("split-save");
+        let (store, db_path, cfg, revision) = open(&dir);
+        let mut backend = LocalBackend::with_store(
+            EngineHandle::new(&cfg),
+            Some(store),
+            db_path.clone(),
+            cfg.clone(),
+            revision,
+            Vec::new(),
+        );
+        let mut bad = cfg.clone();
+        bad.split_routing.gfwlist_url = Some("http://mirror.example/gfwlist.txt".into());
+        let err = backend.save_config(&bad, false).unwrap_err();
+        assert!(
+            matches!(err, SaveError::Message(ref m) if m.contains("仅支持 https")),
+            "{err:?}"
+        );
+        assert_eq!(backend.reload_config().revision, revision);
+
+        let mut next = cfg.clone();
+        next.split_routing.enabled = true;
+        next.split_routing.auto_update = false;
+        next.split_routing.update_interval_hours = 12;
+        next.split_routing.gfwlist_url = Some("  https://mirror.example/gfwlist.txt  ".into());
+        next.split_routing.country_mmdb_url = Some("   ".into());
+        let outcome = backend.save_config(&next, false).unwrap();
+        assert_eq!(outcome.revision, revision + 1);
+        let status = backend.split_status();
+        assert!(status.enabled);
+        assert!(!status.auto_update);
+        assert!(!status.updating);
+        assert!(!status.gfwlist_loaded);
+        assert!(status.last_attempt.is_none());
+        assert!(status.last_error.is_none());
+        drop(backend);
+        let reloaded = reopen(&db_path);
+        assert_eq!(
+            reloaded.config.split_routing.gfwlist_url.as_deref(),
+            Some("https://mirror.example/gfwlist.txt")
+        );
+        assert_eq!(reloaded.config.split_routing.country_mmdb_url, None);
+        assert_eq!(reloaded.config.split_routing.update_interval_hours, 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_rule_lookup_uses_saved_routes_and_fallbacks() {
+        let dir = temp_dir("split-lookup");
+        let db_path = dir.join("config.db");
+        let mut cfg = Config::default();
+        cfg.routes.push(config::RouteRule {
+            host: "example.com".into(),
+            action: config::RouteAction::Direct,
+            ..Default::default()
+        });
+        cfg.general.bypass_hosts = vec!["bypass.test".into()];
+        let backend = LocalBackend::with_store(
+            EngineHandle::new(&cfg),
+            None,
+            db_path,
+            cfg.clone(),
+            0,
+            Vec::new(),
+        );
+        let hit = backend.rule_lookup("example.com", Some(443)).unwrap();
+        assert_eq!(hit.rule, Some(0));
+        assert_eq!(hit.action, config::RouteAction::Direct);
+        assert_eq!(hit.source.as_deref(), Some("manual"));
+        assert!(!hit.engine_running);
+
+        let bypass = backend.rule_lookup("bypass.test", Some(443)).unwrap();
+        assert_eq!(bypass.rule, None);
+        assert_eq!(bypass.action, config::RouteAction::Direct);
+        assert_eq!(bypass.source.as_deref(), Some("bypass"));
+
+        let chain = backend.rule_lookup("other.example", Some(443)).unwrap();
+        assert_eq!(chain.rule, None);
+        assert_eq!(chain.action, config::RouteAction::Proxy);
+        assert_eq!(chain.source.as_deref(), Some("default"));
+
+        let mut no_upstream = cfg;
+        no_upstream.upstreams.clear();
+        let backend = LocalBackend::with_store(
+            EngineHandle::new(&no_upstream),
+            None,
+            dir.join("config2.db"),
+            no_upstream.clone(),
+            0,
+            Vec::new(),
+        );
+        let miss = backend.rule_lookup("other.example", Some(443)).unwrap();
+        assert_eq!(miss.rule, None);
+        assert_eq!(miss.action, config::RouteAction::Direct);
+        assert_eq!(miss.source.as_deref(), Some("no_upstream"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

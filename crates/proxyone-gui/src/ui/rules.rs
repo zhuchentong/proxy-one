@@ -8,14 +8,156 @@ use eframe::egui;
 
 use super::App;
 use super::theme::{
-    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_SECTION, SZ_SMALL, Tone, palette,
+    NARROW_BREAKPOINT, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_SECTION, SZ_SMALL,
+    Tone, palette,
 };
 use super::widgets::{
-    ButtonVariant, CardVariant, badge, card, empty_state, icon_button, page_header, page_scroll,
-    section_header, select_input, styled_button_sm, text_input, toggle_switch,
+    ButtonVariant, CardVariant, badge, banner, card, empty_state, icon_button, page_header,
+    page_scroll, section_header, select_input, styled_button_sm, text_input, toggle_switch,
 };
 use proxyone_core::config::{self, RouteAction, RouteRule, RouteStrategy};
-use proxyone_core::engine::Snapshot;
+use proxyone_core::engine::{Phase, Snapshot};
+use proxyone_protocol::RuleLookupWire;
+
+#[derive(Debug, Clone)]
+pub(crate) struct LookupResult {
+    pub host: String,
+    pub port: u16,
+    pub wire: RuleLookupWire,
+    pub split_data_version: u64,
+    pub split_loaded: [bool; 3],
+    pub split_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LookupQuery {
+    pub host: String,
+    pub port: u16,
+}
+
+/// 解析查询输入：URL 按协议取默认端口（http=80/https=443），显式端口优先；
+/// 纯域名/IP 使用端口输入框当前值。
+pub(crate) fn parse_lookup_input(raw_host: &str, port_text: &str) -> Result<LookupQuery, String> {
+    let raw = raw_host.trim();
+    if raw.is_empty() {
+        return Err("请输入域名、IP 或 URL".into());
+    }
+    let (host_raw, explicit_port, protocol_default) =
+        if let Some((scheme, rest)) = raw.split_once("://") {
+            let scheme = scheme.to_ascii_lowercase();
+            let default = match scheme.as_str() {
+                "http" => 80u16,
+                "https" => 443u16,
+                _ => return Err("仅支持 http / https URL".into()),
+            };
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() {
+                return Err("URL 缺少主机名".into());
+            }
+            let hostport = authority
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or(authority);
+            let (host, port) = split_lookup_host_port(hostport)?;
+            if host.is_empty() {
+                return Err("URL 缺少主机名".into());
+            }
+            (host, port, Some(default))
+        } else {
+            let (host, port) = split_lookup_host_port(raw)?;
+            if host.is_empty() {
+                return Err("请输入域名、IP 或 URL".into());
+            }
+            (host, port, None)
+        };
+    let port = match explicit_port {
+        Some(p) => p,
+        None => match protocol_default {
+            Some(p) => p,
+            None => parse_lookup_port(port_text)?,
+        },
+    };
+    let host = host_raw.trim().to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_string();
+    if host.is_empty() {
+        return Err("请输入域名、IP 或 URL".into());
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\'))
+    {
+        return Err("域名或 IP 格式无效".into());
+    }
+    Ok(LookupQuery { host, port })
+}
+
+fn split_lookup_host_port(input: &str) -> Result<(String, Option<u16>), String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("URL 缺少主机名".into());
+    }
+    if let Some(after) = s.strip_prefix('[') {
+        let Some(end) = after.find(']') else {
+            return Err("IPv6 地址缺少 ]".into());
+        };
+        let host = &after[..end];
+        if host.is_empty() {
+            return Err("IP 地址为空".into());
+        }
+        let suffix = &after[end + 1..];
+        if suffix.is_empty() {
+            return Ok((host.to_string(), None));
+        }
+        let Some(port) = suffix.strip_prefix(':') else {
+            return Err("主机名或端口非法".into());
+        };
+        return Ok((host.to_string(), Some(parse_lookup_port(port)?)));
+    }
+    if s.matches(':').count() == 1 {
+        let (host, port) = s.split_once(':').unwrap();
+        if host.is_empty() {
+            return Err("主机名为空".into());
+        }
+        return Ok((host.to_string(), Some(parse_lookup_port(port)?)));
+    }
+    Ok((s.to_string(), None))
+}
+
+fn parse_lookup_port(text: &str) -> Result<u16, String> {
+    let port: u16 = text
+        .trim()
+        .parse()
+        .map_err(|_| "端口必须是 1–65535 的整数".to_string())?;
+    if port == 0 {
+        return Err("端口必须是 1–65535 的整数".into());
+    }
+    Ok(port)
+}
+
+fn source_label(source: Option<&str>) -> &'static str {
+    match source {
+        Some("manual") => "手动规则",
+        Some("bypass") => "排除名单",
+        Some("no_upstream") => "无上游",
+        Some("gfwlist") => "gfwlist",
+        Some("gfwlist_whitelist") => "gfwlist 例外",
+        Some("geosite") => "GeoSite CN",
+        Some("geoip") => "GeoIP CN",
+        Some("geodata") => "GeoData",
+        Some("default") => "默认线路",
+        Some(_) => "其他来源",
+        None => "未命中规则",
+    }
+}
+
+fn source_tone(source: Option<&str>) -> Tone {
+    matches!(
+        source,
+        Some("gfwlist" | "gfwlist_whitelist" | "geosite" | "geoip" | "geodata")
+    )
+    .then_some(Tone::Accent)
+    .unwrap_or(Tone::Neutral)
+}
 
 impl App {
     /// 转发规则页：池状态 + 规则列表 + 新增草稿。
@@ -28,6 +170,8 @@ impl App {
         self.error_banner(ui);
 
         page_scroll(ui, "rules", true, 160.0, |ui| {
+            self.lookup_card(ui, snap);
+            ui.add_space(SPACE_MD);
             self.cf_summary(ui, snap);
             ui.add_space(SPACE_MD);
             let title = format!("规则 · {}", self.cfg.routes.len());
@@ -53,7 +197,9 @@ impl App {
                     ui,
                     self.dark,
                     "暂无转发规则",
-                    Some("添加规则后按从上到下 first-match 匹配；未命中时走排除名单与上游链。"),
+                    Some(
+                        "添加规则后按从上到下 first-match 匹配；未命中时依次走排除名单 → 自动分流（启用时：gfwlist / GeoData）→ 上游链。",
+                    ),
                     |ui| {
                         if styled_button_sm(ui, "添加第一条规则", ButtonVariant::Primary, self.dark)
                             .clicked()
@@ -74,6 +220,224 @@ impl App {
                 ui.add_space(SPACE_SM);
             }
         });
+    }
+
+    fn lookup_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let p = palette(self.dark);
+        let mut trigger = false;
+        card(ui, &p, CardVariant::Default, |ui| {
+            ui.set_min_width(ui.available_width());
+            section_header(
+                ui,
+                self.dark,
+                "选路查询",
+                Some("按当前已保存配置判断域名走向；自动分流启用时显示命中来源"),
+                |_| {},
+            );
+            ui.add_space(SPACE_SM);
+            let narrow = ui.available_width() < NARROW_BREAKPOINT;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("域名")
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
+                );
+                let host_w = if narrow {
+                    ui.available_width().max(120.0)
+                } else {
+                    260.0
+                };
+                let resp = text_input(
+                    ui,
+                    &mut self.lookup_host,
+                    host_w,
+                    "域名、IP 或 URL，例如 www.google.com",
+                    false,
+                );
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    trigger = true;
+                }
+                ui.label(
+                    egui::RichText::new("端口")
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
+                );
+                text_input(ui, &mut self.lookup_port, 64.0, "443", true);
+                if styled_button_sm(ui, "查询", ButtonVariant::Primary, self.dark).clicked() {
+                    trigger = true;
+                }
+            });
+            if trigger {
+                self.perform_lookup();
+            }
+            if let Some(err) = self.lookup_error.clone() {
+                ui.add_space(SPACE_XS);
+                banner(ui, &format!("查询失败：{err}"), Tone::Danger, self.dark);
+            }
+            if let Some(notice) = self.lookup_notice.clone() {
+                ui.add_space(SPACE_XS);
+                banner(ui, &notice, Tone::Info, self.dark);
+            }
+            if let Some(result) = self.lookup_result.clone() {
+                ui.add_space(SPACE_SM);
+                self.render_lookup_result(ui, snap, &result);
+            }
+        });
+    }
+
+    pub(crate) fn perform_lookup(&mut self) {
+        self.lookup_error = None;
+        self.lookup_notice = None;
+        let query = match parse_lookup_input(&self.lookup_host, &self.lookup_port) {
+            Ok(query) => query,
+            Err(err) => {
+                self.lookup_result = None;
+                self.lookup_error = Some(err);
+                return;
+            }
+        };
+        self.lookup_host = query.host.clone();
+        self.lookup_port = query.port.to_string();
+        match self.engine.rule_lookup(&query.host, Some(query.port)) {
+            Ok(wire) => {
+                let status = self.split_status.clone().unwrap_or_default();
+                self.lookup_result = Some(LookupResult {
+                    host: query.host,
+                    port: query.port,
+                    wire,
+                    split_data_version: status.data_version,
+                    split_loaded: [
+                        status.gfwlist_loaded,
+                        status.geosite_loaded,
+                        status.geoip_loaded,
+                    ],
+                    split_enabled: status.enabled,
+                });
+            }
+            Err(err) => {
+                self.lookup_result = None;
+                self.lookup_error = Some(err);
+            }
+        }
+    }
+
+    fn render_lookup_result(&mut self, ui: &mut egui::Ui, snap: &Snapshot, result: &LookupResult) {
+        let p = palette(self.dark);
+        let wire = &result.wire;
+        let rule_target = wire.rule.and_then(|idx| {
+            self.persisted_cfg.routes.get(idx).map(|rule| {
+                let mut host = rule.host.clone();
+                if let Some(port) = rule.port {
+                    host.push_str(&format!(":{port}"));
+                }
+                host
+            })
+        });
+        let rule_missing = wire.rule.is_some() && rule_target.is_none();
+        let target = rule_target.unwrap_or_else(|| format!("{}:{}", result.host, result.port));
+        ui.horizontal_wrapped(|ui| {
+            if let Some(idx) = wire.rule {
+                badge(
+                    ui,
+                    &format!("命中规则 #{}", idx + 1),
+                    Tone::Accent,
+                    self.dark,
+                );
+            }
+            badge(
+                ui,
+                wire.action.label(),
+                action_color(wire.action),
+                self.dark,
+            );
+            badge(
+                ui,
+                source_label(wire.source.as_deref()),
+                source_tone(wire.source.as_deref()),
+                self.dark,
+            );
+            ui.label(
+                egui::RichText::new(target)
+                    .strong()
+                    .size(SZ_SECTION)
+                    .color(p.text),
+            );
+        });
+        if let Some(detail) = &wire.detail {
+            ui.label(
+                egui::RichText::new(format!("命中详情：{detail}"))
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
+        }
+        if rule_missing {
+            ui.add_space(SPACE_XS);
+            banner(ui, "规则列表已变化，请重新查询", Tone::Warning, self.dark);
+        }
+        let lookup_dirty = self.cfg.routes != self.persisted_cfg.routes
+            || self.cfg.upstreams != self.persisted_cfg.upstreams
+            || self.cfg.general.bypass_hosts != self.persisted_cfg.general.bypass_hosts
+            || self.cfg.split_routing != self.persisted_cfg.split_routing;
+        if lookup_dirty {
+            ui.label(
+                egui::RichText::new("查询基于已保存配置，不包含未保存修改")
+                    .size(SZ_CAPTION)
+                    .color(p.tone(Tone::Warning).fg),
+            );
+        }
+        if !self.engine.is_remote() {
+            ui.label(
+                egui::RichText::new("本地回退模式，基于当前加载数据")
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
+        }
+        let split = self.split_status.clone().unwrap_or_default();
+        if wire.rule.is_none()
+            && !split.enabled
+            && matches!(
+                wire.source.as_deref(),
+                Some("default") | Some("bypass") | Some("no_upstream") | None
+            )
+        {
+            ui.label(
+                egui::RichText::new("自动分流当前未启用")
+                    .size(SZ_CAPTION)
+                    .color(p.text_muted),
+            );
+        }
+        if wire.rule.is_none() && split.enabled {
+            let mut missing = Vec::new();
+            if !split.gfwlist_loaded {
+                missing.push("gfwlist");
+            }
+            if !split.geosite_loaded {
+                missing.push("GeoSite");
+            }
+            if !split.geoip_loaded {
+                missing.push("GeoIP");
+            }
+            if !missing.is_empty() {
+                ui.add_space(SPACE_XS);
+                let text = format!("自动分流数据未完整加载，缺少：{}", missing.join(" / "));
+                banner(ui, &text, Tone::Warning, self.dark);
+                if styled_button_sm(ui, "前往自动分流", ButtonVariant::Secondary, self.dark)
+                    .clicked()
+                {
+                    self.page = super::Page::Split;
+                }
+            }
+        }
+        let running = matches!(snap.phase, Phase::Running | Phase::Starting);
+        if !running {
+            ui.add_space(SPACE_XS);
+            banner(
+                ui,
+                "引擎未运行，以上为启动后的预计走向",
+                Tone::Info,
+                self.dark,
+            );
+        }
     }
 
     /// 单条规则：展示态带状态回显与行操作；编辑态展开草稿表单。
@@ -719,6 +1083,60 @@ mod tests {
         assert!(e.to_rule(&cfg()).unwrap_err().contains("通配符"));
         e.host = "example.com".into();
         assert!(e.to_rule(&cfg()).is_ok());
+    }
+
+    #[test]
+    fn parse_lookup_input_uses_protocol_defaults_and_port_field() {
+        let q = parse_lookup_input("  WWW.Google.COM. ", "8443").unwrap();
+        assert_eq!(
+            q,
+            LookupQuery {
+                host: "www.google.com".into(),
+                port: 8443
+            }
+        );
+        let q = parse_lookup_input("http://Example.COM/path?q=1", "8443").unwrap();
+        assert_eq!(
+            q,
+            LookupQuery {
+                host: "example.com".into(),
+                port: 80
+            }
+        );
+        let q = parse_lookup_input("https://example.com/path#frag", "8443").unwrap();
+        assert_eq!(q.port, 443);
+        let q = parse_lookup_input("https://example.com:9443/path", "443").unwrap();
+        assert_eq!(q.port, 9443);
+        let q = parse_lookup_input("[2001:db8::1]", "443").unwrap();
+        assert_eq!(q.host, "2001:db8::1");
+        assert_eq!(q.port, 443);
+        let q = parse_lookup_input("https://[2001:db8::1]:8443/x", "443").unwrap();
+        assert_eq!(q.host, "2001:db8::1");
+        assert_eq!(q.port, 8443);
+    }
+
+    #[test]
+    fn parse_lookup_input_rejects_bad_input() {
+        assert!(parse_lookup_input("", "443").is_err());
+        assert!(parse_lookup_input("ftp://example.com", "443").is_err());
+        assert!(parse_lookup_input("https://", "443").is_err());
+        assert!(parse_lookup_input("example.com", "0").is_err());
+        assert!(parse_lookup_input("example.com", "99999").is_err());
+        assert!(parse_lookup_input("exa mple.com", "443").is_err());
+        assert!(parse_lookup_input("https://[::1", "443").is_err());
+    }
+
+    #[test]
+    fn lookup_source_labels_cover_backend_keys() {
+        assert_eq!(source_label(Some("manual")), "手动规则");
+        assert_eq!(source_label(Some("bypass")), "排除名单");
+        assert_eq!(source_label(Some("no_upstream")), "无上游");
+        assert_eq!(source_label(Some("gfwlist")), "gfwlist");
+        assert_eq!(source_label(Some("gfwlist_whitelist")), "gfwlist 例外");
+        assert_eq!(source_label(Some("geosite")), "GeoSite CN");
+        assert_eq!(source_label(Some("geoip")), "GeoIP CN");
+        assert_eq!(source_label(Some("geodata")), "GeoData");
+        assert_eq!(source_label(Some("default")), "默认线路");
     }
 
     #[test]
