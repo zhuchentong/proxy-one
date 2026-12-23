@@ -3641,7 +3641,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proxyone"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proxyone-client",
  "proxyone-core",
@@ -3651,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-client"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proxyone-core",
  "proxyone-ipc",
@@ -3662,7 +3662,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3690,7 +3690,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-daemon"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libc",
  "proxyone-core",
@@ -3703,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-gui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3721,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-ipc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libc",
  "proxyone-protocol",
@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-nmh"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proxyone-ipc",
  "proxyone-protocol",
@@ -3743,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-protocol"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proxyone-types",
  "serde",
@@ -3752,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proxyone-types",
  "rusqlite",
@@ -3761,7 +3761,7 @@ dependencies = [
 
 [[package]]
 name = "proxyone-types"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
