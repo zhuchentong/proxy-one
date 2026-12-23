@@ -163,6 +163,8 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
     }
     t.bypass_cidrs = kept_cidrs;
     t.drain_secs = t.drain_secs.clamp(0, 60);
+    // UDP 会话空闲超时：太短会让游戏/QUIC 的静默流被频繁重建，太长占用 NAT 表
+    t.udp_timeout = t.udp_timeout.clamp(3, 300);
 
     let s = &mut cfg.split_routing;
     s.update_interval_hours = s.update_interval_hours.clamp(1, 720);
@@ -529,6 +531,7 @@ mod tests {
         cfg.tun.fake_ip_pool = "not-a-cidr".into();
         cfg.tun.bypass_cidrs = vec!["10.0.0.0/8".into(), "bogus".into(), "10.0.0.0/8".into()];
         cfg.tun.drain_secs = 999;
+        cfg.tun.udp_timeout = 1;
         let warnings = sanitize(&mut cfg);
         assert_eq!(cfg.tun.tun_name, "proxyone");
         assert_eq!(cfg.tun.mtu, 576);
@@ -537,6 +540,7 @@ mod tests {
         assert_eq!(cfg.tun.fake_ip_pool, "198.18.0.0/15");
         assert_eq!(cfg.tun.bypass_cidrs, vec!["10.0.0.0/8"]);
         assert_eq!(cfg.tun.drain_secs, 60);
+        assert_eq!(cfg.tun.udp_timeout, 3, "UDP 空闲超时下限 3s");
         assert!(warnings.iter().any(|w| w.contains("设备名非法")));
         assert!(warnings.iter().any(|w| w.contains("fwmark")));
         assert!(warnings.iter().any(|w| w.contains("保留表")));

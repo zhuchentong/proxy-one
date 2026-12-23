@@ -7,11 +7,13 @@
 //! 数据面行为（spike 实证）：
 //! - `dns = Virtual`：fake-IP 合成应答（池默认 198.18.0.0/15，AAAA 返回
 //!   NODATA），真实解析发生在上游代理侧——域名语义完整进入引擎；
-//! - 非 DNS 的 UDP 会话会被引擎以 0x07 拒绝（UDP ASSOCIATE 未实现），迫使
-//!   QUIC 等回落 TCP；
+//! - 非 DNS 的 UDP 会话经引擎 SOCKS5 入口的 UDP ASSOCIATE 走
+//!   `engine::udp_relay`（`tun.udp_enabled = false` 时回归旧行为：以 0x07 拒绝，
+//!   迫使 QUIC 等回落 TCP）；
 //! - 日志经 `log` 门面桥进引擎日志环（全局单例桥，target 可随引擎重启换绑）。
 //!
-//! TUN 数据面仅 Linux；其余平台 `start` 返回 `Unsupported`。
+//! TUN 数据面支持 Linux 与 Windows（Windows 后端为 wintun；数据面接口两平台
+//! 一致——适配器名 + SOCKS5 入口 + fake-IP，路由/DNS/豁免由各平台模块管理）。
 
 /// 数据面启动规格。
 #[derive(Debug, Clone)]
@@ -24,10 +26,12 @@ pub struct TunEmbedSpec {
     pub ipv6_enabled: bool,
 }
 
-/// 进程是否具备创建 TUN 设备 / 打标出站所需能力（`cap_net_admin`）。
+/// 进程是否具备创建 TUN 设备 / 改路由所需能力。
 ///
-/// 实测法：创建 UDP socket 尝试 `SO_MARK` setsockopt——`EPERM` 即缺能力。
-/// 比 CapEff 位解析可靠（直接验证内核行为）。
+/// - Linux：实测法——创建 UDP socket 尝试 `SO_MARK` setsockopt——`EPERM` 即缺
+///   `cap_net_admin`。比 CapEff 位解析可靠（直接验证内核行为）。
+/// - Windows：等价能力是「管理员令牌」（wintun 建适配器与改路由都要求提升），
+///   经 `TokenElevation` 查询。
 pub fn has_cap_net_admin() -> bool {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -46,8 +50,43 @@ pub fn has_cap_net_admin() -> bool {
         libc::close(fd);
         rc == 0
     }
-    #[cfg(not(target_os = "linux"))]
-    false
+    #[cfg(target_os = "windows")]
+    {
+        is_elevated()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// 当前进程令牌是否已提升（管理员）。TUN 权限在 Windows 上没有 setcap 等价物，
+/// 判定与授予都归结为「是否以管理员运行」。
+#[cfg(target_os = "windows")]
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut ret = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
 }
 
 // ---------------- 日志桥（全局单例，target 可随引擎重启换绑） ----------------
@@ -57,10 +96,10 @@ type LogSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 static LOGGER_TARGET: std::sync::Mutex<Option<LogSink>> = std::sync::Mutex::new(None);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct BridgeLogger;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl log::Log for BridgeLogger {
     fn enabled(&self, meta: &log::Metadata) -> bool {
         meta.level() <= log::Level::Info
@@ -80,7 +119,7 @@ fn set_log_target(logger: std::sync::Arc<dyn Fn(&str) + Send + Sync>) {
     *LOGGER_TARGET.lock().unwrap() = Some(logger);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn ensure_log_bridge() {
     let _ = log::set_boxed_logger(Box::new(BridgeLogger));
     log::set_max_level(log::LevelFilter::Info);
@@ -88,13 +127,13 @@ fn ensure_log_bridge() {
 
 // ---------------- 生命周期 ----------------
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub struct TunEmbedHandle {
     token: tun2proxy::CancellationToken,
     join: Option<tokio::task::JoinHandle<std::io::Result<usize>>>,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub struct TunEmbedHandle;
 
 /// 启动 tun2proxy 数据面（spawn 到当前 runtime；调用方需持有返回的 handle
@@ -103,7 +142,7 @@ pub struct TunEmbedHandle;
 /// # Errors
 /// 代理地址解析失败；tun 设备创建失败（通常为缺 `cap_net_admin`，可用
 /// [`has_cap_net_admin`] 预检）。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub async fn start(
     spec: &TunEmbedSpec,
     logger: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
@@ -155,7 +194,7 @@ pub async fn start(
 
 /// 停止数据面：先给存量连接 `drain_secs` 排水窗口，再 cancel 并等待退出，
 /// 返回本次生命周期累计会话数。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub async fn stop(h: TunEmbedHandle, drain_secs: u64) -> std::io::Result<usize> {
     if drain_secs > 0 {
         tokio::time::sleep(std::time::Duration::from_secs(drain_secs)).await;
@@ -170,7 +209,7 @@ pub async fn stop(h: TunEmbedHandle, drain_secs: u64) -> std::io::Result<usize> 
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub async fn start(
     _spec: &TunEmbedSpec,
     _logger: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
@@ -181,7 +220,7 @@ pub async fn start(
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub async fn stop(_h: TunEmbedHandle, _drain_secs: u64) -> std::io::Result<usize> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

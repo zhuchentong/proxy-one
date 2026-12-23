@@ -1,34 +1,74 @@
-//! 直连出站的打标与内部解析：TUN 模式的防递归基础设施。
+//! 直连出站的旁路与内部解析：TUN 模式的防递归基础设施。
 //!
-//! TUN 激活时（[`set_egress_mark`] 设非零 mark）：
-//! - 所有直连出站 socket 打 `SO_MARK`，经 `fwmark` 规则查旁路表走原默认路由，
-//!   旁路 TUN（spike 实证：打标解析得真实 IP，未打标得 fake-IP）；
-//! - DNS 不走系统 getaddrinfo——其查询会被 TUN 内 virtual DNS 劫持为 fake-IP，
-//!   直连规则将拨向 fake-IP 造成递归；改用打标 socket 直接查询
-//!   `/etc/resolv.conf` 中的真实 nameserver。
+//! TUN 激活时：
+//! - Linux：所有直连出站 socket 打 `SO_MARK`，经 `fwmark` 规则查旁路表走原默认
+//!   路由，旁路 TUN（spike 实证：打标解析得真实 IP，未打标得 fake-IP）；
+//! - Windows：没有 fwmark/策略路由，等价手段是把直连出站 socket 绑定到物理出口
+//!   接口（`IP_UNICAST_IF`）；DNS 同样不走系统 getaddrinfo（会被 TUN 的
+//!   virtual DNS 劫持成 fake-IP），改为绑定接口直接 UDP 查询系统配置的 DNS。
+//!   Windows 没有 `/etc/resolv.conf`，nameserver 取自 `GetAdaptersAddresses`。
+//!   UDP 中继（[`udp_socket_bound`]）的直连出站同样走这套旁路：Linux 打 `SO_MARK`，
+//!   Windows 绑物理口（S1 实证：TUN 黑洞下绑定物理口的 UDP 仍能收到应答）。
 //!
-//! 平台：内核操作仅 Linux（TUN 数据面仅 Linux）。其他平台 mark 恒为 0，
-//! [`connect_out`] 直通 tokio 原始路径。loopback 流量不受影响：
+//! 平台：内核操作 Linux + Windows（TUN 数据面支持的平台）。其他平台 mark 恒为
+//! 0，[`connect_out`] 直通 tokio 原始路径。loopback 流量不受影响：Linux 的
 //! `local` 表（优先级 0）先于 fwmark 规则（5000）命中。
 
+use std::net::SocketAddr;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 static EGRESS_MARK: AtomicU32 = AtomicU32::new(0);
+/// Windows：直连出站绑定的物理出口接口 index（0 = 未激活）。
+#[cfg(target_os = "windows")]
+static EGRESS_IFACE: AtomicU32 = AtomicU32::new(0);
 
-/// 设置直连出站 `SO_MARK`；0 = 不打标（TUN 关闭）。
+/// Linux：设置直连出站 `SO_MARK`；0 = 不打标（TUN 关闭）。
+#[cfg(target_os = "linux")]
 pub fn set_egress_mark(mark: u32) {
     EGRESS_MARK.store(mark, Ordering::SeqCst);
 }
 
+/// Windows：设置直连出站绑定的物理出口接口 index；0 = 不绑定（TUN 关闭）。
+#[cfg(target_os = "windows")]
+pub fn set_egress_iface(ifindex: u32) {
+    EGRESS_IFACE.store(ifindex, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
 pub fn egress_mark() -> u32 {
     EGRESS_MARK.load(Ordering::SeqCst)
 }
 
-/// TUN 旁路模式是否激活（直连出站需打标 + 内部解析）。
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "windows")]
+pub fn egress_iface() -> u32 {
+    EGRESS_IFACE.load(Ordering::SeqCst)
+}
+
+/// TUN 旁路模式是否激活（直连出站需旁路 + 内部解析）。
 pub fn bypass_active() -> bool {
-    egress_mark() != 0
+    #[cfg(target_os = "linux")]
+    {
+        egress_mark() != 0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        egress_iface() != 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// TUN 关闭：清除全部旁路状态（Linux mark / Windows 接口绑定）。
+pub fn deactivate() {
+    #[cfg(target_os = "linux")]
+    set_egress_mark(0);
+    #[cfg(target_os = "windows")]
+    set_egress_iface(0);
+    let _ = &EGRESS_MARK;
 }
 
 /// TUN 期间该上游是否禁止转发/探测：本机回环上游尚无出站豁免时为真。
@@ -36,39 +76,166 @@ pub fn upstream_blocked(addr: &str) -> bool {
     bypass_active() && crate::platform::tun_exempt::is_unprotected(addr)
 }
 
-/// 不打标的 DNS A 记录查询（仅 Linux；TUN 自检用）。
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub async fn dns_lookup_plain(host: &str) -> std::io::Result<Vec<std::net::Ipv4Addr>> {
-    #[cfg(target_os = "linux")]
+/// 不打标/不绑定的 DNS A 记录查询（TUN 自检用）：数据报照常被路由，TUN 激活时
+/// 即被其 virtual DNS 接管为 fake-IP。
+pub async fn dns_lookup_plain(host: &str) -> std::io::Result<Vec<Ipv4Addr>> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         imp::lookup_plain(host).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = host;
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "TUN 仅支持 Linux",
+            "TUN 仅支持 Linux/Windows",
         ))
     }
 }
 
-/// 直连出站统一入口：按 mark 状态选择打标路径或原始路径。
+/// Windows：系统配置的 IPv4 DNS 服务器（上游豁免装 bypass 用）。
+#[cfg(target_os = "windows")]
+pub fn system_dns_v4() -> std::io::Result<Vec<Ipv4Addr>> {
+    imp::system_dns_servers()
+}
+
+/// 直连出站统一入口：按旁路状态选择旁路路径或原始路径。
 ///
 /// `addr` 形如 `host:port`（host 可为域名或 IP 字面量）。
-pub async fn connect_out(
-    addr: &str,
-    // 打标路径仅 Linux；其余平台 `timeout` 无人读取
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] timeout: Duration,
-) -> std::io::Result<tokio::net::TcpStream> {
-    #[cfg(target_os = "linux")]
-    {
-        if bypass_active() {
-            return imp::connect_out_marked(addr, timeout).await;
-        }
+pub async fn connect_out(addr: &str, timeout: Duration) -> std::io::Result<tokio::net::TcpStream> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if bypass_active() {
+        return imp::connect_out_marked(addr, timeout).await;
     }
     tokio::net::TcpStream::connect(addr).await
 }
+
+/// 直连 UDP 出站 socket（未连接、非阻塞、绑定 0.0.0.0:随机口）：
+/// 旁路激活时按平台打标 / 绑物理口，否则为普通 socket。
+///
+/// `dst` 是将要发送的目的地址，仅用于回环判定——Windows 绑定物理口会破坏
+/// 到回环上游的中继，回环目的跳过绑定（与 TCP 路径一致）。返回 std socket，
+/// 调用方须在 runtime 内转 `tokio::net::UdpSocket::from_std`。本期数据面仅 IPv4。
+pub fn udp_socket_bound(dst: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if bypass_active() {
+        return imp::udp_socket_bound(dst);
+    }
+    let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    s.set_nonblocking(true)?;
+    Ok(s)
+}
+
+/// 直连出站的解析入口（UDP 中继用）：旁路激活时走内部解析（打标 / 绑口直查
+/// 系统 DNS，仅 IPv4），否则 tokio 系统解析。结果 IPv4 优先——本期数据面仅 v4，
+/// 域名同时有 A/AAAA 时若 v6 排前会直接失败。
+pub async fn resolve_out(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if bypass_active() {
+        return imp::resolve_marked(host, port).await;
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await?
+        .filter(|a| a.is_ipv4())
+        .collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{host} 无 IPv4 地址"),
+        ));
+    }
+    Ok(addrs)
+}
+
+// ---------------- DNS 报文纯逻辑（跨平台共享） ----------------
+
+/// 单次 DNS 查询超时（外层 dial 超时兜底整体时长）。
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_PORT: u16 = 53;
+
+/// 构造 DNS A 查询报文（RD=1）。
+fn build_query_a(name: &str) -> std::io::Result<Vec<u8>> {
+    let mut q = Vec::with_capacity(64);
+    q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        let label = label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        if label.len() > 63 || q.len() + 1 + label.len() > 500 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "域名标签非法",
+            ));
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&[0, 1, 0, 1]); // type=A class=IN
+    Ok(q)
+}
+
+/// 跳过 DNS 报文中的域名字段（处理压缩指针）。
+fn skip_name(b: &[u8], mut i: usize) -> usize {
+    loop {
+        if i >= b.len() {
+            return i;
+        }
+        let l = b[i];
+        if l & 0xC0 == 0xC0 {
+            return i + 2;
+        }
+        if l == 0 {
+            return i + 1;
+        }
+        i += 1 + l as usize;
+    }
+}
+
+/// 从 DNS 应答提取全部 A 记录。
+fn parse_a_answers(buf: &[u8]) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if buf.len() < 12 {
+        return out;
+    }
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut i = skip_name(buf, 12);
+    i += 4; // qtype + qclass
+    for _ in 0..ancount {
+        i = skip_name(buf, i);
+        if i + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[i], buf[i + 1]]);
+        let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
+        let rd = i + 10;
+        if rtype == 1 && rdlen == 4 && rd + 4 <= buf.len() {
+            out.push(Ipv4Addr::new(
+                buf[rd],
+                buf[rd + 1],
+                buf[rd + 2],
+                buf[rd + 3],
+            ));
+        }
+        i = rd + rdlen;
+    }
+    out
+}
+
+/// 拆分 `host:port`（P1 仅 IPv4 语义；v6 字面量带括号时剥离括号）。
+pub(crate) fn split_host_port(addr: &str) -> std::io::Result<(&str, u16)> {
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("地址缺少端口: {addr}")))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("端口非法: {addr}")))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Ok((host, port))
+}
+
+// ---------------- Linux 实现 ----------------
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -76,12 +243,9 @@ mod imp {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::time::Duration;
 
-    use super::egress_mark;
+    use super::{build_query_a, egress_mark, parse_a_answers, DNS_PORT, DNS_TIMEOUT};
 
     const SO_MARK: libc::c_int = libc::SO_MARK;
-    const DNS_PORT: u16 = 53;
-    /// 单次 DNS 查询超时（外层 dial 超时兜底整体时长）。
-    const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 
     fn set_mark(fd: i32, mark: u32) -> std::io::Result<()> {
         let rc = unsafe {
@@ -97,6 +261,41 @@ mod imp {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// 旁路 UDP socket：`SO_MARK` 后绑定随机口。Linux 的 `local` 表（优先级 0）
+    /// 先于 fwmark 规则命中，回环目的不受影响，无需像 Windows 那样跳过打标。
+    pub(super) fn udp_socket_bound(_dst: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if let Err(e) = set_mark(fd, egress_mark()) {
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        let any = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr { s_addr: 0 },
+            sin_zero: [0; 8],
+        };
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                &any as *const libc::sockaddr_in as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        // fd 所有权移交 UdpSocket，此后任何路径退出都会 close
+        let sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+        sock.set_nonblocking(true)?;
+        Ok(sock)
     }
 
     /// 已有 socket 上的阻塞 connect。std 的 `TcpStream::connect_timeout` 是关联
@@ -204,74 +403,28 @@ mod imp {
         nameservers_from("/etc/resolv.conf")
     }
 
-    /// 构造 DNS A 查询报文（RD=1）。
-    fn build_query_a(name: &str) -> std::io::Result<Vec<u8>> {
-        let mut q = Vec::with_capacity(64);
-        q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-        for label in name.split('.') {
-            let label = label.trim();
-            if label.is_empty() {
-                continue;
+    /// 依次向 `servers` 查询 A 记录，取第一个非空结果。
+    async fn lookup_a(
+        servers: &[Ipv4Addr],
+        host: &str,
+        bypass: bool,
+    ) -> std::io::Result<Vec<Ipv4Addr>> {
+        let mut last: Option<std::io::Error> = None;
+        for server in servers {
+            match dns_query_a(*server, host, bypass).await {
+                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+                Ok(_) => {
+                    last = Some(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("{host} 无 A 记录"),
+                    ));
+                }
+                Err(e) => last = Some(e),
             }
-            if label.len() > 63 || q.len() + 1 + label.len() > 500 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "域名标签非法",
-                ));
-            }
-            q.push(label.len() as u8);
-            q.extend_from_slice(label.as_bytes());
         }
-        q.push(0);
-        q.extend_from_slice(&[0, 1, 0, 1]); // type=A class=IN
-        Ok(q)
-    }
-
-    /// 跳过 DNS 报文中的域名字段（处理压缩指针）。
-    fn skip_name(b: &[u8], mut i: usize) -> usize {
-        loop {
-            if i >= b.len() {
-                return i;
-            }
-            let l = b[i];
-            if l & 0xC0 == 0xC0 {
-                return i + 2;
-            }
-            if l == 0 {
-                return i + 1;
-            }
-            i += 1 + l as usize;
-        }
-    }
-
-    /// 从 DNS 应答提取全部 A 记录。
-    fn parse_a_answers(buf: &[u8]) -> Vec<Ipv4Addr> {
-        let mut out = Vec::new();
-        if buf.len() < 12 {
-            return out;
-        }
-        let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
-        let mut i = skip_name(buf, 12);
-        i += 4; // qtype + qclass
-        for _ in 0..ancount {
-            i = skip_name(buf, i);
-            if i + 10 > buf.len() {
-                break;
-            }
-            let rtype = u16::from_be_bytes([buf[i], buf[i + 1]]);
-            let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
-            let rd = i + 10;
-            if rtype == 1 && rdlen == 4 && rd + 4 <= buf.len() {
-                out.push(Ipv4Addr::new(
-                    buf[rd],
-                    buf[rd + 1],
-                    buf[rd + 2],
-                    buf[rd + 3],
-                ));
-            }
-            i = rd + rdlen;
-        }
-        out
+        Err(last.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "无可用 nameserver")
+        }))
     }
 
     /// UDP 查询单个 server 的 A 记录；`mark` 为 `Some` 时 socket 打 `SO_MARK`（旁路
@@ -313,33 +466,12 @@ mod imp {
         Ok(parse_a_answers(&buf))
     }
 
-    /// 依次向 `/etc/resolv.conf` 里的 nameserver 查询 A 记录，取第一个非空结果。
-    async fn lookup_a(host: &str, mark: Option<u32>) -> std::io::Result<Vec<Ipv4Addr>> {
-        let servers = nameservers()?;
-        let mut last: Option<std::io::Error> = None;
-        for server in servers {
-            match dns_query_a(server, host, mark).await {
-                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
-                Ok(_) => {
-                    last = Some(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("{host} 无 A 记录"),
-                    ));
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "无可用 nameserver")
-        }))
-    }
-
     pub(super) async fn resolve_marked(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
         // IP 字面量直接返回（LAN 直连、CF 候选 IP 均走此分支，不经 DNS）
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
-        let addrs = lookup_a(host, Some(egress_mark())).await?;
+        let addrs = lookup_a(&nameservers()?, host, true).await?;
         Ok(addrs
             .into_iter()
             .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
@@ -352,7 +484,7 @@ mod imp {
         if let Ok(IpAddr::V4(ip)) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        lookup_a(host, None).await
+        lookup_a(&nameservers()?, host, false).await
     }
 
     pub(super) async fn connect_out_marked(
@@ -373,61 +505,9 @@ mod imp {
         }))
     }
 
-    /// 拆分 `host:port`（P1 仅 IPv4 语义；v6 字面量带括号时剥离括号）。
-    fn split_host_port(addr: &str) -> std::io::Result<(&str, u16)> {
-        let (host, port) = addr.rsplit_once(':').ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("地址缺少端口: {addr}"),
-            )
-        })?;
-        let port: u16 = port.parse().map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("端口非法: {addr}"),
-            )
-        })?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        Ok((host, port))
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn build_query_a_encodes_labels_and_type() {
-            let q = build_query_a("www.baidu.com").unwrap();
-            assert_eq!(&q[..2], &[0x12, 0x34]); // id
-            assert_eq!(q[2] & 0x01, 1); // RD
-            assert_eq!(&q[4..6], &[0, 1]); // qdcount=1
-            let name = &q[12..q.len() - 4];
-            assert_eq!(name.first(), Some(&3u8));
-            assert_eq!(&name[1..4], b"www");
-            assert_eq!(&q[q.len() - 4..], &[0, 1, 0, 1]); // A IN
-        }
-
-        #[test]
-        fn build_query_a_rejects_long_label() {
-            let long = "a".repeat(64);
-            assert!(build_query_a(&long).is_err());
-        }
-
-        #[test]
-        fn parse_a_answers_reads_records() {
-            // header + question(根域名 + qtype/qclass) + answer(压缩指针 + A 记录)
-            let mut b = vec![0u8; 12];
-            b[6..8].copy_from_slice(&1u16.to_be_bytes()); // ancount=1
-            b.extend_from_slice(&[0x00]); // question name: 根
-            b.extend_from_slice(&[0, 1, 0, 1]); // qtype=A qclass=IN
-            b.extend_from_slice(&[0xC0, 0x0C]); // answer name: 压缩指针
-            b.extend_from_slice(&[0, 1, 0, 1]); // type A IN
-            b.extend_from_slice(&0u32.to_be_bytes()); // ttl
-            b.extend_from_slice(&4u16.to_be_bytes()); // rdlen
-            b.extend_from_slice(&[1, 2, 3, 4]); // A = 1.2.3.4
-            let out = parse_a_answers(&b);
-            assert_eq!(out, vec![Ipv4Addr::new(1, 2, 3, 4)]);
-        }
 
         #[test]
         fn nameservers_parses_resolv_conf_format() {
@@ -458,18 +538,6 @@ mod imp {
             assert!(nameservers_from(p.to_str().unwrap()).is_err());
         }
 
-        #[test]
-        fn split_host_port_handles_v4_and_v6_literal() {
-            assert_eq!(
-                split_host_port("example.com:443").unwrap(),
-                ("example.com", 443)
-            );
-            assert_eq!(split_host_port("1.2.3.4:80").unwrap(), ("1.2.3.4", 80));
-            assert_eq!(split_host_port("[::1]:8443").unwrap(), ("::1", 8443));
-            assert!(split_host_port("no-port").is_err());
-            assert!(split_host_port("h:bad").is_err());
-        }
-
         #[tokio::test]
         async fn resolve_marked_passthrough_ip_literal() {
             // IP 字面量不触发网络解析
@@ -483,5 +551,412 @@ mod imp {
             let r = tokio::net::TcpStream::connect("127.0.0.1:1").await;
             assert!(r.is_err()); // 仅验证路径可用（连接被拒也是"走通了路径"）
         }
+
+        #[test]
+        fn udp_socket_unmarked_binds_random_port() {
+            // mark=0：普通 socket 路径，应得到已绑定的非阻塞 UDP socket
+            let s = super::udp_socket_bound(SocketAddr::from(([127, 0, 0, 1], 53))).unwrap();
+            assert_ne!(s.local_addr().unwrap().port(), 0);
+        }
     }
+}
+
+// ---------------- Windows 实现 ----------------
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::os::windows::io::FromRawSocket;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Networking::WinSock::{
+        closesocket, connect, socket, WSAGetLastError, WSAStartup, WSADATA, AF_INET, IN_ADDR,
+        IN_ADDR_0, IPPROTO_IP, SOCKADDR, SOCKADDR_IN, SOCKADDR_INET, SOCK_DGRAM, SOCK_STREAM,
+        SOCKET, SOCKET_ERROR,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+        GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+
+    use super::{build_query_a, egress_iface, parse_a_answers, split_host_port, DNS_PORT, DNS_TIMEOUT};
+
+    /// 绑定物理出口：`IP_UNICAST_IF`（ifindex 需要 network byte order）。
+    const IP_UNICAST_IF: i32 = 31;
+
+    fn last_err() -> std::io::Error {
+        std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+    }
+
+    /// 进程内恰好一次的 WinSock 初始化返回码（0 = 成功；成功后常驻，不配对
+    /// WSACleanup：与进程生命周期一致）。
+    static WSA_STARTUP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+    /// WinSock 初始化（进程内一次）：裸 `socket()` 不经 std 的惰性 init，
+    /// 进程内若尚无任何 std/tokio 网络调用会得到 10093。
+    fn ensure_wsa_startup() -> std::io::Result<()> {
+        let rc = *WSA_STARTUP.get_or_init(|| {
+            let mut data: WSADATA = unsafe { std::mem::zeroed() };
+            unsafe { WSAStartup(0x0202, &mut data) }
+        });
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+        Ok(())
+    }
+
+    /// 新建 IPv4 socket；`bind_iface=true` 时绑定物理出口（IP_UNICAST_IF）。
+    /// 回环目的地址跳过绑定：loopback 流量不过 TUN，强制绑定反而会破坏
+    /// 到回环上游的连接。
+    fn new_bound_socket(kind: i32, bind_iface: bool, dst_loopback: bool) -> std::io::Result<SOCKET> {
+        ensure_wsa_startup()?;
+        let s = unsafe { socket(AF_INET as i32, kind, 0) };
+        if s == SOCKET_ERROR as usize || s == 0 {
+            return Err(last_err());
+        }
+        let ifindex = egress_iface();
+        if bind_iface && ifindex != 0 && !dst_loopback {
+            let v = ifindex.to_be();
+            let rc = unsafe {
+                windows_sys::Win32::Networking::WinSock::setsockopt(
+                    s,
+                    IPPROTO_IP,
+                    IP_UNICAST_IF,
+                    &v as *const _ as *const _,
+                    4,
+                )
+            };
+            if rc == SOCKET_ERROR {
+                let e = last_err();
+                unsafe { closesocket(s) };
+                return Err(e);
+            }
+        }
+        Ok(s)
+    }
+
+    /// 构造阻塞 connect 的 SOCKADDR_IN。
+    fn sockaddr_v4(addr: SocketAddr) -> std::io::Result<SOCKADDR_IN> {
+        let SocketAddr::V4(a) = addr else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "TUN 旁路连接 P1 仅支持 IPv4",
+            ));
+        };
+        let o = a.ip().octets();
+        Ok(SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: a.port().to_be(),
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_un_b: windows_sys::Win32::Networking::WinSock::IN_ADDR_0_0 {
+                        s_b1: o[0],
+                        s_b2: o[1],
+                        s_b3: o[2],
+                        s_b4: o[3],
+                    },
+                },
+            },
+            sin_zero: [0; 8],
+        })
+    }
+
+    /// 旁路 TCP 连接：绑定物理出口 + 阻塞 connect（spawn_blocking 避免占死
+    /// worker；阻塞无超时，由外层 dial 超时兜底），成功后转 tokio。
+    pub(super) async fn connect_marked(
+        addr: SocketAddr,
+        _timeout: Duration,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        let sa = sockaddr_v4(addr)?;
+        let loopback = addr.ip().is_loopback();
+        let std_stream =
+            tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
+                let s = new_bound_socket(SOCK_STREAM, true, loopback)?;
+            let rc = unsafe {
+                connect(
+                    s,
+                    &sa as *const SOCKADDR_IN as *const SOCKADDR,
+                    std::mem::size_of::<SOCKADDR_IN>() as i32,
+                )
+            };
+            if rc == SOCKET_ERROR {
+                let e = last_err();
+                unsafe { closesocket(s) };
+                return Err(e);
+            }
+            let stream = unsafe { std::net::TcpStream::from_raw_socket(s as u64) };
+            Ok(stream)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))??;
+        std_stream.set_nonblocking(true)?;
+        tokio::net::TcpStream::from_std(std_stream)
+    }
+
+    /// 旁路 UDP socket：绑定物理出口（回环目的跳过）后绑定随机口并设非阻塞。
+    pub(super) fn udp_socket_bound(dst: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+        let s = new_bound_socket(SOCK_DGRAM, true, dst.ip().is_loopback())?;
+        // 绑定随机口：失败路径手动 closesocket（尚未移交所有权）
+        let any = sockaddr_v4(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
+        let rc = unsafe {
+            windows_sys::Win32::Networking::WinSock::bind(
+                s,
+                &any as *const SOCKADDR_IN as *const SOCKADDR,
+                std::mem::size_of::<SOCKADDR_IN>() as i32,
+            )
+        };
+        if rc == SOCKET_ERROR {
+            let e = last_err();
+            unsafe { closesocket(s) };
+            return Err(e);
+        }
+        let sock = unsafe { std::net::UdpSocket::from_raw_socket(s as u64) };
+        sock.set_nonblocking(true)?;
+        Ok(sock)
+    }
+
+    /// 系统配置的 DNS 服务器（GetAdaptersAddresses 的 IPv4 DNS 列表，去重最多 3 个）。
+    pub(super) fn system_dns_servers() -> std::io::Result<Vec<Ipv4Addr>> {
+        unsafe {
+            let mut size: u32 = 16 * 1024;
+            let mut out: Vec<Ipv4Addr> = Vec::new();
+            loop {
+                let mut buf = vec![0u8; size as usize];
+                let head = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+                let rc = GetAdaptersAddresses(
+                    AF_INET as u32,
+                    GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                    std::ptr::null(),
+                    head,
+                    &mut size,
+                );
+                if rc == 111 {
+                    // ERROR_BUFFER_OVERFLOW：按要求的 size 重试
+                    continue;
+                }
+                if rc != 0 {
+                    return Err(std::io::Error::from_raw_os_error(rc as i32));
+                }
+                let mut cur = head;
+                while !cur.is_null() && out.len() < 3 {
+                    let a = &*cur;
+                    let mut dns = a.FirstDnsServerAddress;
+                    while !dns.is_null() && out.len() < 3 {
+                        let sa = (*dns).Address.lpSockaddr as *const SOCKADDR_INET;
+                        if !sa.is_null() && (*sa).si_family == AF_INET {
+                            let b = &(*sa).Ipv4.sin_addr.S_un.S_un_b;
+                            let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                            if !out.contains(&ip) {
+                                out.push(ip);
+                            }
+                        }
+                        dns = (*dns).Next;
+                    }
+                    cur = a.Next;
+                }
+                return Ok(out);
+            }
+        }
+    }
+
+    /// 依次向 `servers` 查询 A 记录，取第一个非空结果。
+    async fn lookup_a(
+        servers: &[Ipv4Addr],
+        host: &str,
+        bypass: bool,
+    ) -> std::io::Result<Vec<Ipv4Addr>> {
+        let mut last: Option<std::io::Error> = None;
+        for server in servers {
+            match dns_query_a(*server, host, bypass).await {
+                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+                Ok(_) => {
+                    last = Some(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("{host} 无 A 记录"),
+                    ));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "无可用 nameserver")
+        }))
+    }
+
+    /// UDP 查询单个 server 的 A 记录；`bypass=true` 时绑定物理出口（旁路 TUN），
+    /// `false` 时不绑定（查询会经过 TUN，自检用）。
+    async fn dns_query_a(
+        server: Ipv4Addr,
+        name: &str,
+        bypass: bool,
+    ) -> std::io::Result<Vec<Ipv4Addr>> {
+        let query = build_query_a(name)?;
+        let dst = sockaddr_v4(SocketAddr::from((server, DNS_PORT)))?;
+        let loopback = server.is_loopback();
+        let udp_job = move || -> std::io::Result<std::net::UdpSocket> {
+            let s = new_bound_socket(SOCK_DGRAM, bypass, loopback)?;
+            let rc = unsafe {
+                windows_sys::Win32::Networking::WinSock::sendto(
+                    s,
+                    query.as_ptr(),
+                    query.len() as i32,
+                    0,
+                    &dst as *const SOCKADDR_IN as *const SOCKADDR,
+                    std::mem::size_of::<SOCKADDR_IN>() as i32,
+                )
+            };
+            if rc == SOCKET_ERROR {
+                let e = last_err();
+                unsafe { closesocket(s) };
+                return Err(e);
+            }
+            let udp = unsafe { std::net::UdpSocket::from_raw_socket(s as u64) };
+            Ok(udp)
+        };
+        let udp = tokio::task::spawn_blocking(udp_job)
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
+        let mut buf = vec![0u8; 512];
+        let recv = tokio::task::spawn_blocking(move || {
+            udp.set_read_timeout(Some(DNS_TIMEOUT))?;
+            udp.recv_from(&mut buf).map(|(n, _)| n).map(|_| buf)
+        });
+        let buf = match recv.await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(std::io::Error::other(e.to_string())),
+        };
+        Ok(parse_a_answers(&buf))
+    }
+
+    pub(super) async fn resolve_marked(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        // IP 字面量直接返回（LAN 直连、CF 候选 IP 均走此分支，不经 DNS）
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let servers = system_dns_servers()?;
+        let addrs = lookup_a(&servers, host, true).await?;
+        Ok(addrs
+            .into_iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+            .collect())
+    }
+
+    /// 不绑定的 DNS 查询：数据报照常被路由，TUN 激活时即被其 virtual DNS 接管。
+    /// IPv4 字面量原样返回。
+    pub(super) async fn lookup_plain(host: &str) -> std::io::Result<Vec<Ipv4Addr>> {
+        if let Ok(IpAddr::V4(ip)) = host.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        let servers = system_dns_servers()?;
+        lookup_a(&servers, host, false).await
+    }
+
+    pub(super) async fn connect_out_marked(
+        addr: &str,
+        timeout: Duration,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        let (host, port) = split_host_port(addr)?;
+        let addrs = resolve_marked(host, port).await?;
+        let mut last: Option<std::io::Error> = None;
+        for sa in addrs {
+            match connect_marked(sa, timeout).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} 无可用地址", host))
+        }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn resolve_marked_passthrough_ip_literal() {
+            // IP 字面量不触发网络解析
+            let out = resolve_marked("192.168.10.1", 443).await.unwrap();
+            assert_eq!(out, vec![SocketAddr::from(([192, 168, 10, 1], 443))]);
+        }
+
+        #[test]
+        fn system_dns_returns_servers() {
+            // 本机必有 DNS 配置；只验证能读到且都是合法 IPv4
+            let dns = system_dns_servers().expect("enum dns");
+            assert!(!dns.is_empty(), "本机应有 IPv4 DNS 配置");
+        }
+
+        /// 连接被拒也是「走通了路径」：旁路 socket 构造 + connect 调用链可用。
+        #[tokio::test]
+        async fn connect_marked_rejected_is_path_ok() {
+            let r = connect_marked(
+                SocketAddr::from(([192, 0, 2, 1], 1)),
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+            assert!(r.is_err());
+        }
+
+        /// 与 connect_marked 同理依赖 runtime 已初始化 WinSock（裸 socket() 不经 std 的惰性 init）。
+        #[tokio::test]
+        async fn udp_socket_bound_binds_random_port() {
+            // iface=0 时 new_bound_socket 不绑物理口，但 socket 构造链路可用
+            let s = super::udp_socket_bound(SocketAddr::from(([127, 0, 0, 1], 53))).unwrap();
+            assert_ne!(s.local_addr().unwrap().port(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_query_a_encodes_labels_and_type() {
+        let q = build_query_a("www.baidu.com").unwrap();
+        assert_eq!(&q[..2], &[0x12, 0x34]); // id
+        assert_eq!(q[2] & 0x01, 1); // RD
+        assert_eq!(&q[4..6], &[0, 1]); // qdcount=1
+        let name = &q[12..q.len() - 4];
+        assert_eq!(name.first(), Some(&3u8));
+        assert_eq!(&name[1..4], b"www");
+        assert_eq!(&q[q.len() - 4..], &[0, 1, 0, 1]); // A IN
+    }
+
+    #[test]
+    fn build_query_a_rejects_long_label() {
+        let long = "a".repeat(64);
+        assert!(build_query_a(&long).is_err());
+    }
+
+    #[test]
+    fn parse_a_answers_reads_records() {
+        // header + question(根域名 + qtype/qclass) + answer(压缩指针 + A 记录)
+        let mut b = vec![0u8; 12];
+        b[6..8].copy_from_slice(&1u16.to_be_bytes()); // ancount=1
+        b.extend_from_slice(&[0x00]); // question name: 根
+        b.extend_from_slice(&[0, 1, 0, 1]); // qtype=A qclass=IN
+        b.extend_from_slice(&[0xC0, 0x0C]); // answer name: 压缩指针
+        b.extend_from_slice(&[0, 1, 0, 1]); // type A IN
+        b.extend_from_slice(&0u32.to_be_bytes()); // ttl
+        b.extend_from_slice(&4u16.to_be_bytes()); // rdlen
+        b.extend_from_slice(&[1, 2, 3, 4]); // A = 1.2.3.4
+        let out = parse_a_answers(&b);
+        assert_eq!(out, vec![Ipv4Addr::new(1, 2, 3, 4)]);
+    }
+
+    #[test]
+    fn split_host_port_handles_v4_and_v6_literal() {
+        assert_eq!(
+            split_host_port("example.com:443").unwrap(),
+            ("example.com", 443)
+        );
+        assert_eq!(split_host_port("1.2.3.4:80").unwrap(), ("1.2.3.4", 80));
+        assert_eq!(split_host_port("[::1]:8443").unwrap(), ("::1", 8443));
+        assert!(split_host_port("no-port").is_err());
+        assert!(split_host_port("h:bad").is_err());
+    }
+
 }

@@ -4,13 +4,14 @@
 //! 其余 → HTTP），[`http`]/[`socks5`] 解析出目标地址后交给 [`router`]，
 //! 由 [`upstream`] 按配置拨号建立隧道；[`health`] 周期性经每个上游探测，
 //! 驱动 UP/DOWN 状态的滞后切换。
+//! SOCKS5 的 UDP ASSOCIATE 交给 [`udp_relay`]（TUN 数据面的 UDP 转发）。
 //!
 //! 与 GUI 的交互：[`state::StateStore`] 持有全部可观察状态（快照 + 日志），
 //! [`handle::EngineHandle`] 负责后台线程与 runtime 的启停控制。
 
 mod b64;
 mod cf;
-mod egress;
+pub mod egress;
 mod filelog;
 mod handle;
 mod health;
@@ -27,6 +28,7 @@ mod stream;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod tun_gate;
 mod tun_watch;
+mod udp_relay;
 mod upstream;
 mod url;
 

@@ -510,6 +510,13 @@ pub struct TunConfig {
     /// IPv6 数据面（拆分 v6 默认路由 + AAAA 应答）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub ipv6_enabled: bool,
+    /// TUN 内 UDP 转发（引擎 SOCKS5 入口接受 UDP ASSOCIATE：直连绑物理口 /
+    /// socks5 上游级联；关闭则拒绝 0x03，QUIC 等回落 TCP）。
+    #[serde(default = "d_true", skip_serializing_if = "is_true")]
+    pub udp_enabled: bool,
+    /// UDP 会话空闲超时（秒）：无双向报文即回收 NAT 表项与出站 socket。
+    #[serde(default = "d_tun_udp_timeout", skip_serializing_if = "is_default_udp_timeout")]
+    pub udp_timeout: u64,
     /// 本地进程旁路标记：出站 socket 打此 mark 后经 `route_table` 走原默认路由。
     #[serde(default = "d_tun_fwmark")]
     pub fwmark: u32,
@@ -533,6 +540,8 @@ impl Default for TunConfig {
             mtu: d_tun_mtu(),
             fake_ip_pool: d_tun_pool(),
             ipv6_enabled: false,
+            udp_enabled: d_true(),
+            udp_timeout: d_tun_udp_timeout(),
             fwmark: d_tun_fwmark(),
             route_table: d_tun_table(),
             bypass_cidrs: Vec::new(),
@@ -551,6 +560,14 @@ fn d_tun_mtu() -> u16 {
 
 fn d_tun_pool() -> String {
     "198.18.0.0/15".into()
+}
+
+fn d_tun_udp_timeout() -> u64 {
+    10
+}
+
+fn is_default_udp_timeout(v: &u64) -> bool {
+    *v == d_tun_udp_timeout()
 }
 
 fn d_tun_fwmark() -> u32 {
@@ -809,6 +826,28 @@ mod tests {
         assert!(!parsed.tun.enabled);
         assert_eq!(parsed.tun.tun_name, "proxyone");
         assert_eq!(parsed.general.listen, "127.0.0.1:9000");
+    }
+
+    #[test]
+    fn tun_udp_defaults_on_and_overrides_roundtrip() {
+        // 旧配置没有 UDP 字段：默认开启、10s 空闲超时
+        let parsed: Config = toml::from_str("[tun]\nenabled = true\n").unwrap();
+        assert!(parsed.tun.udp_enabled, "UDP 默认开启");
+        assert_eq!(parsed.tun.udp_timeout, 10);
+        // 默认值不落盘（老配置读回再写出不应多出字段）
+        let text = toml::to_string_pretty(&parsed).unwrap();
+        assert!(!text.contains("udp_enabled"));
+        assert!(!text.contains("udp_timeout"));
+
+        let parsed: Config =
+            toml::from_str("[tun]\nudp_enabled = false\nudp_timeout = 30\n").unwrap();
+        assert!(!parsed.tun.udp_enabled);
+        assert_eq!(parsed.tun.udp_timeout, 30);
+        let round = toml::to_string_pretty(&parsed).unwrap();
+        assert!(round.contains("udp_enabled = false"));
+        assert!(round.contains("udp_timeout = 30"));
+        let back: Config = toml::from_str(&round).unwrap();
+        assert_eq!(back, parsed);
     }
 
     #[test]

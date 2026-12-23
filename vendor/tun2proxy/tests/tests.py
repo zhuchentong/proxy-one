@@ -1,0 +1,226 @@
+"""Integration tests for tun2proxy.
+
+These tests are meant to run inside the `tests` container of tests/compose.yaml, which provides
+SOCKS4, SOCKS5 and HTTP proxies, a DNS server and a web server that is only reachable through
+the proxies. Each test starts tun2proxy with `--setup`, which reconfigures the container's
+routes and DNS, and fetches a page from the web server.
+"""
+import glob
+import itertools
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import call, patch
+
+import requests
+
+EXPECTED_BODY = 'tun2proxy-test-ok'
+WEB_PORT = 8080
+
+# Host names served by the DNS server of the compose setup, by IP version.
+HOSTS = {
+    None: 'web.test',  # IPv4 and IPv6
+    4: 'web4.test',  # IPv4 only
+    6: 'web6.test',  # IPv6 only
+}
+
+PROXY_VARS = ['SOCKS4_PROXY', 'SOCKS5_PROXY', 'HTTP_PROXY_URL']
+DNS_OPTIONS = ['virtual', 'over-tcp']
+
+
+def get_tool_path():
+    default = glob.glob(os.path.join(os.path.dirname(__file__), '..', 'target', '*', 'tun2proxy-bin'))
+    default = default[0] if len(default) > 0 else 'tun2proxy-bin'
+    return os.environ.get('TOOL_PATH', default)
+
+
+def ipv6_enabled():
+    return bool(int(os.environ.get('IPV6', 1)))
+
+
+def test_cases():
+    ip_options = [None, 4]
+    if ipv6_enabled():
+        ip_options.append(6)
+    for ip_version, dns, proxy_var in itertools.product(ip_options, DNS_OPTIONS, PROXY_VARS):
+        # SOCKS4 cannot carry IPv6 destination addresses. With virtual DNS, the host name is
+        # passed to the proxy (SOCKS4a) instead, so only the over-tcp case is impossible.
+        if proxy_var == 'SOCKS4_PROXY' and ip_version == 6 and dns == 'over-tcp':
+            continue
+        yield ip_version, dns, proxy_var
+
+
+def fetch(ip_version, timeout=10.0):
+    """Fetch the test page, retrying until tun2proxy is ready or the timeout expires."""
+    session = requests.Session()
+    # Ignore proxy settings from the environment: the request must go through the TUN device.
+    session.trust_env = False
+    url = 'http://%s:%d/' % (HOSTS[ip_version], WEB_PORT)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            response = session.get(url, timeout=5)
+            response.raise_for_status()
+            return response.text.strip()
+        except requests.RequestException:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
+def stop(proc):
+    if proc.poll() is not None:
+        return
+    # SIGINT lets tun2proxy restore the routes and DNS configuration before exiting.
+    proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+class Tun2ProxyTest(unittest.TestCase):
+    @staticmethod
+    def _test(ip_version, dns, proxy_var):
+        additional = ['-6'] if ip_version == 6 else []
+        p = subprocess.Popen(
+            [get_tool_path(), '--proxy', os.environ[proxy_var], '--setup', '-v', 'trace', '--dns', dns,
+             '--dns-addr', os.environ['DNS_SERVER'], *additional])
+        try:
+            time.sleep(1)
+            assert p.poll() is None, 'tun2proxy exited with code %s' % p.returncode
+            assert fetch(ip_version) == EXPECTED_BODY
+        finally:
+            stop(p)
+
+    def test_unshare_setup(self):
+        """`--unshare --setup` must not fail with a routing loop error (#285).
+
+        The fetch runs as the admin command inside the namespace created by `--unshare`, which
+        has no route to anything but the TUN device. Proxy connections use sockets created in
+        the original namespace.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            result = os.path.join(tmp, 'result')
+            fetch_script = (
+                'import sys, urllib.request\n'
+                'body = urllib.request.urlopen("http://%s:%d/", timeout=10).read().decode().strip()\n'
+                'open(sys.argv[1] + ".tmp", "w").write(body)\n'
+            ) % (HOSTS[4], WEB_PORT)
+            # The admin command runs in a new mount namespace, but shares the file system.
+            admin_command = ['sh', '-c', '"$0" -c "$1" "$2" && mv "$2.tmp" "$2"', sys.executable, fetch_script, result]
+            p = subprocess.Popen(
+                [get_tool_path(), '--proxy', os.environ['SOCKS5_PROXY'], '--setup', '--unshare', '-v', 'trace',
+                 '--dns', 'virtual', '--', *admin_command],
+                # The process running in the new namespaces does not exit together with the
+                # parent, so give them a process group of their own to clean up both.
+                start_new_session=True)
+            try:
+                deadline = time.monotonic() + 30
+                while not os.path.exists(result):
+                    assert p.poll() is None, 'tun2proxy exited with code %s' % p.returncode
+                    assert time.monotonic() < deadline, 'timed out waiting for the admin command'
+                    time.sleep(0.5)
+                with open(result) as f:
+                    self.assertEqual(f.read(), EXPECTED_BODY)
+            finally:
+                stop(p)
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_generated_test_names_match_invoked_configuration(self):
+        Tun2ProxyTest.add_tests()
+        cases = list(test_cases())
+
+        with patch.object(Tun2ProxyTest, '_test') as run_test:
+            for ip_version, dns, proxy_var in cases:
+                test_name = 'test_ipv%s_dns%s_proxy%s' % (ip_version, dns, proxy_var)
+                self.assertTrue(hasattr(Tun2ProxyTest, test_name), test_name)
+                getattr(self, test_name)()
+
+        self.assertEqual(run_test.call_args_list, [call(*case) for case in cases])
+
+    def test_backend_unreachable_without_proxy(self):
+        """Ensure that the tests are meaningful: without tun2proxy, the web server is unreachable."""
+        with self.assertRaises(requests.RequestException):
+            fetch(4, timeout=0)
+
+    @classmethod
+    def add_tests(cls):
+        def make_test(ip_version, dns, proxy_var):
+            def test(self):
+                return cls._test(ip_version, dns, proxy_var)
+
+            return test
+
+        for ip_version, dns, proxy_var in test_cases():
+            setattr(cls, 'test_ipv%s_dns%s_proxy%s' % (ip_version, dns, proxy_var),
+                    make_test(ip_version, dns, proxy_var))
+
+
+def github_step_summary_path():
+    """Return the path of the job summary file if running in GitHub Actions, otherwise None."""
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        return None
+    return os.environ.get('GITHUB_STEP_SUMMARY') or None
+
+
+class OutcomeRecordingResult(unittest.TextTestResult):
+    """Text test result that additionally records whether each test passed."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.outcomes = []
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.outcomes.append((test, True))
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.outcomes.append((test, False))
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.outcomes.append((test, False))
+
+
+def write_step_summary(path, outcomes):
+    """Append a table with the outcome of each test to the GitHub Actions job summary."""
+    passed = sum(1 for _, ok in outcomes if ok)
+    lines = [
+        '### Integration tests: %d of %d passed' % (passed, len(outcomes)),
+        '',
+        '| Test | Result |',
+        '| --- | :---: |',
+    ]
+    for test, ok in outcomes:
+        # Errors outside of a test method (e.g. in setUpClass) are not reported as a TestCase.
+        name = test.id().rpartition('.')[2] if isinstance(test, unittest.TestCase) else str(test)
+        lines.append('| `%s` | %s |' % (name, '✅' if ok else '❌'))
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n\n')
+
+
+class TestRunner(unittest.TextTestRunner):
+    """Text test runner that also writes a job summary when running in GitHub Actions."""
+    resultclass = OutcomeRecordingResult
+
+    def run(self, test):
+        result = super().run(test)
+        path = github_step_summary_path()
+        if path is not None:
+            write_step_summary(path, result.outcomes)
+        return result
+
+
+if __name__ == '__main__':
+    Tun2ProxyTest.add_tests()
+    unittest.main(testRunner=TestRunner)

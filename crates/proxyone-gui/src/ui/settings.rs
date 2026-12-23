@@ -291,58 +291,96 @@ impl App {
                 }
             } else {
                 ui.label(
-                    egui::RichText::new("尚未授予 cap_net_admin，TUN 模式不可用")
+                    egui::RichText::new("尚未授予 TUN 能力，TUN 模式不可用")
                         .size(SZ_SMALL)
                         .color(p.tone(Tone::Warning).fg),
                 );
                 ui.add_space(SPACE_XS);
-                if styled_button_sm(ui, "授权 TUN 权限", ButtonVariant::Primary, self.dark)
-                    .clicked()
+                #[cfg(windows)]
                 {
-                    let exe = self.exe_path.clone();
-                    match proxyone_core::platform::tun_auth::grant_tun_cap_at(&exe) {
-                        Ok(()) => {
-                            self.tun_cap_disk =
-                                proxyone_core::platform::tun_auth::file_has_tun_cap(&exe);
-                            if self.engine.is_remote() {
-                                self.notify((
-                                    "已授予 cap_net_admin，正在重启后台服务以生效…".into(),
-                                    p.tone(Tone::Success).fg,
-                                ));
-                                if let Err(e) = self.engine.restart_daemon() {
-                                    self.notify((
-                                        format!(
-                                            "授权成功，但重启后台服务失败: {e}；请手动重启后台代理服务（{}）",
-                                            proxyone_core::platform::daemon_launch::SERVICE_HINT
-                                        ),
-                                        p.tone(Tone::Warning).fg,
-                                    ));
-                                }
-                            } else {
-                                self.tun_cap =
-                                    proxyone_core::platform::tun_embed::has_cap_net_admin();
-                                self.notify((
-                                    "已授予 cap_net_admin，重启 proxyone 后生效".into(),
-                                    p.tone(Tone::Success).fg,
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            self.notify((format!("授权失败: {e}"), p.tone(Tone::Danger).fg));
+                    // Windows 没有 setcap 等价物：数据面随 daemon 进程运行，
+                    // 权限只能来自管理员令牌——提供一条可操作的提权路径。
+                    ui.label(
+                        egui::RichText::new(
+                            "Windows 下启用 TUN 需要后台服务以管理员运行（数据面随后台服务进程）",
+                        )
+                        .size(SZ_SMALL)
+                        .color(p.tone(Tone::Danger).fg),
+                    );
+                    ui.add_space(SPACE_XS);
+                    if styled_button_sm(
+                        ui,
+                        "以管理员启动后台服务（UAC）",
+                        ButtonVariant::Primary,
+                        self.dark,
+                    )
+                    .clicked()
+                    {
+                        let _ = self.engine.stop_daemon();
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        match proxyone_core::platform::daemon_launch::spawn_daemon_elevated(&[]) {
+                            Ok(()) => self.notify((
+                                "已请求以管理员启动后台服务（UAC），等待连接…".into(),
+                                p.tone(Tone::Accent).fg,
+                            )),
+                            Err(e) => self.notify((
+                                format!("提权启动失败: {e}"),
+                                p.tone(Tone::Danger).fg,
+                            )),
                         }
                     }
                 }
-                ui.add_space(SPACE_XS);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "手动授权命令: {}",
-                        proxyone_core::platform::tun_auth::grant_hint()
-                    ))
-                    .size(SZ_CAPTION)
-                    .color(p.text_muted),
-                );
+                #[cfg(not(windows))]
+                {
+                    if styled_button_sm(ui, "授权 TUN 权限", ButtonVariant::Primary, self.dark)
+                        .clicked()
+                    {
+                        let exe = self.exe_path.clone();
+                        match proxyone_core::platform::tun_auth::grant_tun_cap_at(&exe) {
+                            Ok(()) => {
+                                self.tun_cap_disk =
+                                    proxyone_core::platform::tun_auth::file_has_tun_cap(&exe);
+                                if self.engine.is_remote() {
+                                    self.notify((
+                                        "已授予 cap_net_admin，正在重启后台服务以生效…".into(),
+                                        p.tone(Tone::Success).fg,
+                                    ));
+                                    if let Err(e) = self.engine.restart_daemon() {
+                                        self.notify((
+                                            format!(
+                                                "授权成功，但重启后台服务失败: {e}；请手动重启后台代理服务（{}）",
+                                                proxyone_core::platform::daemon_launch::SERVICE_HINT
+                                            ),
+                                            p.tone(Tone::Warning).fg,
+                                        ));
+                                    }
+                                } else {
+                                    self.tun_cap =
+                                        proxyone_core::platform::tun_embed::has_cap_net_admin();
+                                    self.notify((
+                                        "已授予 cap_net_admin，重启 proxyone 后生效".into(),
+                                        p.tone(Tone::Success).fg,
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                self.notify((format!("授权失败: {e}"), p.tone(Tone::Danger).fg));
+                            }
+                        }
+                    }
+                    ui.add_space(SPACE_XS);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "手动授权命令: {}",
+                            proxyone_core::platform::tun_auth::grant_hint()
+                        ))
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                    );
+                }
             }
             ui.add_space(SPACE_XS);
+            #[cfg(not(windows))]
             ui.label(
                 egui::RichText::new(
                     "TUN 需要可执行文件带 cap_net_admin；自动更新会替换可执行文件，更新后需重新授权（或在重启后回此页点击授权）",

@@ -19,6 +19,10 @@ maxminddb = "0.34.1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# 引擎 SOCKS5 入口的协议层（服务端 UDP ASSOCIATE + 客户端级联）。纯 Rust + tokio，
+# 跨平台——引擎在所有平台都提供 SOCKS5 入口，故不放在目标块里；TUN 平台上它是
+# tun2proxy 的既有传递依赖（同一版本 0.10.3，无新增 crate）。
+socks5-impl = { version = "0.10.3", features = ["server", "client", "tokio"] }
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
@@ -31,7 +35,21 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Threading",
+    # TUN 路由/适配器/令牌（tun_routes_windows / tun_auth_windows / tun_embed）
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_UI_Shell",
 ] }
+# TUN 数据面（tun2proxy 的 Windows 后端为 wintun）与 DNS 接管辅助。
+# tproxy-config 与 Linux 侧（7.0.14）不同大版本：Windows 分支用的是 8.x 的
+# route 命令 + SetInterfaceDnsSettings 实现，类型只在各自 cfg 块内引用。
+log = "0.4.35"
+tproxy-config = "8"
+tun2proxy = "0.8.8"
+# examples/tun_priv_probe（S4 特权探针）直接驱动设备层；版本跟随 patch
+tun = "0.8"
 
 # Linux 单实例锁（flock）与 TUN 相关系统调用。
 [target.'cfg(not(windows))'.dependencies]

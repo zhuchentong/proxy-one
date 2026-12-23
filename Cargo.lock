@@ -644,9 +644,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
@@ -3679,10 +3679,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socks5-impl",
  "thiserror 2.0.21",
  "tokio",
  "toml",
- "tproxy-config",
+ "tproxy-config 7.0.14",
+ "tproxy-config 8.0.0",
+ "tun",
  "tun2proxy",
  "windows-sys 0.61.2",
  "winreg",
@@ -4795,6 +4798,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tproxy-config"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "608a0ea365109a61da1ea60d919cc54b10c233c0bd794e809d9b9be694a4187d"
+dependencies = [
+ "cidr",
+ "futures",
+ "libloading 0.9.1",
+ "log",
+ "nix 0.32.0",
+ "regex",
+ "rtnetlink-ng",
+ "serde",
+ "system-configuration",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "tracing"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4850,8 +4873,6 @@ dependencies = [
 [[package]]
 name = "tun"
 version = "0.8.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f5befedf8c60733a2f49ecc5265555b2c7b5d3e2eb3ebdb87f91126ad04f7dc"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -4871,9 +4892,7 @@ dependencies = [
 
 [[package]]
 name = "tun2proxy"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "545a7a3a54d7e96bdb8733ca7b44dbeefe1446b3d7e47bd90c6e6cd104bc38ca"
+version = "0.8.10"
 dependencies = [
  "android_logger",
  "async-trait",
@@ -4902,7 +4921,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tproxy-config",
+ "tproxy-config 8.0.0",
  "tun",
  "udp-stream",
  "unicase",

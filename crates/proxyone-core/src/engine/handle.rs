@@ -251,7 +251,14 @@ async fn tun_release(
     {
         state.log(LogLevel::Warn, format!("TUN 数据面停止异常: {e}"));
     }
-    super::egress::set_egress_mark(0);
+    super::egress::deactivate();
+    // Windows：TUN 适配器 DNS 是接管期产物（适配器销毁即消失），这里只清缓存；
+    // 清理失败忽略——适配器可能已随进程死亡消失
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::platform::tun_dns::clear_tun_dns(&spec.tun_name);
+        let _ = crate::platform::tun_dns::flush_dns_cache();
+    }
     if let Some(w) = exempt {
         w.teardown().await;
     }
@@ -259,7 +266,7 @@ async fn tun_release(
         Ok(()) => state.log(LogLevel::Info, "TUN 已关闭：路由已还原，网络恢复直连"),
         Err(e) => state.log(
             LogLevel::Warn,
-            format!("TUN 路由还原异常: {e}（可用 ip rule/route 手动核查）"),
+            format!("TUN 路由还原异常: {e}（可手动核查系统路由表）"),
         ),
     }
 }
@@ -500,21 +507,26 @@ async fn engine_main(
 ///
 /// 任一步失败都经 [`tun_release`] 回滚已完成步骤（停数据面 / 打标清零 /
 /// 豁免清理 / 路由还原），不留「路由已拆分但数据面未启动」的半死状态。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Result<TunRuntime> {
-    use crate::platform::{tun_embed, tun_env, tun_exempt, tun_routes};
+    use crate::platform::{tun_auth, tun_embed, tun_env, tun_exempt, tun_routes};
 
     let t = &cfg.tun;
     if !tun_embed::has_cap_net_admin() {
+        let hint = tun_auth::grant_hint();
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "缺少 cap_net_admin：安装时需执行 setcap cap_net_admin+eip <可执行文件>（自动更新后需重新执行）",
+            if hint.is_empty() {
+                "TUN 权限不足".to_string()
+            } else {
+                hint
+            },
         ));
     }
     if !tun_env::has_tun_device() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "缺少 /dev/net/tun 设备：请确认内核启用了 TUN 模块（可尝试 sudo modprobe tun）",
+            tun_env::tun_device_hint(),
         ));
     }
     for advisory in tun_env::environment_advisories() {
@@ -543,10 +555,18 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
         super::tun_gate::baseline(cfg).await,
         Ok(c) if super::tun_gate::reachable(c)
     );
-    // 顺序关键：① 打标 + fwmark 规则/旁路表（pre，不依赖设备）→ ② 上游出站豁免
+    // 顺序关键：① 打标/绑定 + pre（不依赖设备）→ ② 上游出站豁免
     // → ③ 启动数据面（创建 TUN 设备）→ ④ 拆分路由（post，设备就绪后安装）。
-    // pre 与豁免先行消除空窗：数据面一旦产生流量，本机打标流量立即走旁路表。
+    // pre 与豁免先行消除空窗：数据面一旦产生流量，本机旁路立即生效。
+    #[cfg(target_os = "linux")]
     super::egress::set_egress_mark(t.fwmark);
+    #[cfg(target_os = "windows")]
+    {
+        let idx = tun_routes::dev_ifindex(&spec.dev).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("探测物理出口接口 {spec:?} 失败: {e}"))
+        })?;
+        super::egress::set_egress_iface(idx);
+    }
     if let Err(e) = tun_routes::pre_apply(&spec).await {
         tun_release(None, &spec, None, 0, state).await;
         return Err(e);
@@ -555,20 +575,25 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
         let s = state.clone();
         Arc::new(move |m: &str| s.log(LogLevel::Info, m.to_string()))
     };
-    // 无回环上游时 new 返回不碰 nft 的空壳，run/teardown 均为空操作
-    let exempt = match ExemptWatcher::new(t, &cfg.upstreams, logger.clone()) {
+    // 无回环上游时 new 返回空壳，run/teardown 均为空操作
+    let exempt = match ExemptWatcher::new(t, &spec, &cfg.upstreams, logger.clone()) {
         Ok(w) => Arc::new(w),
         Err(e) => {
             tun_release(None, &spec, None, 0, state).await;
             return Err(e);
         }
     };
+    // Linux：安装走 nft 批处理（spawn_blocking 避免占死 worker）；
+    // Windows：安装含代解析（本身已是 async + spawn_blocking 内部实现）
+    #[cfg(target_os = "linux")]
     let installed = tokio::task::spawn_blocking({
         let w = exempt.clone();
         move || w.install()
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    #[cfg(target_os = "windows")]
+    let installed = exempt.install().await;
     if let Err(e) = installed {
         tun_release(None, &spec, Some(&exempt), 0, state).await;
         return Err(e);
@@ -594,6 +619,24 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
     if let Err(e) = tun_routes::post_apply(&spec).await {
         tun_release(Some(handle), &spec, Some(&exempt), 0, state).await;
         return Err(e);
+    }
+    // Windows：把 TUN 适配器设为系统解析出口（fake-IP 生效前提），失败即回滚
+    // ——DNS 没接管时域名规则静默失效，属「带病运行」。
+    #[cfg(target_os = "windows")]
+    {
+        let dns_done = crate::platform::tun_dns::set_tun_dns(&spec.tun_name)
+            .and_then(|()| crate::platform::tun_dns::flush_dns_cache());
+        if let Err(e) = dns_done {
+            tun_release(Some(handle), &spec, Some(&exempt), 0, state).await;
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("TUN DNS 接管失败: {e}"),
+            ));
+        }
+        state.log(
+            LogLevel::Info,
+            format!("TUN DNS 已接管（适配器 {} → {}）", spec.tun_name, crate::platform::tun_dns::TUN_DNS_ADDR),
+        );
     }
     match super::tun_gate::probe(cfg).await {
         Ok(g) if g.dns_hijacked => {
@@ -624,11 +667,11 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
     })
 }
 
-/// 非 Linux 平台：TUN 数据面不存在，配置误开时给出明确告警。
-#[cfg(not(target_os = "linux"))]
+/// 非 Linux/Windows 平台：TUN 数据面不存在，配置误开时给出明确告警。
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 async fn tun_setup(_cfg: &Arc<Config>, _state: &Arc<StateStore>) -> std::io::Result<TunRuntime> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "TUN 仅支持 Linux",
+        "TUN 仅支持 Linux/Windows",
     ))
 }

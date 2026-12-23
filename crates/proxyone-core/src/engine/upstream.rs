@@ -124,7 +124,7 @@ fn dial_timeout(ctx: &EngineCtx) -> Duration {
 }
 
 /// 从配置解析上游凭据：用户名为空视为未配置，密码缺省为空串。
-fn credentials_of(ctx: &EngineCtx, idx: usize) -> Option<Credentials<'_>> {
+pub(super) fn credentials_of(ctx: &EngineCtx, idx: usize) -> Option<Credentials<'_>> {
     let up = &ctx.cfg.upstreams[idx];
     let user = up.username.as_deref().filter(|u| !u.is_empty())?;
     Some((user, up.password.as_deref().unwrap_or("")))

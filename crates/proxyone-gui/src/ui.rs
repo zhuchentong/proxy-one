@@ -1736,12 +1736,14 @@ impl App {
             if self.engine.is_remote() {
                 // 远程模式以 daemon 上报的 tun_cap 为准，不在 GUI 进程重新探测
                 if !self.tun_cap {
-                    let msg = if self.tun_cap_disk {
-                        "已授予 cap_net_admin，请先重启后台服务再开启 TUN 模式"
+                    let msg: String = if cfg!(windows) {
+                        "后台服务缺少管理员权限：请在设置页 TUN 卡片点「以管理员启动后台服务」（UAC）后再开启 TUN".into()
+                    } else if self.tun_cap_disk {
+                        "已授予 cap_net_admin，请先重启后台服务再开启 TUN 模式".into()
                     } else {
-                        "后台服务缺少 cap_net_admin：请先在本页授权 TUN 权限并重启后台服务"
+                        "后台服务缺少 cap_net_admin：请先在本页授权 TUN 权限并重启后台服务".into()
                     };
-                    self.notify((msg.into(), palette(self.dark).tone(theme::Tone::Warning).fg));
+                    self.notify((msg, palette(self.dark).tone(theme::Tone::Warning).fg));
                     return false;
                 }
             } else if !self.tun_cap {
@@ -1749,12 +1751,14 @@ impl App {
                 self.tun_cap = proxyone_core::platform::tun_embed::has_cap_net_admin();
                 self.tun_cap_disk = proxyone_core::platform::tun_auth::binary_has_tun_cap();
                 if !self.tun_cap {
-                    let msg = if self.tun_cap_disk {
-                        "已授予 cap_net_admin，请先重启 proxyone 再开启 TUN 模式"
+                    let msg: String = if cfg!(windows) {
+                        "缺少管理员权限：请以管理员身份重新运行 proxyone（TUN 数据面随后台服务进程）".into()
+                    } else if self.tun_cap_disk {
+                        "已授予 cap_net_admin，请先重启 proxyone 再开启 TUN 模式".into()
                     } else {
-                        "缺少 cap_net_admin：请先在本页授权 TUN 权限并重启 proxyone"
+                        "缺少 cap_net_admin：请先在本页授权 TUN 权限并重启 proxyone".into()
                     };
-                    self.notify((msg.into(), palette(self.dark).tone(theme::Tone::Warning).fg));
+                    self.notify((msg, palette(self.dark).tone(theme::Tone::Warning).fg));
                     return false;
                 }
             }

@@ -36,18 +36,24 @@ pub mod daemon_launch;
 #[path = "daemon_launch_linux.rs"]
 pub mod daemon_launch;
 
-// TUN 仅 Linux 实现。跨平台纯逻辑模块在其余平台没有调用方，这里对非 Linux
-// 豁免 dead_code 以通过 `clippy -D warnings`；Linux 侧保持严格，未使用项必须清理。
+// TUN 数据面目前仅 Linux 全链路可用；Windows 侧路由/权限/环境探测已落地
+// （S1），数据面与引擎接线（tun_setup 去 gate）在 S2。跨平台纯逻辑模块在其余
+// 平台没有调用方，这里对非 Linux 豁免 dead_code 以通过 `clippy -D warnings`；
+// Linux 侧保持严格，未使用项必须清理。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 /// TUN 启用前置检查：与其他 TUN / VPN 的冲突判定（跨平台纯逻辑）。
 pub mod tun_conflict;
-/// TUN 路由管理：Linux rtnetlink 实现；其余平台 stub（TUN 数据面仅 Linux）。
+/// TUN 路由管理：Linux rtnetlink / Windows IP Helper；其余平台 stub。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg(target_os = "linux")]
 #[path = "tun_routes_linux.rs"]
 pub mod tun_routes;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+#[path = "tun_routes_windows.rs"]
+pub mod tun_routes;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 #[path = "tun_routes_stub.rs"]
 pub mod tun_routes;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -62,19 +68,31 @@ pub mod tun_embed;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod tun_exempt;
 
-/// TUN 权限（cap_net_admin）检查与按需授权。
+/// TUN 权限（cap_net_admin / Windows 管理员令牌）检查与授权。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg(target_os = "linux")]
 #[path = "tun_auth_linux.rs"]
 pub mod tun_auth;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+#[path = "tun_auth_windows.rs"]
+pub mod tun_auth;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 #[path = "tun_auth_stub.rs"]
 pub mod tun_auth;
 
 /// TUN 运行环境探测与提示（/dev/net/tun、systemd-resolved、全局 IPv6）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod tun_env;
+
+/// TUN 期间的系统 DNS 接管（Windows：改 TUN 适配器 DNS + 缓存刷新）。
+#[cfg(target_os = "windows")]
+#[path = "tun_dns_windows.rs"]
+pub mod tun_dns;
+
+/// 上游进程节点 IP 嗅探（Windows：GetExtendedTcpTable OWNER_PID）。
+#[cfg(target_os = "windows")]
+#[path = "tun_peers_windows.rs"]
+pub mod tun_peers;
 
 /// 命令行输出（Windows 发布版需要先附着父进程的控制台）。
 pub mod console;

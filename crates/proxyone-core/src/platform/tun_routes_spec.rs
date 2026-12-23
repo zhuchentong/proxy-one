@@ -119,9 +119,22 @@ fn hex_to_ipv4(hex: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(b))
 }
 
-/// 本机 IPv4 默认路由探测（/proc/net/route，无权限要求）。
+/// 本机 IPv4 默认路由探测，无权限要求。
+///
+/// Linux 读 `/proc/net/route`；Windows 走 IP Helper（见 [`super::tun_routes`]）。
 pub fn detect_default() -> Option<(Ipv4Addr, String, u8)> {
-    parse_proc_route(&std::fs::read_to_string("/proc/net/route").ok()?)
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_route(&std::fs::read_to_string("/proc/net/route").ok()?)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        super::tun_routes::detect_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]

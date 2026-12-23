@@ -8,9 +8,53 @@ use std::path::Path;
 /// Linux TUN 字符设备路径。
 pub const TUN_DEVICE: &str = "/dev/net/tun";
 
-/// `/dev/net/tun` 是否存在（缺失时 TUN 数据面无法创建）。
+/// TUN 设备环境是否可用。
+///
+/// - Linux：`/dev/net/tun` 存在（缺失时数据面无法创建）；
+/// - Windows：wintun.dll 可被数据面加载（exe 同目录或 System32）。
 pub fn has_tun_device() -> bool {
-    Path::new(TUN_DEVICE).exists()
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(TUN_DEVICE).exists()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        wintun_dll_available()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// wintun.dll 是否可加载：优先 exe 同目录（build script 复制目标），其次 System32。
+#[cfg(target_os = "windows")]
+pub fn wintun_dll_available() -> bool {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    if let Some(dir) = exe_dir
+        && dir.join("wintun.dll").exists()
+    {
+        return true;
+    }
+    Path::new(r"C:\Windows\System32\wintun.dll").exists()
+}
+
+/// 设备环境缺失时的提示。
+pub fn tun_device_hint() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "缺少 /dev/net/tun 设备：请确认内核启用了 TUN 模块（可尝试 sudo modprobe tun）"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "缺少 wintun.dll：请确认 wintun.dll 与程序同目录（或位于 System32），且以管理员运行"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        "当前平台不支持 TUN"
+    }
 }
 
 /// `/etc/resolv.conf` 是否指向 systemd-resolved stub（127.0.0.53 或引用 resolved）。
@@ -76,7 +120,18 @@ pub fn environment_advisories() -> Vec<String> {
         }
         out
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let mut out = Vec::new();
+        if crate::platform::tun_routes::ipv6_has_default_route() {
+            out.push(
+                "检测到全局 IPv6 默认路由，但 TUN 当前仅接管 IPv4（IPv6 流量将绕过 TUN 直连）；如需完全走代理请关闭 IPv6"
+                    .to_string(),
+            );
+        }
+        out
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }

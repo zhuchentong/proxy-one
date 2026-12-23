@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use tokio::sync::watch;
 
 use crate::config::{TunConfig, UpstreamConfig};
@@ -297,8 +298,10 @@ pub fn classify(
     out
 }
 
-/// 上游豁免的安装与周期刷新。没有回环上游时是空壳（不碰 nft）。
-pub struct ExemptWatcher {
+/// 上游豁免的安装与周期刷新（Linux：nftables 进程打标）。没有回环上游时是
+/// 空壳（不碰 nft）。
+#[cfg(target_os = "linux")]
+pub struct ExemptWatcherLinux {
     fwmark: u32,
     /// 需要豁免的回环上游：`(配置里的地址, 端口)`。
     loopback: Vec<(String, u16)>,
@@ -307,6 +310,7 @@ pub struct ExemptWatcher {
     active: AtomicBool,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Inner {
     /// 上次装好规则时看到的监听 socket；不变就不重扫 `/proc`。
@@ -314,8 +318,15 @@ struct Inner {
     last_log: String,
 }
 
-impl ExemptWatcher {
-    pub fn new(cfg: &TunConfig, upstreams: &[UpstreamConfig], logger: LogSink) -> io::Result<Self> {
+#[cfg(target_os = "linux")]
+impl ExemptWatcherLinux {
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn new(
+        cfg: &TunConfig,
+        _spec: &crate::platform::tun_routes_spec::TunRouteSpec,
+        upstreams: &[UpstreamConfig],
+        logger: LogSink,
+    ) -> io::Result<Self> {
         let loopback: Vec<(String, u16)> = upstreams
             .iter()
             .filter_map(|u| loopback_upstream_port(&u.addr).map(|p| (u.addr.clone(), p)))
@@ -497,12 +508,234 @@ impl ExemptWatcher {
     }
 }
 
-/// TUN 启用前清理上次崩溃留下的豁免表（TUN 已不在，规则只会白白打标）。
-pub fn clear_stale_table() -> io::Result<()> {
-    imp::clear_table()
+#[cfg(target_os = "linux")]
+pub type ExemptWatcher = ExemptWatcherLinux;
+
+// ---------------- Windows：bypass 路由豁免 ----------------
+
+/// Windows 上游豁免：**嗅探**上游进程的节点连接，对其远端 IP（与系统 DNS）
+/// 装 `/32 via 原网关` bypass 路由。
+///
+/// 环路形态：TUN 抓走本机其他进程（回环上游，如 clash/fmclient）的出站 →
+/// 送回引擎 → 引擎再转发给该上游 → 环。proxyone 自身的出站已由 egress 绑定
+/// 物理口，环只存在于上游进程的流量。Windows 没有按进程打标手段，改从
+/// `GetExtendedTcpTable` 嗅探「上游监听端口属主进程的已建立出站远端 IP」=
+/// 节点服务器，周期刷新覆盖换节点/换 IP；识别不到（UDP 类节点、未连上）的
+/// 上游进 `UNPROTECTED` 禁转发，`tun_watch` 看门狗兜底。
+#[cfg(target_os = "windows")]
+pub struct ExemptWatcherWindows {
+    /// 需要豁免的回环上游：`(配置里的地址, 端口)`。
+    loopback: Vec<(String, u16)>,
+    /// 路由规格（dev + 原网关）。
+    spec: crate::platform::tun_routes_spec::TunRouteSpec,
+    logger: LogSink,
+    inner: Mutex<WinInner>,
+    active: AtomicBool,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct WinInner {
+    /// 上次装好 bypass 的完整目的集（上游服务器 + 系统 DNS）。
+    applied: Option<Vec<Ipv4Addr>>,
+}
+
+#[cfg(target_os = "windows")]
+impl ExemptWatcherWindows {
+    pub fn new(
+        _cfg: &TunConfig,
+        spec: &crate::platform::tun_routes_spec::TunRouteSpec,
+        upstreams: &[UpstreamConfig],
+        logger: LogSink,
+    ) -> io::Result<Self> {
+        let loopback: Vec<(String, u16)> = upstreams
+            .iter()
+            .filter_map(|u| loopback_upstream_port(&u.addr).map(|p| (u.addr.clone(), p)))
+            .collect();
+        // Windows 没有按进程打标手段，豁免改走「嗅探」：上游监听端口的属主
+        // 进程 → 其已建立出站连接的远端 IP（= 节点服务器）→ 装 /32 bypass
+        // 路由。识别不到（未运行 / UDP 类节点）的上游进入 UNPROTECTED 禁转发。
+        let w = Self {
+            loopback,
+            spec: spec.clone(),
+            logger,
+            inner: Mutex::new(WinInner::default()),
+            active: AtomicBool::new(true),
+        };
+        Ok(w)
+    }
+
+    /// 首次识别并安装。解析失败的回环上游进入 `UNPROTECTED` 登记表（禁转发），
+    /// 不阻塞启用（上游重启/换 IP 由周期刷新与看门狗兜底）。
+    pub async fn install(&self) -> io::Result<()> {
+        self.refresh(true).await
+    }
+
+    async fn refresh(&self, strict: bool) -> io::Result<()> {
+        use crate::engine::egress;
+        use crate::platform::tun_peers;
+
+        if self.loopback.is_empty() {
+            return Ok(());
+        }
+        let ports: Vec<u16> = self.loopback.iter().map(|(_, p)| *p).collect();
+        let listeners = tun_peers::listener_pids(&ports)?;
+        let mut upstream_ips: Vec<Ipv4Addr> = Vec::new();
+        let mut unprotected: Vec<String> = Vec::new();
+        for (addr, port) in &self.loopback {
+            let Some(pids) = listeners.get(port) else {
+                // 端口无监听：上游未运行，暂不转发（起来后自动豁免）
+                unprotected.push(addr.clone());
+                continue;
+            };
+            let mut peers: Vec<Ipv4Addr> = Vec::new();
+            for pid in pids {
+                peers.extend(tun_peers::pid_established_peers(*pid)?);
+            }
+            peers.sort();
+            peers.dedup();
+            if peers.is_empty() {
+                // 在监听但没有可识别的节点连接（UDP 类节点 / 尚未连上）：
+                // 无法豁免 → 禁转发，防环路（看门狗兜底）
+                unprotected.push(addr.clone());
+            } else {
+                upstream_ips.extend(peers);
+            }
+        }
+        upstream_ips.sort();
+        upstream_ips.dedup();
+
+        // 系统 DNS 也旁路：第三方进程自己的解析不能拿到 fake-IP
+        let mut targets = upstream_ips.clone();
+        targets.extend(egress::system_dns_v4()?);
+        targets.sort();
+        targets.dedup();
+
+        // 锁内只做判定与交换，路由安装（含 await）在锁外
+        let (needs_install, stale) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match &g.applied {
+                Some(prev) if *prev == targets => (false, Vec::new()),
+                Some(prev) => {
+                    // 节点切换：上次有、这次没有的目标必须撤下，否则残留路由累积
+                    let stale: Vec<Ipv4Addr> = prev.iter().copied().filter(|ip| !targets.contains(ip)).collect();
+                    g.applied = Some(targets.clone());
+                    (true, stale)
+                }
+                None => {
+                    g.applied = Some(targets.clone());
+                    (true, Vec::new())
+                }
+            }
+        };
+        let changed = needs_install;
+        if needs_install {
+            if !stale.is_empty()
+                && let Err(e) =
+                    crate::platform::tun_routes::remove_bypass(&stale, &self.spec).await
+            {
+                (self.logger)(&format!("[TUN 豁免] 撤下旧节点 bypass 失败（忽略）：{e}"));
+            }
+            crate::platform::tun_routes::install_bypass(&targets, &self.spec).await?;
+        }
+        if changed {
+            set_unprotected(unprotected.clone());
+            if unprotected.is_empty() {
+                (self.logger)(&format!(
+                    "[TUN 豁免] bypass 路由就绪：{} 个上游节点连接 + 系统 DNS（嗅探上游进程出站，/32 via 原网关）",
+                    upstream_ips.len()
+                ));
+            } else {
+                (self.logger)(&format!(
+                    "[TUN 豁免] 已豁免 {} 个上游节点；以下上游节点连接未能识别（暂禁转发，防环路）：{}",
+                    upstream_ips.len(),
+                    unprotected.join("、")
+                ));
+            }
+        }
+        if strict && !unprotected.is_empty() {
+            // 首次安装：识别失败不回滚（已识别目标的路由已装好），交由周期刷新兜底
+            (self.logger)(&format!(
+                "[TUN 豁免] 启用期告警：以下上游暂无法豁免（已禁转发）：{}",
+                unprotected.join("、")
+            ));
+        }
+        Ok(())
+    }
+
+    /// 周期刷新：重新嗅探上游进程的节点连接，集合变化才重装 bypass（旧节点撤下）。
+    /// E3/E4 实测：流量中节点 96% 采样可见、断开 <1ms 消失、新连 ~120ms 跟上，
+    /// 2s 周期内必然采到变化。
+    pub async fn run(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        if self.loopback.is_empty() {
+            return;
+        }
+        let mut last_err = String::new();
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = tokio::time::sleep(REFRESH) => {}
+            }
+            if !self.active.load(Ordering::SeqCst) {
+                break;
+            }
+            let w = self.clone();
+            let err = match tokio::task::spawn(async move { w.refresh(false).await }).await {
+                Ok(Ok(())) => {
+                    last_err.clear();
+                    continue;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            if err != last_err {
+                (self.logger)(&format!("[TUN 豁免] 刷新失败：{err}"));
+                last_err = err;
+            }
+        }
+    }
+
+    /// TUN 关闭时移除 bypass 路由并清空登记表。
+    pub async fn teardown(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        clear_unprotected();
+        if self.loopback.is_empty() {
+            return;
+        }
+        let targets = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .applied
+            .clone();
+        if let Some(ips) = targets
+            && let Err(e) =
+                crate::platform::tun_routes::remove_bypass(&ips, &self.spec).await
+        {
+            (self.logger)(&format!("[TUN 豁免] 清理 bypass 路由失败：{e}"));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub type ExemptWatcher = ExemptWatcherWindows;
+
+/// TUN 启用前清理上次崩溃留下的豁免表（TUN 已不在，规则只会白白打标）。
+///
+/// Windows 的豁免是绑定原网关的 /32 路由，进程死亡后 TUN 侧路由随适配器消失，
+/// bypass 路由残留由下次 apply 幂等重写覆盖（设计 §3.3），无需单独清理。
+pub fn clear_stale_table() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        imp::clear_table()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(crate) mod imp {
     //! 非 Linux：TUN 不可用，这里只保证跨平台代码能编译。
     use std::collections::BTreeMap;
