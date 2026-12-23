@@ -470,6 +470,7 @@ onMounted(async () => {
                 :connection="state.connection"
                 :can-start-service="canStartService"
                 :busy="busy"
+                fill
                 @retry="retryConnection"
                 @start-service="startService"
               />
@@ -479,6 +480,7 @@ onMounted(async () => {
                 :busy="busy"
                 :can-action="canAction"
                 :update-ready="state.updateReady"
+                fill
                 @toggle-sysproxy="toggleSysproxy"
                 @toggle-tun="toggleTun"
                 @toggle-engine="toggleEngine"
@@ -666,6 +668,7 @@ onMounted(async () => {
                 :logs="state.logs"
                 :busy="busy"
                 :can-action="canAction"
+                fill
                 @clear="clearLogs"
               />
             </section>

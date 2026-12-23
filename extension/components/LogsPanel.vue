@@ -5,11 +5,17 @@ import { COPY } from '@/utils/copy';
 import { logLevelText } from '@/utils/panel';
 import type { LogEntry } from '@/utils/protocol';
 
-const props = defineProps<{
-  logs: LogEntry[];
-  busy: boolean;
-  canAction: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    logs: LogEntry[];
+    busy: boolean;
+    canAction: boolean;
+    fill?: boolean;
+  }>(),
+  {
+    fill: false,
+  },
+);
 
 const emit = defineEmits<{
   clear: [];
@@ -19,7 +25,7 @@ const newestFirst = computed(() => [...props.logs].reverse());
 </script>
 
 <template>
-  <section class="logs-panel">
+  <section class="logs-panel" :class="{ fill }">
     <div class="section-head">
       <span>{{ COPY.panel.logs }}</span>
       <button
@@ -54,7 +60,27 @@ const newestFirst = computed(() => [...props.logs].reverse());
   flex-direction: column;
 }
 
+.logs-panel.fill {
+  height: 100%;
+  min-height: 0;
+}
+
+.logs-panel.fill .logs {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
+.logs-panel.fill .empty {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .section-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;

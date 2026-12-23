@@ -7,10 +7,12 @@ withDefaults(
     connection: ConnectionState;
     canStartService?: boolean;
     busy?: boolean;
+    fill?: boolean;
   }>(),
   {
     canStartService: false,
     busy: false,
+    fill: false,
   },
 );
 
@@ -21,11 +23,11 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <section v-if="connection === 'unsupported'" class="screen">
+  <section v-if="connection === 'unsupported'" class="screen" :class="{ fill }">
     <p class="screen-title">{{ COPY.unsupported.title }}</p>
   </section>
 
-  <section v-else-if="connection === 'not_installed'" class="screen">
+  <section v-else-if="connection === 'not_installed'" class="screen" :class="{ fill }">
     <p class="screen-title">{{ COPY.notInstalled.title }}</p>
     <p class="screen-body">{{ COPY.notInstalled.body }}</p>
     <div class="screen-actions">
@@ -43,12 +45,12 @@ const emit = defineEmits<{
     </div>
   </section>
 
-  <section v-else-if="connection === 'connecting'" class="screen screen-center">
+  <section v-else-if="connection === 'connecting'" class="screen screen-center" :class="{ fill }">
     <div class="spinner" aria-hidden="true"></div>
     <p class="screen-body">{{ COPY.connecting }}</p>
   </section>
 
-  <section v-else-if="connection === 'disconnected'" class="screen">
+  <section v-else-if="connection === 'disconnected'" class="screen" :class="{ fill }">
     <p class="screen-title">{{ COPY.disconnected.title }}</p>
     <div class="screen-actions">
       <button
@@ -66,7 +68,7 @@ const emit = defineEmits<{
     </div>
   </section>
 
-  <section v-else class="screen screen-center">
+  <section v-else class="screen screen-center" :class="{ fill }">
     <div class="spinner" aria-hidden="true"></div>
     <p class="screen-body">{{ COPY.panel.stateLoading }}</p>
   </section>
@@ -83,6 +85,11 @@ const emit = defineEmits<{
 }
 
 .screen-center {
+  justify-content: center;
+}
+
+.screen.fill {
+  height: 100%;
   justify-content: center;
 }
 

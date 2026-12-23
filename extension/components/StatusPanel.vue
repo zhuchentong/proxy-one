@@ -10,12 +10,18 @@ import {
 } from '@/utils/panel';
 import type { StateResponse } from '@/utils/protocol';
 
-const props = defineProps<{
-  view: StateResponse | undefined;
-  busy: boolean;
-  canAction: boolean;
-  updateReady: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    view: StateResponse | undefined;
+    busy: boolean;
+    canAction: boolean;
+    updateReady: boolean;
+    fill?: boolean;
+  }>(),
+  {
+    fill: false,
+  },
+);
 
 const emit = defineEmits<{
   'toggle-sysproxy': [];
@@ -50,7 +56,7 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
 </script>
 
 <template>
-  <div v-if="ready" class="status-panel">
+  <div v-if="ready" class="status-panel" :class="{ fill }">
     <header class="status-head">
       <img src="/icon/128.png" class="logo" alt="" />
       <div class="header-main">
@@ -141,7 +147,7 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
     </section>
   </div>
 
-  <section v-else class="screen screen-center">
+  <section v-else class="screen screen-center" :class="{ fill }">
     <div class="spinner" aria-hidden="true"></div>
     <p class="screen-body">{{ COPY.panel.stateLoading }}</p>
   </section>
@@ -151,6 +157,36 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
 .status-panel {
   display: flex;
   flex-direction: column;
+}
+
+.status-panel.fill {
+  height: 100%;
+  min-height: 0;
+}
+
+.status-panel.fill .section {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.status-panel.fill .upstreams {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
+.status-panel.fill .empty {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.screen.fill {
+  height: 100%;
 }
 
 .status-head {
@@ -390,6 +426,7 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
 }
 
 .section-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
