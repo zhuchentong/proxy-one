@@ -23,6 +23,7 @@
 //! 为保证跨平台 `cargo test --workspace` / `clippy --all-targets` 在 Windows 上也能
 //! 编译本示例，不设 crate 级 `cfg(target_os = "linux")`；在非 Linux 上运行会在
 //! 入口直接提示不支持并退出。
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -63,11 +64,14 @@ fn main() {
         eprintln!("该示例仅支持 Linux（Windows 请使用 tun_udp_e2e）");
         std::process::exit(2);
     }
-    if let Err(e) = e2e() {
-        eprintln!("\nLINUX UDP E2E FAILED: {e}");
-        std::process::exit(1);
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(e) = e2e() {
+            eprintln!("\nLINUX UDP E2E FAILED: {e}");
+            std::process::exit(1);
+        }
+        println!("\nLINUX UDP E2E PASSED: Linux TUN UDP 全链路验证通过");
     }
-    println!("\nLINUX UDP E2E PASSED: Linux TUN UDP 全链路验证通过");
 }
 
 fn e2e() -> Result<(), Box<dyn std::error::Error>> {
