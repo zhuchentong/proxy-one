@@ -92,6 +92,8 @@ export interface TunConfig {
   mtu?: number;
   fake_ip_pool?: string;
   ipv6_enabled?: boolean;
+  udp_enabled?: boolean;
+  udp_timeout?: number;
   fwmark?: number;
   route_table?: number;
   bypass_cidrs?: string[];

@@ -1,12 +1,12 @@
 # Chrome Web Store 发布材料与流程
 
-本文档提供 ProxyOne Chrome 插件 v0.5.1 首次提交 Chrome Web Store 所需的文案、隐私声明、审核说明与操作步骤。
+本文档提供 ProxyOne Chrome 插件 v0.5.2 首次提交 Chrome Web Store 所需的文案、隐私声明、审核说明与操作步骤。
 
 ## 1. 发布产物
 
-- 扩展包：`extension/.output/proxyone-extension-0.5.1-chrome.zip`
-- GitHub Release 资产：`proxyone-chrome-extension-0.5.1.zip`（与本地 zip 内容相同）
-- 扩展版本：`0.5.1`
+- 扩展包：`extension/.output/proxyone-extension-0.5.2-chrome.zip`
+- GitHub Release 资产：`proxyone-chrome-extension-0.5.2.zip`（与本地 zip 内容相同）
+- 扩展版本：`0.5.2`
 - 扩展 ID：`hjdlajoblilabnkgmlfhddnnifnkknfa`
 - Manifest：Manifest V3
 - 权限：`nativeMessaging`、`activeTab`
@@ -135,13 +135,13 @@ ProxyOne 扩展是本机 ProxyOne 代理桌面端的控制面板，依赖用户�
 | 截图 1（规则页） | `extension/store-assets/screenshot-1280x800.png` | 1280×800 PNG |
 | 截图 2（设置页） | `extension/store-assets/screenshot-settings-1280x800.png` | 1280×800 PNG |
 
-截图基于当前 v0.5.1 构建的真实弹窗界面生成，已移除旧版 v0.4.0 截图。
+截图基于当前 v0.5.2 构建的真实弹窗界面生成，已移除旧版 v0.4.0 截图。
 
 ## 6. 提交前检查清单
 
-- [ ] `extension/package.json` 与 `Cargo.toml` 版本一致（当前 `0.5.1`）
+- [ ] `extension/package.json` 与 `Cargo.toml` 版本一致（当前 `0.5.2`）
 - [ ] 已执行 `pnpm compile`、`pnpm test`、`pnpm build`、`pnpm zip` 且全部通过
-- [ ] 上传 zip 内的 `manifest.json` 版本为 `0.5.1`，扩展 ID 为 `hjdlajoblilabnkgmlfhddnnifnkknfa`
+- [ ] 上传 zip 内的 `manifest.json` 版本为 `0.5.2`，扩展 ID 为 `hjdlajoblilabnkgmlfhddnnifnkknfa`
 - [ ] 开发者后台 Package 页的公钥与 `extension/wxt.config.ts` 中 `EXTENSION_PUBLIC_KEY` 一致
 - [ ] 隐私政策 URL 可在未登录浏览器中打开
 - [ ] 商店图标与两张截图已上传
@@ -153,7 +153,7 @@ ProxyOne 扩展是本机 ProxyOne 代理桌面端的控制面板，依赖用户�
 ### 7.1 首次发布（已有开发者账号与草稿条目）
 
 1. 打开 Chrome Web Store Developer Dashboard：<https://chrome.google.com/webstore/devconsole>，登录已注册的开发者账号。
-2. 如果后台已有使用同一扩展 ID 的草稿条目，直接打开该条目；如果没有，点击 **Add new item**，上传 `extension/.output/proxyone-extension-0.5.1-chrome.zip`。上传后核对 Package 页显示版本 `0.5.1`、扩展 ID 与 `extension/wxt.config.ts` 中公钥一致。
+2. 如果后台已有使用同一扩展 ID 的草稿条目，直接打开该条目；如果没有，点击 **Add new item**，上传 `extension/.output/proxyone-extension-0.5.2-chrome.zip`。上传后核对 Package 页显示版本 `0.5.2`、扩展 ID 与 `extension/wxt.config.ts` 中公钥一致。
 3. 打开 **Store listing** 标签，粘贴本文档第 2 节的名称、简短说明、详细说明；选择类别与语言；填写首页、支持与隐私政策 URL；上传图标和两张截图。
 4. 打开 **Privacy practices** 标签，粘贴第 3 节的单一用途、`nativeMessaging` 与 `activeTab` 权限说明；远程代码选择「No」；数据使用按第 3 节填写；保存。
 5. 打开 **Distribution** 标签，确认可见性、免费/付费与地区设置（建议公开、免费、所有地区）。

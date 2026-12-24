@@ -28,7 +28,7 @@
 - [Graphical interface](#graphical-interface)
 - [Chrome extension](#chrome-extension)
 - [System proxy](#system-proxy)
-- [TUN mode (Linux)](#tun-mode-linux)
+- [TUN mode](#tun-mode)
 - [Split routing (gfwlist + GeoData)](#split-routing-gfwlist--geodata)
 - [Run at login](#run-at-login)
 - [Auto-update](#auto-update)
@@ -52,7 +52,7 @@
 **System integration**
 
 - **System proxy takeover**: one click to point the OS proxy at the gateway, with snapshot/restore, crash self-healing, and conflict protection.
-- **TUN mode (Linux)**: transparent IPv4 TCP/DNS capture without per-app proxy settings; automatic loopback-upstream exemption, enable gate and loop watchdog, fail-open on crash.
+- **TUN mode (Linux / Windows)**: transparent IPv4 TCP/DNS capture without per-app proxy settings, plus UDP inside TUN forwarded via SOCKS5 UDP ASSOCIATE (direct with per-platform bypass, or cascaded through a SOCKS5 upstream; HTTP upstreams skipped); automatic loopback-upstream exemption, enable gate and loop watchdog, fail-open on crash.
 - **Run at login**: per-user setup, no administrator rights required; paths are self-healed after the executable moves.
 - **Auto-update**: built on GitHub Releases; downloads are routed through the gateway itself when running (inheriting upstream failover), with triple integrity checks and atomic replacement.
 
@@ -60,7 +60,7 @@
 
 - **Log page**: full-page log browsing with keyword search and per-level filters (INFO / OK / WARN / ERR).
 - **Statistics page**: per-upstream health state, cumulative traffic, live rate and peak (sampled every second).
-- **Single portable file**: one self-contained Rust binary with a native egui/eframe GUI; the data plane is pure TCP tunnel blind forwarding.
+- **Single portable file**: one self-contained Rust binary with a native egui/eframe GUI; the proxy entry forwards TCP, and TUN mode also supports IPv4 TCP/DNS/UDP.
 - **Dark & light themes**, plus a background daemon on Linux and Windows (`--daemon`: a systemd user service on Linux, a per-user background process started by the GUI on Windows; `--headless` remains a compatibility alias).
 
 ## Platform support
@@ -73,7 +73,7 @@
 | System proxy takeover | WinINet registry with snapshot/restore/conflict protection | Writes `~/.config/environment.d/proxyone.conf` and refreshes the systemd user environment on the spot; newly launched desktop/service apps pick it up on restart, removed on switch-off |
 | Run at login | HKCU Run registry key | XDG autostart `~/.config/autostart/proxyone.desktop` (sway needs `dex -a` in-session) |
 | Auto-update | ✅ | ✅ (atomic rename replacement on Linux; TUN file capability is re-granted after replacement) |
-| TUN mode | — | ✅ (IPv4 transparent capture; requires `cap_net_admin`; see below) |
+| TUN mode | ✅ (run the background service as administrator; IPv4 TCP/DNS/UDP transparent capture; see below) | ✅ (IPv4 TCP/DNS/UDP transparent capture; requires `cap_net_admin`; see below) |
 | Background daemon | ✅ Per-user background process `proxyone --daemon` (named-pipe IPC, started automatically by the GUI; proxying continues after the GUI exits) | ✅ Split `proxyone --daemon` + desktop GUI, managed by `proxyone.service` |
 | Headless mode | ✅ (`--daemon`; `--headless` is a compatibility alias) | ✅ (`--daemon`; `--headless` is a compatibility alias) |
 | Chrome extension (support host installed by the install script) | ✅ (`install.ps1`) | ✅ (`install.sh`; popup status and switch controls) |
@@ -185,7 +185,7 @@ Compact card layout, default window 440×700:
 
 - Three-state icon: green dot = running, gray dot = stopped, red dot = port bind failure; the tooltip shows current state and listen address.
 - **Left click**: show/hide the main window (hiding keeps the engine proxying in the background).
-- **Right-click menu**: show window / engine running (checked = started) / system proxy (checked = takeover) / TUN mode (Linux, checked = enabled; mutually exclusive with system proxy) / test all upstreams / upstream status (health, latency, traffic per upstream) / open config file / quit / stop proxy service (Linux, stops the background daemon only). Tray "Quit" exits only the GUI; background proxying continues.
+- **Right-click menu**: show window / engine running (checked = started) / system proxy (checked = takeover) / TUN mode (Linux / Windows, checked = enabled; mutually exclusive with system proxy) / test all upstreams / upstream status (health, latency, traffic per upstream) / open config file / quit / stop proxy service (Linux, stops the background daemon only). Tray "Quit" exits only the GUI; background proxying continues.
 - Closing the window with ✕ hides to the tray; use the tray menu's "Quit" to exit fully.
 
 > The Linux tray uses KSNI (D-Bus StatusNotifierItem): left click shows/hides the main window, and the context menu is rendered by the tray host (waybar, KDE, etc.); tooltip presentation depends on the host. In minimal sessions without a tray host the app degrades to no tray with a log entry; proxying is unaffected.
@@ -200,7 +200,7 @@ Enter via the "⚙" button in the main window; "← Back" or `Esc` returns:
 | --- | --- |
 | General | Listen address, dark theme, forwarding log, system proxy, run at login, auto update check, open log directory, open config directory |
 | Health check | Check interval, per-probe timeout, consecutive fail/success thresholds, test URL |
-| TUN mode (Linux) | TUN switch (mutually exclusive with system proxy), `cap_net_admin` grant status, "Grant TUN permission" button and manual command hint |
+| TUN mode (Linux / Windows) | TUN switch (mutually exclusive with system proxy), permission status and grant entry (Linux: `cap_net_admin` grant button and manual command hint; Windows: "Start background service as administrator (UAC)") |
 | About & updates | Current version, check for updates, download progress, restart to finish update |
 
 ## Chrome extension
@@ -260,19 +260,24 @@ Both the settings page and the tray menu offer the switch; the state persists ac
 - **Conflict protection**: takeover is surrendered only when "already taken over (snapshot exists) and changed by another program mid-session", avoiding write races with the other tool.
 - The switch turns itself off when the engine stops, and re-takes-over when the engine resumes.
 
-## TUN mode (Linux)
+## TUN mode
 
-TUN mode transparently captures all local IPv4 traffic (TCP and DNS) through a kernel virtual interface without configuring each app; it is **off by default**. It is mutually exclusive with the system proxy: enabling one turns the other off (also enforced when loading config).
+TUN mode transparently captures all local IPv4 traffic (TCP and DNS) through a virtual interface without configuring each app; UDP inside TUN is forwarded via the engine's SOCKS5 UDP ASSOCIATE (direct egress bypasses TUN via per-platform marking / interface binding; SOCKS5 upstreams are cascaded over UDP ASSOCIATE; HTTP upstreams are skipped; on by default, set `[tun].udp_enabled = false` to fall back to the old behavior). It is **off by default**. It is mutually exclusive with the system proxy: enabling one turns the other off (also enforced when loading config).
 
 - **Switch**: Settings page "TUN mode" card or tray menu "TUN mode"; toggling restarts the engine. The daemon follows `[tun].enabled` from persisted config.
-- **Permission (`cap_net_admin`)**: required to create the TUN device and install routes/nftables rules. Either `install.sh` runs `setcap cap_net_admin+eip <binary>` automatically, or the Settings page "Grant TUN permission" button in the desktop GUI calls `grant_tun_cap_at()` (tries cached passwordless `sudo -n`, graphical `pkexec`, then prints the manual command) and restarts the daemon so the new file capability takes effect. `proxyone --check-tun-cap` checks the current process/file (exit 0 if usable; exit 1 with a hint otherwise); the live daemon capability is reported in the GUI. If the file has the capability but the running process does not, `systemctl --user restart proxyone.service` is required. Auto-update re-grants the file capability on Linux when the old binary had it (failure does not block the update and surfaces a GUI hint).
-- **Environment**: requires `/dev/net/tun` (otherwise enabling fails with a `modprobe tun` hint). Warnings are logged when systemd-resolved stub (`127.0.0.53`) or a global IPv6 default route is detected. Only IPv4 TCP/DNS is captured; IPv6 and non-DNS UDP/QUIC bypass TUN.
-- **Loopback upstream exemption**: the local upstream's own outbound must bypass TUN, otherwise traffic loops. The engine identifies the process listening on each loopback upstream address and installs nftables rules in table `inet proxyone_tun` (chain `output`): root upstreams are exempted by `meta skuid 0`; same-user upstreams by exact cgroup v2 path (`socket cgroupv2 level N`); unrecognized/other-user upstreams are rejected at enable time. Upstreams not yet listening are not forwarded to until exempted (added automatically within ~2s once listening); rules refresh automatically when the upstream restarts.
+- **Permission**:
+  - **Linux (`cap_net_admin`)**: required to create the TUN device and install routes/nftables rules. Either `install.sh` runs `setcap cap_net_admin+eip <binary>` automatically, or the Settings page "Grant TUN permission" button in the desktop GUI calls `grant_tun_cap_at()` (tries cached passwordless `sudo -n`, graphical `pkexec`, then prints the manual command) and restarts the daemon so the new file capability takes effect. `proxyone --check-tun-cap` checks the current process/file (exit 0 if usable; exit 1 with a hint otherwise); the live daemon capability is reported in the GUI. If the file has the capability but the running process does not, `systemctl --user restart proxyone.service` is required. Auto-update re-grants the file capability on Linux when the old binary had it (failure does not block the update and surfaces a GUI hint).
+  - **Windows (administrator token)**: the TUN data plane runs inside the background service (wintun); creating the adapter and installing routes require administrator rights. Use "Start background service as administrator (UAC)" in the desktop Settings page, then enable TUN. Without elevation the TUN switch is unavailable with a hint.
+- **Environment**: Linux requires `/dev/net/tun` (otherwise enabling fails with a `modprobe tun` hint); Windows requires `wintun.dll` (shipped with the release, next to the executable or in `System32`). Warnings are logged when systemd-resolved stub (`127.0.0.53`) or a global IPv6 default route is detected. Only IPv4 is captured (no IPv6 data plane yet); UDP inside TUN supports unfragmented IPv4 datagrams only (`FRAG≠0` dropped; destination port 53 is handled by the virtual DNS).
+- **Loopback upstream exemption**: the local upstream's own outbound must bypass TUN, otherwise traffic loops:
+  - **Linux**: the engine identifies the process listening on each loopback upstream address and installs nftables rules in table `inet proxyone_tun` (chain `output`): root upstreams are exempted by `meta skuid 0`; same-user upstreams by exact cgroup v2 path (`socket cgroupv2 level N`); unrecognized/other-user upstreams (and same-user upstreams with filecap/setuid) are rejected at enable time. Upstreams not yet listening are not forwarded to until exempted (added automatically within ~2s once listening); rules refresh automatically when the upstream restarts.
+  - **Windows**: `GetExtendedTcpTable` sniffs the upstream process's established node connections (listening port → owning PID → ESTABLISHED remote IP) and installs `/32` bypass routes via the original gateway for node IPs and system DNS; refreshed periodically, replaced when the set changes (node switch removes old routes); unrecognized upstreams (not running, idle, or UDP-based nodes) are not forwarded to until recognized.
+- **DNS takeover**: on Linux port 53 is captured by the TUN route and answered by tun2proxy virtual DNS with fake-IPs; on Windows only the TUN adapter's own DNS is set to `198.18.0.1` (physical adapters stay untouched), with DNS cache flush on start/stop and automatic restore when the adapter is destroyed.
 - **Enable gate**: baseline probe through the engine entry, then enable TUN and run a 5-second self-check (fake-IP DNS + HTTP through TUN). If the post-enable check fails while baseline worked, TUN is rolled back automatically; if the baseline itself is down, TUN is kept with a warning.
 - **Loop watchdog**: a loop-specific signal — the same `host:port` requested ≥30 times within 1 second — latched for 15 seconds while all upstreams are Down triggers automatic TUN shutdown and direct-connect recovery; no auto-retry. Scattered bursts during an upstream restart do not trigger it.
-- **Fail-open**: `SIGTERM` cleans up the device, split routes, fwmark rules and nft table; after `kill -9` the device and split routes disappear with the process (system falls back to direct), and stale nft tables are cleaned on next start.
+- **Fail-open**: `SIGTERM` cleans up the device, split routes and platform state (Linux fwmark rules and nft table; Windows adapter DNS and exemptions); after `kill -9` split routes are bound to the TUN device / adapter LUID, so they disappear immediately with the device/handle and the system falls back to direct (stale Linux nft tables are cleaned on next start).
 
-See the Chinese README for the `[tun]` configuration example. **Known boundaries**: chained local proxies (upstream forwards to another local process) leave the actual egress process unexempted and are rejected on enable; same-user upstreams with filecap/setuid cannot be inspected via `/proc/<pid>/fd` and are rejected; every failed request triggers a health-check round while the upstream is down (pre-existing behavior); no Windows TUN, IPv6 capture, non-DNS UDP, or root daemon.
+See the Chinese README for the `[tun]` configuration example. **Known boundaries**: no IPv6 data plane (IPv4 only); UDP inside TUN does not support fragmented datagrams (`FRAG≠0` dropped) or destination port 53, HTTP upstreams do not participate in UDP forwarding, and CF rules fall back to the upstream priority chain over UDP; on Linux, chained local proxies (upstream forwards to another local process) leave the actual egress process unexempted and are rejected on enable; same-user upstreams with filecap/setuid cannot be inspected via `/proc/<pid>/fd` and are rejected; on Windows loopback-upstream exemption relies on node connection sniffing, so UDP-based nodes (hysteria/tuic) or idle upstreams may not be forwarded until traffic appears; every failed request triggers a health-check round while the upstream is down (pre-existing behavior); no root daemon.
 
 ## Split routing (gfwlist + GeoData)
 
