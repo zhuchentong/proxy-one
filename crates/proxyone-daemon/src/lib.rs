@@ -396,6 +396,16 @@ pub struct DaemonCore {
     last_update_wire: Option<UpdateStatusWire>,
 }
 
+/// 保存前的纯配置规范化：非法输入以 `InvalidConfig` 拒绝，合法输入得到
+/// 持久化前应使用的规范形态。独立出来便于不启动真实 daemon/引擎测试错误映射。
+fn normalize_config_for_save(mut cfg: Config) -> Result<Config, ProtocolError> {
+    cfg.split_routing = config::validate_split_routing(&cfg.split_routing)
+        .map_err(|m| ProtocolError::new(ErrorCode::InvalidConfig, m))?;
+    cfg.tun.bypass_cidrs = config::normalize_tun_bypass_cidrs(&cfg.tun.bypass_cidrs)
+        .map_err(|m| ProtocolError::new(ErrorCode::InvalidConfig, m))?;
+    Ok(cfg)
+}
+
 impl DaemonCore {
     fn new(boot: Boot, is_systemd: bool, exe_path: PathBuf, shared: &Shared) -> Self {
         let Boot {
@@ -591,11 +601,7 @@ impl DaemonCore {
                 ),
             ));
         }
-        let mut cfg = cfg.clone();
-        cfg.split_routing = config::validate_split_routing(&cfg.split_routing)
-            .map_err(|m| ProtocolError::new(ErrorCode::InvalidConfig, m))?;
-        cfg.tun.bypass_cidrs = config::normalize_tun_bypass_cidrs(&cfg.tun.bypass_cidrs)
-            .map_err(|m| ProtocolError::new(ErrorCode::InvalidConfig, m))?;
+        let cfg = normalize_config_for_save(cfg.clone())?;
         self.commit_config(shared, cfg, restart_if_running)
     }
 
@@ -2269,5 +2275,44 @@ mod tests {
         assert_eq!(after[0].text, "内存里的提示");
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_config_candidate_rejects_invalid_tun_bypass_with_invalid_config() {
+        for bad in ["10.0.0.0/8", "2001:db8::1/128", "not-an-ip", "10.0.0.0/33"] {
+            let mut cfg = Config::default();
+            cfg.tun.bypass_cidrs = vec![bad.into()];
+
+            let err = normalize_config_for_save(cfg).unwrap_err();
+
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidConfig,
+                "非法 bypass ({bad:?}) 必须以 InvalidConfig 拒绝"
+            );
+            assert!(
+                err.message.contains("绕过 TUN 地址"),
+                "错误应指向具体字段：{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn save_config_candidate_normalizes_and_dedupes_tun_bypass() {
+        let mut cfg = Config::default();
+        cfg.tun.bypass_cidrs = vec![
+            " 39.107.90.188 ".into(),
+            "39.107.90.188/32".into(),
+            "".into(),
+            "1.2.3.4/32".into(),
+        ];
+
+        let normalized = normalize_config_for_save(cfg).unwrap();
+
+        assert_eq!(
+            normalized.tun.bypass_cidrs,
+            vec!["39.107.90.188/32", "1.2.3.4/32"]
+        );
     }
 }

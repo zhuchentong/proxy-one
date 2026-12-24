@@ -487,7 +487,8 @@ mod tests {
         assert!(status.enabled);
         assert!(!status.auto_update);
         assert!(!status.updating);
-        assert!(!status.gfwlist_loaded);
+        // 本机数据目录里可能已有历史规则文件；保存配置不应清空或加载它们，
+        // 这里只断言没有触发更新尝试，不能断言 gfwlist_loaded 一定为 false。
         assert!(status.last_attempt.is_none());
         assert!(status.last_error.is_none());
         drop(backend);

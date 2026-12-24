@@ -203,7 +203,86 @@ fn merge_config(draft: &mut config::Config, old: &config::Config, new: &config::
         &new.cf_pool,
         &mut conflict,
     );
-    merge_val(&mut draft.tun, &old.tun, &new.tun, &mut conflict);
+    // TUN 页同时承载“立即生效的开关”和“随底部保存的草稿”。若整块比较，
+    // 托盘改 enabled 会被绕过地址/超时的未保存草稿误判成冲突；因此逐字段合并。
+    merge_val(
+        &mut draft.tun.enabled,
+        &old.tun.enabled,
+        &new.tun.enabled,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.tun_name,
+        &old.tun.tun_name,
+        &new.tun.tun_name,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.mtu,
+        &old.tun.mtu,
+        &new.tun.mtu,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.fake_ip_pool,
+        &old.tun.fake_ip_pool,
+        &new.tun.fake_ip_pool,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.ipv6_enabled,
+        &old.tun.ipv6_enabled,
+        &new.tun.ipv6_enabled,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.udp_enabled,
+        &old.tun.udp_enabled,
+        &new.tun.udp_enabled,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.udp_timeout,
+        &old.tun.udp_timeout,
+        &new.tun.udp_timeout,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.fwmark,
+        &old.tun.fwmark,
+        &new.tun.fwmark,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.route_table,
+        &old.tun.route_table,
+        &new.tun.route_table,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.bypass_cidrs,
+        &old.tun.bypass_cidrs,
+        &new.tun.bypass_cidrs,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.drain_secs,
+        &old.tun.drain_secs,
+        &new.tun.drain_secs,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.max_sessions,
+        &old.tun.max_sessions,
+        &new.tun.max_sessions,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.tun.tcp_timeout_secs,
+        &old.tun.tcp_timeout_secs,
+        &new.tun.tcp_timeout_secs,
+        &mut conflict,
+    );
     merge_val(
         &mut draft.split_routing,
         &old.split_routing,
@@ -211,6 +290,13 @@ fn merge_config(draft: &mut config::Config, old: &config::Config, new: &config::
         &mut conflict,
     );
     conflict
+}
+
+/// 保存前规范化 TUN bypass 草稿。失败时保持原草稿，交给调用方展示在 TUN 页。
+fn normalize_tun_bypass_for_save(cfg: &mut config::Config) -> Result<(), String> {
+    let normalized = config::normalize_tun_bypass_cidrs(&cfg.tun.bypass_cidrs)?;
+    cfg.tun.bypass_cidrs = normalized;
+    Ok(())
 }
 
 /// 关闭决策纯函数：托盘可用性 × 未保存修改 × 是否已提示 × 退出/隐藏。
@@ -1058,12 +1144,10 @@ impl App {
             })?;
         self.cfg.split_routing = normalized;
         self.split_error = None;
-        let bypass_cidrs =
-            config::normalize_tun_bypass_cidrs(&self.cfg.tun.bypass_cidrs).map_err(|msg| {
-                self.tun_error = Some(msg.clone());
-                SaveError::Message(msg)
-            })?;
-        self.cfg.tun.bypass_cidrs = bypass_cidrs;
+        normalize_tun_bypass_for_save(&mut self.cfg).map_err(|msg| {
+            self.tun_error = Some(msg.clone());
+            SaveError::Message(msg)
+        })?;
         self.tun_error = None;
         let old_persisted = self.persisted_cfg.clone();
         let old_revision = self.config_revision;
@@ -1373,7 +1457,11 @@ impl eframe::App for App {
                 }
                 TrayMsg::ToggleTun => {
                     let on = !self.cfg.tun.enabled;
-                    self.set_tun(on);
+                    if !self.set_tun(on) {
+                        // 窗口隐藏时托盘点击失败没有可见反馈；把主窗口唤回，
+                        // 让 set_tun 刚写入状态卡的权限/错误提示被用户看到。
+                        self.show_window(ctx);
+                    }
                 }
                 TrayMsg::TestAll => {
                     if self.engine.is_running() {
@@ -1963,7 +2051,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseAction, Page, close_action, incidental_snapshot};
+    use super::{
+        CloseAction, Page, close_action, incidental_snapshot, normalize_tun_bypass_for_save,
+    };
     use proxyone_core::config::{Config, RouteAction, RouteRule};
 
     #[test]
@@ -2083,6 +2173,77 @@ mod tests {
         assert!(!conflict);
         assert!(draft.split_routing.enabled);
         assert_eq!(draft.split_routing.update_interval_hours, 48);
+    }
+
+    #[test]
+    fn merge_config_tun_enabled_does_not_conflict_with_other_tun_draft_fields() {
+        use super::merge_config;
+        let old = Config::default();
+        let mut draft = old.clone();
+        draft.tun.udp_timeout = 75;
+        draft.tun.bypass_cidrs = vec!["39.107.90.188/32".into()];
+        let mut new = old.clone();
+        new.tun.enabled = true;
+        new.tun.max_sessions = 321;
+
+        let conflict = merge_config(&mut draft, &old, &new);
+
+        assert!(!conflict, "托盘只改 enabled，不能和本地其他 TUN 草稿冲突");
+        assert!(draft.tun.enabled, "后端已确认的开关应更新");
+        assert_eq!(draft.tun.udp_timeout, 75, "本地超时草稿必须保留");
+        assert_eq!(
+            draft.tun.bypass_cidrs,
+            vec!["39.107.90.188/32"],
+            "本地绕过地址草稿必须保留"
+        );
+        assert_eq!(draft.tun.max_sessions, 321, "未编辑字段应接受后端更新");
+    }
+
+    #[test]
+    fn merge_config_tun_same_field_conflict_keeps_local_draft() {
+        use super::merge_config;
+        let old = Config::default();
+        let mut draft = old.clone();
+        draft.tun.bypass_cidrs = vec!["1.2.3.4/32".into()];
+        let mut new = old.clone();
+        new.tun.bypass_cidrs = vec!["5.6.7.8/32".into()];
+        new.tun.enabled = true;
+
+        let conflict = merge_config(&mut draft, &old, &new);
+
+        assert!(conflict);
+        assert_eq!(
+            draft.tun.bypass_cidrs,
+            vec!["1.2.3.4/32"],
+            "同一字段两端都改时保留本地草稿"
+        );
+        assert!(draft.tun.enabled, "其他未冲突字段仍应更新");
+    }
+
+    #[test]
+    fn save_normalization_rejects_invalid_tun_bypass_without_mutating_draft() {
+        let mut cfg = Config::default();
+        cfg.tun.bypass_cidrs = vec!["10.0.0.0/8".into(), "not-an-ip".into()];
+        let before = cfg.tun.bypass_cidrs.clone();
+
+        let err = normalize_tun_bypass_for_save(&mut cfg).unwrap_err();
+
+        assert!(err.contains("绕过 TUN 地址"));
+        assert_eq!(cfg.tun.bypass_cidrs, before, "非法保存不能改写草稿");
+    }
+
+    #[test]
+    fn save_normalization_canonicalizes_tun_bypass_for_echo() {
+        let mut cfg = Config::default();
+        cfg.tun.bypass_cidrs = vec![
+            " 39.107.90.188 ".into(),
+            "39.107.90.188/32".into(),
+            "1.2.3.4".into(),
+        ];
+
+        normalize_tun_bypass_for_save(&mut cfg).unwrap();
+
+        assert_eq!(cfg.tun.bypass_cidrs, vec!["39.107.90.188/32", "1.2.3.4/32"]);
     }
 
     #[test]

@@ -1,4 +1,9 @@
-# Windows TUN 端到端验证（S4 真机脚本）
+# Windows TUN 端到端验证（S4 历史探针）
+#
+# 注意：本脚本是旧版核心数据面探针，不是当前 GUI / 托盘 / bypass_cidrs 的验收
+# 标准。它不会检查绕过路由归属，部分缺失只打印 Warning，且会强制结束所有
+# proxyone 进程。使用前请按 docs/tun-mode-remaining-tasks.md 的验收清单改写或
+# 人工执行，不能仅凭本脚本输出“全部验证通过”作为发布依据。
 # 用法：以【管理员身份】打开 PowerShell，cd 到仓库根目录后执行：
 #   powershell -ExecutionPolicy Bypass -File scripts\verify-windows-tun.ps1 [-KeepTun]
 # 前置：已用 cargo build --release -p proxyone 构建出 proxyone.exe（release 目录

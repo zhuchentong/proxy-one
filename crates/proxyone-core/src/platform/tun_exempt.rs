@@ -724,8 +724,9 @@ pub type ExemptWatcher = ExemptWatcherWindows;
 
 /// TUN 启用前清理上次崩溃留下的豁免表（TUN 已不在，规则只会白白打标）。
 ///
-/// Windows 的豁免是绑定原网关的 /32 路由，进程死亡后 TUN 侧路由随适配器消失，
-/// bypass 路由残留由下次 apply 幂等重写覆盖（设计 §3.3），无需单独清理。
+/// Windows 的豁免是经原网关的 /32 路由：TUN 侧 `/1` 拆分路由随适配器消失，
+/// 但 bypass 路由不会。正常关闭由进程内归属账本撤销；进程被强制终止后归属
+/// 信息丢失，残留路由会作为已有直连主机路由保留（不阻断联网），不在此清理。
 pub fn clear_stale_table() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {

@@ -15,6 +15,7 @@
 //! 读取无需特权；写入仍要求管理员（由提权的 tun-worker 承载）。
 
 use std::net::Ipv4Addr;
+use std::sync::Mutex;
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToAlias, ConvertInterfaceLuidToIndex,
@@ -33,6 +34,48 @@ const PROTOCOL_NETMGMT: i32 = 3;
 /// TUN 适配器就绪轮询：`ConvertInterfaceAliasToLuid` 找不到即未创建。
 const ADAPTER_WAIT_POLLS: usize = 20;
 const ADAPTER_WAIT_MS: u64 = 150;
+
+/// 本轮进程安装的 bypass 路由身份。
+///
+/// 只记录由 ProxyOne 新增的路由；原本就存在的 `/32` 复用但不入账，撤销时
+/// 因此不会误删用户或其他程序的路由。记录带原网关和物理接口，切换上游或
+/// 更换默认网关后仍能准确识别旧路由。
+#[derive(Clone, PartialEq, Eq)]
+struct OwnedBypass {
+    host: Ipv4Addr,
+    gateway: Ipv4Addr,
+    dev: String,
+}
+
+/// 进程内路由归属账本。daemon 只有一个 TUN 会话；不用 `OnceLock`，静态空 Vec
+/// 可直接 const 初始化。加锁覆盖查表与安装，避免并发刷新重复认领路由。
+static OWNED_BYPASS: Mutex<Vec<OwnedBypass>> = Mutex::new(Vec::new());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostRouteStatus {
+    Missing,
+    Reuse,
+    Conflict,
+}
+
+/// 纯判定：同目标 `/32` 已有路由是可直接复用，还是与本程序的绕行规格冲突。
+fn classify_host_routes(routes: impl IntoIterator<Item = (u8, bool)>) -> HostRouteStatus {
+    let mut equivalent = false;
+    for (prefix_len, is_equivalent) in routes {
+        if prefix_len != 32 {
+            continue;
+        }
+        if !is_equivalent {
+            return HostRouteStatus::Conflict;
+        }
+        equivalent = true;
+    }
+    if equivalent {
+        HostRouteStatus::Reuse
+    } else {
+        HostRouteStatus::Missing
+    }
+}
 
 /// IPv4 地址 → SOCKADDR_INET（union 只能单字段初始化，其余 zeroed）。
 fn sock4(ip: Ipv4Addr) -> SOCKADDR_INET {
@@ -129,41 +172,153 @@ pub fn dev_ifindex(dev: &str) -> std::io::Result<u32> {
     Ok(idx)
 }
 
-/// 安装一批 bypass 主机路由（`ip/32 via 原网关`，上游豁免用）。
+/// 按当前路由表判断某个主机能否复用已有 bypass，或需要新增。
+fn host_route_status(
+    rows: &[MIB_IPFORWARD_ROW2],
+    host: Ipv4Addr,
+    spec: &super::tun_routes_spec::TunRouteSpec,
+) -> HostRouteStatus {
+    let observed = rows.iter().filter_map(|r| {
+        let (dst, plen) = row_dest(r)?;
+        if dst != host {
+            return None;
+        }
+        let equivalent = luid_alias(&r.InterfaceLuid).as_deref() == Some(spec.dev.as_str())
+            && sock4_ip(&r.NextHop) == Some(spec.gateway);
+        Some((plen, equivalent))
+    });
+    classify_host_routes(observed)
+}
+
+/// 动态豁免收敛时是否应删除账本中的该条自有路由。
 ///
-/// 幂等：与 `pre_apply` 共用同一 `add_row` 路径；`revert` 按「/32 + 下一跳
-/// == 原网关 + dev 接口」模式回收，无需单独清理表。
-pub async fn install_bypass(
+/// 静态 `bypass_cidrs` 仍要求的目标即使出现在旧动态集合里也不能撤掉；它会
+/// 留到 `revert` 按整个 TUN 会话统一清理。其余条件同时核对原网关与接口，
+/// 防止同一 IP 被外部改写成别的路由后遭误删。
+fn should_remove_owned_bypass(
+    entry: &OwnedBypass,
+    host: Ipv4Addr,
+    next_hop: Ipv4Addr,
+    alias: &str,
+    dynamic_stale: &[Ipv4Addr],
+    static_hosts: &[Ipv4Addr],
+) -> bool {
+    dynamic_stale.contains(&host)
+        && !static_hosts.contains(&host)
+        && entry.host == host
+        && entry.gateway == next_hop
+        && entry.dev == alias
+}
+
+/// 确保一批 bypass 主机路由存在。
+///
+/// 已有正确路由直接复用且不入账；同目标存在其他路由时拒绝覆盖；只有原本
+/// 不存在的路由才由 ProxyOne 安装并记入进程内归属账本。
+fn ensure_bypass_hosts(
     ips: &[Ipv4Addr],
     spec: &super::tun_routes_spec::TunRouteSpec,
 ) -> std::io::Result<()> {
     let (dev_luid, _) = iface_by_alias(&spec.dev)?;
-    for ip in ips {
-        add_row(new_row(dev_luid, *ip, 32, spec.gateway, SPLIT_METRIC))
+    let mut owned = OWNED_BYPASS.lock().unwrap_or_else(|e| e.into_inner());
+    let rows = dump_table(AF_INET)?;
+    for &ip in ips {
+        match host_route_status(&rows, ip, spec) {
+            HostRouteStatus::Reuse => continue,
+            HostRouteStatus::Conflict => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "bypass {ip} 已有经其他接口或下一跳的 /32 路由，拒绝覆盖（请先移除冲突路由）"
+                    ),
+                ));
+            }
+            HostRouteStatus::Missing => {}
+        }
+        add_row(new_row(dev_luid, ip, 32, spec.gateway, SPLIT_METRIC))
             .map_err(|e| std::io::Error::new(e.kind(), format!("bypass {ip}: {e}")))?;
+        let entry = OwnedBypass {
+            host: ip,
+            gateway: spec.gateway,
+            dev: spec.dev.clone(),
+        };
+        if !owned.contains(&entry) {
+            owned.push(entry);
+        }
     }
     Ok(())
 }
 
-/// 移除一批 bypass 主机路由（teardown 用；忽略单条失败）。
+/// 安装一批 bypass 主机路由（`ip/32 via 原网关`，上游豁免用）。
+///
+/// 幂等：已有等效路由复用；只有 ProxyOne 新装的路由进入归属账本，后续
+/// `remove_bypass` / `revert` 仅撤销这些自有路由。
+pub async fn install_bypass(
+    ips: &[Ipv4Addr],
+    spec: &super::tun_routes_spec::TunRouteSpec,
+) -> std::io::Result<()> {
+    ensure_bypass_hosts(ips, spec)
+}
+
+/// 移除一批由 ProxyOne 安装的 bypass 主机路由（teardown 用；忽略单条失败）。
 pub async fn remove_bypass(
     ips: &[Ipv4Addr],
     spec: &super::tun_routes_spec::TunRouteSpec,
 ) -> std::io::Result<()> {
-    let rows = dump_table(AF_INET)?;
-    for r in &rows {
-        let Some((dst, plen)) = row_dest(r) else {
-            continue;
-        };
-        if plen == 32
-            && ips.contains(&dst)
-            && sock4_ip(&r.NextHop) == Some(spec.gateway)
-            && luid_alias(&r.InterfaceLuid).as_deref() == Some(spec.dev.as_str())
-        {
-            del_row(r);
+    let mut remove = Vec::new();
+    let mut kept = Vec::new();
+    {
+        let mut owned = OWNED_BYPASS.lock().unwrap_or_else(|e| e.into_inner());
+        for e in owned.drain(..) {
+            if should_remove_owned_bypass(&e, e.host, e.gateway, &e.dev, ips, &spec.bypass_hosts) {
+                remove.push(e);
+            } else {
+                kept.push(e);
+            }
+        }
+    }
+    // 直接按账本构造同键路由删除，不依赖刚安装的路由已出现在 dump 中。
+    kept.extend(delete_owned_bypasses(&remove).await);
+    let mut owned = OWNED_BYPASS.lock().unwrap_or_else(|e| e.into_inner());
+    for e in kept {
+        if !owned.contains(&e) {
+            owned.push(e);
         }
     }
     Ok(())
+}
+
+/// 按账本记录的接口、目标、下一跳和 metric 删除自有 bypass。
+///
+/// `CreateIpForwardEntry2` 返回后路由表枚举存在可见性延迟：紧接着失败回滚时
+/// `GetIpForwardTable2` 可能还看不到刚安装的路由。若只按 dump 清理并提前清空
+/// 账本，该路由会永久残留。因此这里直接构造创建时的同一行删除；只有明确成功
+/// 才从账本移除，其余结果保留给后续 revert 重试。
+fn delete_owned_bypass(entry: &OwnedBypass) -> bool {
+    let Ok((dev_luid, _)) = iface_by_alias(&entry.dev) else {
+        // 物理接口已不存在，其上的路由也已随接口消失。
+        return true;
+    };
+    let row = new_row(dev_luid, entry.host, 32, entry.gateway, SPLIT_METRIC);
+    let rc = unsafe { DeleteIpForwardEntry2(&row) };
+    // 只有 ERROR_SUCCESS 才确认删除。路由刚创建时可能短暂不可见，
+    // ERROR_NOT_FOUND 不能当作已删除，否则同样会清掉账本并留下残留。
+    rc == 0
+}
+
+/// 按账本删除自有 bypass；刚创建的路由可能存在短暂枚举/删除可见性延迟，
+/// 因此短暂重试。返回仍未能确认删除的条目，供调用方保留在账本中稍后重试。
+async fn delete_owned_bypasses(entries: &[OwnedBypass]) -> Vec<OwnedBypass> {
+    let mut pending = entries.to_vec();
+    for attempt in 0..10 {
+        pending.retain(|e| !delete_owned_bypass(e));
+        if pending.is_empty() {
+            break;
+        }
+        if attempt + 1 < 10 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    pending
 }
 
 /// 出现于前转表的、属于 dev 接口的路由行。
@@ -261,12 +416,7 @@ fn del_row(row: &MIB_IPFORWARD_ROW2) {
 /// pre 先于数据面执行：bypass 路由比拆分路由更具体，数据面一起、旁路立即生效，
 /// 与 Linux 版「fwmark 规则/旁路表先行」的空窗消除语义对应。
 pub async fn pre_apply(spec: &super::tun_routes_spec::TunRouteSpec) -> std::io::Result<()> {
-    let (dev_luid, _) = iface_by_alias(&spec.dev)?;
-    for host in &spec.bypass_hosts {
-        add_row(new_row(dev_luid, *host, 32, spec.gateway, SPLIT_METRIC))
-            .map_err(|e| std::io::Error::new(e.kind(), format!("bypass {host}: {e}")))?;
-    }
-    Ok(())
+    ensure_bypass_hosts(&spec.bypass_hosts, spec)
 }
 
 /// 设备就绪后的安装段：拆分默认路由（绑定 TUN 适配器 LUID）。
@@ -333,8 +483,20 @@ pub async fn post_apply(spec: &super::tun_routes_spec::TunRouteSpec) -> std::io:
     Ok(())
 }
 
-/// 逆序卸载。全部忽略错误：适配器可能已随进程死亡销毁。
+/// 逆序卸载：移除 TUN 适配器上的 `/1` 拆分路由，并按归属账本撤销 ProxyOne
+/// 自己安装的 `/32` bypass 路由。原本存在或被复用的路由不会进入账本，因而
+/// 不会被删除；适配器可能已随进程死亡销毁，单条删除失败全部忽略。
 pub async fn revert(spec: &super::tun_routes_spec::TunRouteSpec) -> std::io::Result<()> {
+    let owned_now = std::mem::take(&mut *OWNED_BYPASS.lock().unwrap_or_else(|e| e.into_inner()));
+    let still_owned = delete_owned_bypasses(&owned_now).await;
+    let mut owned = OWNED_BYPASS.lock().unwrap_or_else(|e| e.into_inner());
+    for e in still_owned {
+        if !owned.contains(&e) {
+            owned.push(e);
+        }
+    }
+    drop(owned);
+
     let rows = dump_table(AF_INET)?;
     for r in &rows {
         let Some((_, plen)) = row_dest(r) else {
@@ -343,10 +505,6 @@ pub async fn revert(spec: &super::tun_routes_spec::TunRouteSpec) -> std::io::Res
         let alias = luid_alias(&r.InterfaceLuid).unwrap_or_default();
         // 拆分路由：挂在 TUN 适配器上的 /1
         if plen == 1 && alias == spec.tun_name {
-            del_row(r);
-        }
-        // bypass：dev 上经原网关的 /32
-        if plen == 32 && sock4_ip(&r.NextHop) == Some(spec.gateway) && alias == spec.dev {
             del_row(r);
         }
     }
@@ -523,6 +681,72 @@ mod tests {
         assert_eq!(row.Protocol, PROTOCOL_NETMGMT);
         assert_eq!(row.ValidLifetime, INFINITE_LIFETIME);
         assert!(row_nexthop_zero(&row));
+    }
+
+    #[test]
+    fn bypass_host_classification_never_overwrites_conflicts() {
+        assert_eq!(classify_host_routes([]), HostRouteStatus::Missing);
+        assert_eq!(
+            classify_host_routes([(32, true)]),
+            HostRouteStatus::Reuse,
+            "已存在经原网关、原接口的正确 /32 时应复用，不能重新认领所有权"
+        );
+        assert_eq!(
+            classify_host_routes([(32, false)]),
+            HostRouteStatus::Conflict,
+            "同目标但接口或下一跳不同，必须拒绝覆盖"
+        );
+        assert_eq!(
+            classify_host_routes([(32, true), (32, false)]),
+            HostRouteStatus::Conflict,
+            "同时存在等效与冲突路由时也不能假定实际选路一定安全"
+        );
+        assert_eq!(
+            classify_host_routes([(24, false), (16, false)]),
+            HostRouteStatus::Missing,
+            "更短前缀不与该 /32 冲突"
+        );
+    }
+
+    #[test]
+    fn dynamic_bypass_cleanup_keeps_static_targets_and_foreign_routes() {
+        let entry = OwnedBypass {
+            host: Ipv4Addr::new(39, 107, 90, 188),
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+            dev: "以太网".into(),
+        };
+        let stale = [entry.host];
+
+        assert!(
+            !should_remove_owned_bypass(
+                &entry,
+                entry.host,
+                entry.gateway,
+                &entry.dev,
+                &stale,
+                &stale
+            ),
+            "仍是静态 bypass_cidrs 目标时，动态豁免收敛不能撤掉路由"
+        );
+        assert!(
+            should_remove_owned_bypass(&entry, entry.host, entry.gateway, &entry.dev, &stale, &[]),
+            "只属于旧动态集合的自有路由可以撤下"
+        );
+        assert!(
+            !should_remove_owned_bypass(
+                &entry,
+                entry.host,
+                Ipv4Addr::new(192, 168, 1, 254),
+                &entry.dev,
+                &stale,
+                &[],
+            ),
+            "下一跳已被外部改写时不能按旧账本删除"
+        );
+        assert!(
+            !should_remove_owned_bypass(&entry, entry.host, entry.gateway, "WLAN", &stale, &[]),
+            "接口已被外部改写时不能按旧账本删除"
+        );
     }
 
     #[test]

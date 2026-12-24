@@ -263,8 +263,14 @@ impl TrayHandle {
         let show_item = MenuItem::new("显示主窗口", true, None);
         let engine_item = CheckMenuItem::new("引擎运行中", true, false, None);
         let sysproxy_item = CheckMenuItem::new("系统代理", true, false, None);
-        // TUN 仅 Linux 支持；非 Linux 显示为禁用项
-        let tun_item = CheckMenuItem::new("TUN 模式", cfg!(target_os = "linux"), false, None);
+        // 与 tun_auth::supported() 对齐：Linux / Windows 可用，其他平台禁用。
+        // Windows 未提权时仍允许点击，由 GUI 的 set_tun 给出可见的权限提示。
+        let tun_item = CheckMenuItem::new(
+            "TUN 模式",
+            cfg!(any(target_os = "linux", target_os = "windows")),
+            false,
+            None,
+        );
         let test_item = MenuItem::new("测试全部上游", true, None);
         let open_cfg_item = MenuItem::new("打开配置所在目录", true, None);
         #[cfg(unix)]

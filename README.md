@@ -294,6 +294,7 @@ ProxyOne 提供 Chrome 插件，在浏览器工具栏弹出紧凑面板（Linux 
 TUN 模式通过虚拟网卡全局接管本机 IPv4 流量（TCP 与 DNS），无需逐个应用配置代理；TUN 内 UDP 经引擎 SOCKS5 UDP ASSOCIATE 转发（直连出站按平台打标 / 绑物理口旁路 TUN，socks5 上游做 UDP 级联，http 上游跳过；默认开启，可用 `[tun].udp_enabled = false` 关闭回退旧行为）。**默认关闭**。它与系统代理互斥：开启 TUN 时会自动关闭系统代理，反之亦然（配置加载时也会强制互斥并在日志/告警中说明）。
 
 - **开关**：独立「TUN 模式」页或托盘右键菜单「TUN 模式」；切换后自动重启引擎生效。同一页面可调整会话上限、TCP/UDP 空闲超时，以及编辑「绕过 TUN 的地址」列表（仅 IPv4 单地址 `/32`，保存时自动规范化去重）。daemon 以持久化配置中的 `[tun].enabled` 为准。
+- **绕过地址**：`[tun].bypass_cidrs` 仅接受 IPv4 单地址并保存为 `IP/32`。原本已有经原网关、原物理接口的 `/32` 路由会直接复用并保留；同目标存在经其他接口或下一跳的冲突路由时拒绝覆盖；TUN 关闭时只撤销 ProxyOne 本轮新安装的路由。Windows 托盘与页面共享 daemon 已确认的开关状态，未提权点击托盘时会把窗口带回并显示失败原因。
 - **权限**：
   - **Linux（`cap_net_admin`）**：创建 TUN 设备与写入路由/nft 规则需要该能力。二选一：`install.sh` 安装时自动执行 `setcap cap_net_admin+eip <可执行文件>`；或点击「TUN 模式」页「授权 TUN 权限」按钮在桌面 GUI 会话中调用 `grant_tun_cap_at()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin+eip <路径>`），成功后自动重启后台服务使新 filecap 生效。自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。
   - **Windows（管理员令牌）**：TUN 数据面运行在后台服务进程内（wintun），创建适配器与写入路由需要管理员权限。在桌面端「TUN 模式」页点击「以管理员启动后台服务（UAC）」后启用 TUN；未提权时 TUN 开关不可用并给出提示。
@@ -655,9 +656,9 @@ pnpm zip          # 输出 .output/proxyone-extension-<版本>-chrome.zip
 - Linux 托盘依赖会话内的 SNI 托盘宿主（waybar tray 模块、KDE 等）；无宿主时降级为无托盘
 - Linux 系统代理为 environment.d 片段，切换后新启动的桌面/服务应用即生效（终端内应用需重登），不支持已运行程序的即时接管
 - 默认 8s 间隔的健康检查对每个上游每天约 1 万次 204 探测，量级无害；如需调整可在 GUI 修改检查间隔
-- **TUN 模式**：仅 Linux、仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）；回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin` 权限，更新后自动重授失败时需手动重授；不提供 root 后台服务
+- **TUN 模式**：Linux / Windows 均仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）。Linux 回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin` 权限，更新后自动重授失败时需手动重授；不提供 root 后台服务。Windows 回环上游豁免依赖已建立的 TCP 节点连接嗅探，UDP 类节点（hysteria/tuic 等）或空闲上游可能暂不转发，待其连接可被观察后自动补上；全隧道 WireGuard/VPN 适配器已接管默认路由时会被 TUN 冲突预检拒绝。外部 VPN 客户端（如 WireGuard Tunnel）可能在 ProxyOne 启用 TUN 后重写其 endpoint 的 `/32` 路由指向 TUN；静态 bypass 当前只在启用前安装、运行期不持续重新主张，因此该动态共存场景尚未保证。Windows 进程被强制终止后，ProxyOne 安装的 bypass `/32` 路由可能作为无害的直连主机路由残留，需手动移除或重启系统。
 - **单二进制 filecap 边界**：当前 Linux 首版 GUI 与 daemon 共用同一可执行文件，文件级 `cap_net_admin` 也会被 GUI 进程继承（受信任本地程序，不含远程内容）；后续可拆出无 GUI 的 daemon 专用二进制收敛边界
-- **Windows 后台服务范围**：每用户后台进程（登录后由 GUI / 开机启动项拉起），不提供 Windows 服务（未登录时常驻）；Windows 不支持 TUN；`proxyone.service` 不会自动停止旧 `proxyone-headless.service`（需按提示手动迁移）
+- **Windows 后台服务范围**：每用户后台进程（登录后由 GUI / 开机启动项拉起），不提供 Windows 服务（未登录时常驻）；TUN 数据面随后台 daemon 运行，需通过 UAC 以管理员身份启动该 daemon；`proxyone.service` 不会自动停止旧 `proxyone-headless.service`（需按提示手动迁移）
 - **Chrome 插件**：支持 Linux / Windows 桌面端 v0.4.0+ 与本机后台服务；插件支持组件（`proxyone-nmh`）和 Chrome Host 清单 / 注册表项不随应用内自动更新，桌面端升级后需重新运行安装脚本；自定义 Chrome 用户数据目录需手动放置清单
 
 ## 许可证
