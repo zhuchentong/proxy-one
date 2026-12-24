@@ -2,7 +2,7 @@
 # R4 基准矩阵：release 构建后跑本地 echo/CONNECT 场景（经 mock HTTP 上游）。
 # 用法：scripts/bench/run_matrix.sh [输出目录]
 # 可用环境变量覆盖：STREAMS_LIST="1 4" BYTES=16777216 WARMUP=2 ITERATIONS=10
-#                    LOG_LIST="0 1" PIN_CPU=""
+#                    LOG_LIST="0 1" PIN_CPU="" SCENARIO=connect_echo
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -16,6 +16,7 @@ WARMUP="${WARMUP:-2}"
 ITERATIONS="${ITERATIONS:-10}"
 LOG_LIST="${LOG_LIST:-0 1}"
 PIN_CPU="${PIN_CPU:-}"
+SCENARIO="${SCENARIO:-connect_echo}"
 
 cargo build --release -p proxyone-core --example engine_bench
 BIN="$ROOT/target/release/examples/engine_bench"
@@ -27,6 +28,7 @@ BIN="$ROOT/target/release/examples/engine_bench"
   echo "rustc=$(rustc --version)"
   echo "head=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   echo "loadavg=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo unknown)"
+  echo "scenario=$SCENARIO"
   echo "streams_list=$STREAMS_LIST"
   echo "bytes=$BYTES"
   echo "warmup=$WARMUP"
@@ -37,8 +39,12 @@ BIN="$ROOT/target/release/examples/engine_bench"
 
 for streams in $STREAMS_LIST; do
   for log in $LOG_LIST; do
-    tag="streams${streams}_log${log}"
-    extra=()
+    prefix=""
+    if [ "$SCENARIO" != "connect_echo" ]; then
+      prefix="${SCENARIO}_"
+    fi
+    tag="${prefix}streams${streams}_log${log}"
+    extra=(--scenario "$SCENARIO")
     if [ "$log" = "1" ]; then
       extra+=(--forward-log)
     fi

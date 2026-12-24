@@ -43,9 +43,10 @@ def parse_variants(items):
     return variants
 
 
-def run_variant(binary, streams, bytes_, warmup, iterations, pin_cpu, json_path, log_path):
+def run_variant(binary, scenario, streams, bytes_, warmup, iterations, pin_cpu, json_path, log_path):
     cmd = [
         binary,
+        "--scenario", scenario,
         "--streams", str(streams),
         "--bytes", str(bytes_),
         "--warmup", str(warmup),
@@ -77,6 +78,7 @@ def main():
     parser.add_argument("--streams", default="1,4", help="逗号分隔的并发流数")
     parser.add_argument("--bytes", type=int, default=16 * 1024 * 1024, help="每流每轮字节数")
     parser.add_argument("--pin-cpu", default="", help="传给 engine_bench 的 --pin-cpu 规格")
+    parser.add_argument("--scenario", default="connect_echo", help="传给 engine_bench 的场景")
     parser.add_argument("variants", nargs="+", help="name=path（第一个为基线）")
     args = parser.parse_args()
 
@@ -102,8 +104,8 @@ def main():
                 json_path = os.path.join(out, tag + ".jsonl")
                 log_path = os.path.join(out, tag + ".log")
                 iters, summary = run_variant(
-                    variants[name], streams, args.bytes, args.warmup, args.iterations,
-                    args.pin_cpu, json_path, log_path,
+                    variants[name], args.scenario, streams, args.bytes, args.warmup,
+                    args.iterations, args.pin_cpu, json_path, log_path,
                 )
                 records[streams][name].extend(iters)
                 summaries[streams][name].append(summary)
@@ -119,6 +121,7 @@ def main():
 
     result = {
         "config": {
+            "scenario": args.scenario,
             "rounds": args.rounds,
             "iterations": args.iterations,
             "warmup": args.warmup,
@@ -143,6 +146,7 @@ def main():
             tputs = [x["throughput_mib_s"] for x in iters]
             sorted_tputs = sorted(tputs)
             conns = [x["connect_ms"] for x in iters]
+            conn_rates = [x.get("conns_per_s", 0.0) for x in iters]
             cpus = [x["cpu_ms"] for x in iters]
             round_meds = [x["throughput_mib_s"]["median"] for x in summaries[streams][name]]
             item = {
@@ -157,6 +161,8 @@ def main():
                 "vs_base_round_median_pct": round((statistics.median(round_meds) / base_round_med - 1) * 100, 2),
                 "connect_median_ms": round(statistics.median(conns), 3),
                 "connect_p95_ms": round(percentile(sorted(conns), 95.0), 3),
+                "conns_per_s_median": round(statistics.median(conn_rates), 2),
+                "conns_per_s_p95": round(percentile(sorted(conn_rates), 95.0), 2),
                 "cpu_ms_mean": round(statistics.mean(cpus), 1),
                 "rss_kb_max": max(x["rss_kb"] for x in iters),
             }
@@ -168,6 +174,7 @@ def main():
                 f"vs_base(iter_med)={item['vs_base_iter_median_pct']:+.2f}% "
                 f"vs_base(round_med)={item['vs_base_round_median_pct']:+.2f}% "
                 f"connect_med={item['connect_median_ms']:.3f}ms "
+                f"conns_s={item['conns_per_s_median']:.1f} "
                 f"cpu_ms={item['cpu_ms_mean']:.1f} rss_max={item['rss_kb_max']}KB "
                 f"failed={item['failures_total']}"
             )
