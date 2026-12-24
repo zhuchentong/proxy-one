@@ -618,7 +618,11 @@ impl ExemptWatcherWindows {
                 Some(prev) if *prev == targets => (false, Vec::new()),
                 Some(prev) => {
                     // 节点切换：上次有、这次没有的目标必须撤下，否则残留路由累积
-                    let stale: Vec<Ipv4Addr> = prev.iter().copied().filter(|ip| !targets.contains(ip)).collect();
+                    let stale: Vec<Ipv4Addr> = prev
+                        .iter()
+                        .copied()
+                        .filter(|ip| !targets.contains(ip))
+                        .collect();
                     g.applied = Some(targets.clone());
                     (true, stale)
                 }
@@ -631,8 +635,7 @@ impl ExemptWatcherWindows {
         let changed = needs_install;
         if needs_install {
             if !stale.is_empty()
-                && let Err(e) =
-                    crate::platform::tun_routes::remove_bypass(&stale, &self.spec).await
+                && let Err(e) = crate::platform::tun_routes::remove_bypass(&stale, &self.spec).await
             {
                 (self.logger)(&format!("[TUN 豁免] 撤下旧节点 bypass 失败（忽略）：{e}"));
             }
@@ -709,8 +712,7 @@ impl ExemptWatcherWindows {
             .applied
             .clone();
         if let Some(ips) = targets
-            && let Err(e) =
-                crate::platform::tun_routes::remove_bypass(&ips, &self.spec).await
+            && let Err(e) = crate::platform::tun_routes::remove_bypass(&ips, &self.spec).await
         {
             (self.logger)(&format!("[TUN 豁免] 清理 bypass 路由失败：{e}"));
         }

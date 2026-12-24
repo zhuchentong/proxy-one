@@ -323,10 +323,9 @@ impl App {
                                 "已请求以管理员启动后台服务（UAC），等待连接…".into(),
                                 p.tone(Tone::Accent).fg,
                             )),
-                            Err(e) => self.notify((
-                                format!("提权启动失败: {e}"),
-                                p.tone(Tone::Danger).fg,
-                            )),
+                            Err(e) => {
+                                self.notify((format!("提权启动失败: {e}"), p.tone(Tone::Danger).fg))
+                            }
                         }
                     }
                 }

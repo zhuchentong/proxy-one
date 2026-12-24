@@ -22,9 +22,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH};
-use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, IN_ADDR_0_0, SOCKADDR_INET,
-};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, IN_ADDR_0_0, SOCKADDR_INET};
 
 /// 路由安装后相对物理默认路由的优先度量。
 const SPLIT_METRIC: u32 = 1;
@@ -300,7 +298,13 @@ pub async fn post_apply(spec: &super::tun_routes_spec::TunRouteSpec) -> std::io:
         let mut last: Option<std::io::Error> = None;
         let mut done = false;
         for _ in 0..TRANSIENT_TRIES {
-            match add_row(new_row(tun_luid, dst, 1, Ipv4Addr::UNSPECIFIED, SPLIT_METRIC)) {
+            match add_row(new_row(
+                tun_luid,
+                dst,
+                1,
+                Ipv4Addr::UNSPECIFIED,
+                SPLIT_METRIC,
+            )) {
                 Ok(()) => {
                     done = true;
                     break;
@@ -411,10 +415,10 @@ pub async fn preflight(
 /// `DriverDesc`；LUID → GUID 用 `ConvertInterfaceLuidToGuid`，因此别名与描述
 /// 无需猜测关联（Wintun 的 FriendlyName 与 DriverDesc 完全不同词）。
 fn iface_desc(luid: &NET_LUID_LH) -> Option<String> {
-    use winreg::enums::HKEY_LOCAL_MACHINE;
-    use winreg::RegKey;
-    use windows_sys::core::GUID;
     use windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToGuid;
+    use windows_sys::core::GUID;
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
 
     let mut guid: GUID = unsafe { std::mem::zeroed() };
     let rc = unsafe { ConvertInterfaceLuidToGuid(luid, &mut guid) };
@@ -507,7 +511,13 @@ mod tests {
     #[test]
     fn new_row_fields() {
         let luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
-        let row = new_row(luid, Ipv4Addr::new(128, 0, 0, 0), 1, Ipv4Addr::UNSPECIFIED, 1);
+        let row = new_row(
+            luid,
+            Ipv4Addr::new(128, 0, 0, 0),
+            1,
+            Ipv4Addr::UNSPECIFIED,
+            1,
+        );
         assert_eq!(row.DestinationPrefix.PrefixLength, 1);
         assert_eq!(row.Metric, SPLIT_METRIC);
         assert_eq!(row.Protocol, PROTOCOL_NETMGMT);

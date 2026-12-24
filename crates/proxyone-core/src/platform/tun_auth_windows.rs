@@ -25,7 +25,8 @@ pub fn grant_hint() -> String {
     if tun_embed::has_cap_net_admin() {
         String::new()
     } else {
-        "Windows 下启用 TUN 需要管理员权限：请以管理员身份运行，或使用提权的 TUN 辅助进程".to_string()
+        "Windows 下启用 TUN 需要管理员权限：请以管理员身份运行，或使用提权的 TUN 辅助进程"
+            .to_string()
     }
 }
 

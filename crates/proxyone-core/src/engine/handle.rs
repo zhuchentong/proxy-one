@@ -635,7 +635,11 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
         }
         state.log(
             LogLevel::Info,
-            format!("TUN DNS 已接管（适配器 {} → {}）", spec.tun_name, crate::platform::tun_dns::TUN_DNS_ADDR),
+            format!(
+                "TUN DNS 已接管（适配器 {} → {}）",
+                spec.tun_name,
+                crate::platform::tun_dns::TUN_DNS_ADDR
+            ),
         );
     }
     match super::tun_gate::probe(cfg).await {

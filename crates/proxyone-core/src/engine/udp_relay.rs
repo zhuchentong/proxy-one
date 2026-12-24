@@ -14,8 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use socks5_impl::client::SocksDatagram;
@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use super::egress;
 use super::router::{self, RoutePlan};
 use super::state::{EngineCtx, LogLevel};
-use super::stream::{noop_callbacks, traffic_callbacks, TrafficCallback};
+use super::stream::{TrafficCallback, noop_callbacks, traffic_callbacks};
 use super::upstream::{self, DialError, ResolvedKind};
 use crate::config::RouteAction;
 
@@ -133,8 +133,12 @@ impl NatTable {
 
 /// 表项出站：直连 socket 或上游级联数据报。
 enum Outbound {
-    Direct { sock: UdpSocket },
-    Upstream { dg: Arc<SocksDatagram<BufStream<TcpStream>>> },
+    Direct {
+        sock: UdpSocket,
+    },
+    Upstream {
+        dg: Arc<SocksDatagram<BufStream<TcpStream>>>,
+    },
 }
 
 impl Outbound {
@@ -373,10 +377,7 @@ async fn inbound(
             Ok(_) => (s.on_write)(pkt.len() as u64),
             Err(e) => {
                 if LOG_FAIL.allow() {
-                    ctx.log(
-                        LogLevel::Warn,
-                        format!("UDP 转发 {} 失败: {e}", key.1),
-                    );
+                    ctx.log(LogLevel::Warn, format!("UDP 转发 {} 失败: {e}", key.1));
                 }
             }
         }
@@ -475,12 +476,7 @@ async fn establish(
             ctx.log(LogLevel::Info, format!("→ UDP {host}:{port}{tag}"));
         }
         let (on_write, on_read) = noop_callbacks();
-        return Ok((
-            Outbound::Direct { sock },
-            guard,
-            on_write,
-            on_read,
-        ));
+        return Ok((Outbound::Direct { sock }, guard, on_write, on_read));
     }
 
     let priorities: Vec<i32> = ctx.cfg.upstreams.iter().map(|u| u.priority).collect();
@@ -613,9 +609,7 @@ async fn associate_upstream(
         let stream = upstream::connect_timeout(addr, t)
             .await
             .map_err(|e| DialError::ProxyDown(format!("{addr} 连接失败: {e}")))?;
-        let proxy_sa = proxy_sockaddr(addr)
-            .await
-            .map_err(DialError::ProxyDown)?;
+        let proxy_sa = proxy_sockaddr(addr).await.map_err(DialError::ProxyDown)?;
         let std_udp = egress::udp_socket_bound(proxy_sa)
             .map_err(|e| DialError::ProxyDown(format!("UDP 旁路 socket: {e}")))?;
         let udp = UdpSocket::from_std(std_udp)
@@ -660,30 +654,39 @@ mod tests {
         };
         assert!(direct_tag(&d).is_some());
         assert!(direct_tag(&RoutePlan::DirectWithoutRule).is_some());
-        assert!(direct_tag(&RoutePlan::Split {
-            action: RouteAction::Direct,
-            source: crate::split::RuleSource::Gfwlist,
-            detail: None,
-        })
-        .is_some());
+        assert!(
+            direct_tag(&RoutePlan::Split {
+                action: RouteAction::Direct,
+                source: crate::split::RuleSource::Gfwlist,
+                detail: None,
+            })
+            .is_some()
+        );
         // 代理 / 优选 / 链路都不是直连
         assert!(direct_tag(&RoutePlan::Chain).is_none());
-        assert!(direct_tag(&RoutePlan::Rule {
-            index: 0,
-            action: RouteAction::Cf,
-        })
-        .is_none());
-        assert!(direct_tag(&RoutePlan::Rule {
-            index: 0,
-            action: RouteAction::Proxy,
-        })
-        .is_none());
+        assert!(
+            direct_tag(&RoutePlan::Rule {
+                index: 0,
+                action: RouteAction::Cf,
+            })
+            .is_none()
+        );
+        assert!(
+            direct_tag(&RoutePlan::Rule {
+                index: 0,
+                action: RouteAction::Proxy,
+            })
+            .is_none()
+        );
     }
 
     #[tokio::test]
     async fn resolve_v4_accepts_literal_and_rejects_v6() {
         let a = Address::from((Ipv4Addr::new(127, 0, 0, 1), 53));
-        assert_eq!(resolve_v4(&a).await.unwrap(), SocketAddr::from(([127, 0, 0, 1], 53)));
+        assert_eq!(
+            resolve_v4(&a).await.unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 53))
+        );
         let v6: SocketAddr = "[::1]:443".parse().unwrap();
         assert!(resolve_v4(&Address::from(v6)).await.is_err());
     }
@@ -722,11 +725,7 @@ mod tests {
         cfg.health.timeout_secs = 2;
         cfg.tun.udp_timeout = 5;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = EngineCtx::new(
-            Arc::new(cfg.clone()),
-            Arc::new(StateStore::new(&cfg)),
-            tx,
-        );
+        let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -775,7 +774,10 @@ mod tests {
         target: SocketAddr,
         payload: &[u8],
     ) -> Vec<u8> {
-        client.send_to(payload, Address::from(target)).await.unwrap();
+        client
+            .send_to(payload, Address::from(target))
+            .await
+            .unwrap();
         let mut buf = Vec::new();
         let (n, from) = client
             .recv_from(Duration::from_secs(3), &mut buf)
@@ -794,8 +796,14 @@ mod tests {
         let client = associate(engine).await;
 
         // 同一客户端 socket 发往两个目标：各自独立表项（V2 语义）
-        assert_eq!(echo_once(&client, e1, b"first-target").await, b"first-target");
-        assert_eq!(echo_once(&client, e2, b"second-target").await, b"second-target");
+        assert_eq!(
+            echo_once(&client, e1, b"first-target").await,
+            b"first-target"
+        );
+        assert_eq!(
+            echo_once(&client, e2, b"second-target").await,
+            b"second-target"
+        );
         // 已建表项复用：再发一次仍通
         assert_eq!(echo_once(&client, e1, b"again").await, b"again");
         // 流量入账：直连不归属上游，但中继不该 panic；ACTIVE 回到基线由超时回收负责
@@ -820,7 +828,10 @@ mod tests {
         let echo = spawn_echo().await;
         let client = associate(a).await;
 
-        assert_eq!(echo_once(&client, echo, b"via-upstream").await, b"via-upstream");
+        assert_eq!(
+            echo_once(&client, echo, b"via-upstream").await,
+            b"via-upstream"
+        );
     }
 
     #[tokio::test]
@@ -829,11 +840,7 @@ mod tests {
         cfg.upstreams.clear();
         cfg.tun.udp_enabled = false;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = EngineCtx::new(
-            Arc::new(cfg.clone()),
-            Arc::new(StateStore::new(&cfg)),
-            tx,
-        );
+        let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let ctx2 = ctx.clone();

@@ -515,7 +515,10 @@ pub struct TunConfig {
     #[serde(default = "d_true", skip_serializing_if = "is_true")]
     pub udp_enabled: bool,
     /// UDP 会话空闲超时（秒）：无双向报文即回收 NAT 表项与出站 socket。
-    #[serde(default = "d_tun_udp_timeout", skip_serializing_if = "is_default_udp_timeout")]
+    #[serde(
+        default = "d_tun_udp_timeout",
+        skip_serializing_if = "is_default_udp_timeout"
+    )]
     pub udp_timeout: u64,
     /// 本地进程旁路标记：出站 socket 打此 mark 后经 `route_table` 走原默认路由。
     #[serde(default = "d_tun_fwmark")]

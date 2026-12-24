@@ -5,11 +5,11 @@
 
 use std::sync::Arc;
 
+use socks5_impl::Address;
 use socks5_impl::protocol::Reply;
 use socks5_impl::server::auth::NoAuth;
 use socks5_impl::server::connection::connect::NeedReply as ConnectNeedReply;
 use socks5_impl::server::{AuthAdaptor, ClientConnection, Connect, IncomingConnection};
-use socks5_impl::Address;
 use tokio::net::TcpStream;
 
 use super::router;
@@ -85,11 +85,7 @@ pub async fn handle(stream: TcpStream, ctx: Arc<EngineCtx>) {
 }
 
 /// CONNECT：选路 → 记账流 → 回复成功 → 双向转发。失败回 0x01 并记日志。
-async fn connect_flow(
-    c: Connect<ConnectNeedReply>,
-    addr: Address,
-    ctx: Arc<EngineCtx>,
-) {
+async fn connect_flow(c: Connect<ConnectNeedReply>, addr: Address, ctx: Arc<EngineCtx>) {
     let host = addr.host();
     let port = addr.port();
     match router::connect_tracked(&ctx, "SOCKS5", &host, port).await {
