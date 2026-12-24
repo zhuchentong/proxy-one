@@ -2,7 +2,7 @@
 //! 日志落盘见 [`super::filelog`]。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,9 @@ use super::rules::{ConnRegistry, RuleTable};
 use crate::config::{Config, RouteAction, RouteRule};
 
 use super::cf::{PoolRuntime, PoolStatus};
-use super::filelog::FileLogger;
+use super::filelog::{LogLine, LogSink};
+use super::limits::ConnectionLimiter;
+use super::log_agg::LogAggregator;
 use super::upstream::ResolvedKind;
 use crate::split::SplitMatcher;
 
@@ -21,7 +23,7 @@ pub use proxyone_types::engine::state::{
     TimelineCell, UpstreamState,
 };
 
-const LOG_CAP: usize = 200;
+pub(super) const LOG_CAP: usize = 200;
 
 /// 健康时间线窗口：最近 20 分钟，10s 一格共 120 格，样本上限 240。
 pub const TIMELINE_WINDOW_SECS: u64 = 20 * 60;
@@ -51,8 +53,30 @@ pub struct StateStore {
     pool: Mutex<PoolStatus>,
     /// 各转发规则命中统计（按配置索引对齐）
     rule_runtime: Mutex<Vec<RuleRuntime>>,
-    /// 日志文件写入器；独立锁，文件 IO 不与快照锁互相放大竞争
-    file: Mutex<FileLogger>,
+    /// 内存日志环（容量固定，满时 O(1) 覆盖最旧一条）；写线程也共享以输出丢弃摘要
+    logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    /// 异步日志写入端；文件 IO 在独立线程完成，不阻塞转发与快照锁
+    log_sink: LogSink,
+    /// 客户端预握手/认证超时次数
+    handshake_timeouts: AtomicU64,
+    /// 健康状态原子缓存：路由选路读取时不锁快照
+    status_cache: Vec<AtomicU8>,
+}
+
+fn status_code(s: HealthStatus) -> u8 {
+    match s {
+        HealthStatus::Unknown => 0,
+        HealthStatus::Up => 1,
+        HealthStatus::Down => 2,
+    }
+}
+
+fn status_from_code(code: u8) -> HealthStatus {
+    match code {
+        1 => HealthStatus::Up,
+        2 => HealthStatus::Down,
+        _ => HealthStatus::Unknown,
+    }
 }
 
 impl StateStore {
@@ -93,6 +117,15 @@ impl StateStore {
                 .map(|_| VecDeque::with_capacity(TIMELINE_CAP))
                 .collect(),
         );
+        let logs = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_CAP)));
+        let log_sink = LogSink::new(
+            if cfg!(test) {
+                None
+            } else {
+                crate::config::logs_dir()
+            },
+            logs.clone(),
+        );
         StateStore {
             snap: Mutex::new(Snapshot {
                 phase: Phase::Stopped,
@@ -109,13 +142,23 @@ impl StateStore {
             timeline,
             pool: Mutex::new(PoolStatus::default()),
             rule_runtime: Mutex::new(vec![RuleRuntime::default(); cfg.routes.len()]),
-            // 测试构建不落盘：cargo test 会构造 StateStore，避免污染用户真实日志
-            file: Mutex::new(FileLogger::open(if cfg!(test) {
-                None
-            } else {
-                crate::config::logs_dir()
-            })),
+            logs,
+            log_sink,
+            handshake_timeouts: AtomicU64::new(0),
+            status_cache: cfg
+                .upstreams
+                .iter()
+                .map(|_| AtomicU8::new(status_code(HealthStatus::Unknown)))
+                .collect(),
         }
+    }
+
+    pub fn record_handshake_timeout(&self) {
+        self.handshake_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn handshake_timeouts(&self) -> u64 {
+        self.handshake_timeouts.load(Ordering::Relaxed)
     }
 
     /// 隧道建立时 +1。
@@ -125,11 +168,26 @@ impl StateStore {
         }
     }
 
-    /// 连接结束时累计上下行字节数。
+    /// 连接结束时累计上下行字节数（测试/批量接口；数据面使用单方向方法）。
+    #[allow(dead_code)]
     pub fn record_traffic(&self, idx: usize, up: u64, down: u64) {
         if let Some(s) = self.stats.get(idx) {
             s.bytes_up.fetch_add(up, Ordering::Relaxed);
             s.bytes_down.fetch_add(down, Ordering::Relaxed);
+        }
+    }
+
+    /// 单向上行记账（数据面回调专用，避免另一方向的无谓原子写）。
+    pub fn record_traffic_up(&self, idx: usize, n: u64) {
+        if let Some(s) = self.stats.get(idx) {
+            s.bytes_up.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// 单向下行记账。
+    pub fn record_traffic_down(&self, idx: usize, n: u64) {
+        if let Some(s) = self.stats.get(idx) {
+            s.bytes_down.fetch_add(n, Ordering::Relaxed);
         }
     }
 
@@ -286,43 +344,45 @@ impl StateStore {
 
     pub fn log(&self, level: LogLevel, msg: impl Into<String>) {
         let msg = msg.into();
-        let time = now_string();
-        println!("[{time}] [{level}] {msg}");
+        let at = chrono::Local::now();
+        let time = at.format("%H:%M:%S").to_string();
         {
-            let mut snap = self.snap.lock().unwrap();
-            snap.logs.push(LogEntry {
-                time: time.clone(),
+            let mut logs = self.logs.lock().unwrap();
+            logs.push_back(LogEntry {
+                time,
                 level,
                 msg: msg.clone(),
             });
-            let len = snap.logs.len();
-            if len > LOG_CAP {
-                snap.logs.drain(0..len - LOG_CAP);
+            while logs.len() > LOG_CAP {
+                logs.pop_front();
             }
         }
-        let date = chrono::Local::now().format("%F ");
-        if let Ok(mut f) = self.file.lock() {
-            f.write_line(&format!("{date}[{time}] [{level}] {msg}"));
-        }
+        let _ = self.log_sink.try_send(LogLine { at, level, msg });
+    }
+
+    /// 被日志有界队列丢弃的日志条数（供观测/测试）。
+    pub fn log_dropped(&self) -> u64 {
+        self.log_sink.dropped()
     }
 
     pub fn update<T>(&self, idx: usize, f: impl FnOnce(&mut UpstreamState) -> T) -> Option<T> {
         let mut snap = self.snap.lock().unwrap();
         let u = snap.upstreams.get_mut(idx)?;
-        Some(f(u))
+        let out = f(u);
+        if let Some(cache) = self.status_cache.get(idx) {
+            cache.store(status_code(u.status), Ordering::Relaxed);
+        }
+        Some(out)
     }
 
     pub fn clear_logs(&self) {
-        self.snap.lock().unwrap().logs.clear();
+        self.logs.lock().unwrap().clear();
     }
 
     pub fn statuses(&self) -> Vec<HealthStatus> {
-        self.snap
-            .lock()
-            .unwrap()
-            .upstreams
+        self.status_cache
             .iter()
-            .map(|u| u.status)
+            .map(|s| status_from_code(s.load(Ordering::Relaxed)))
             .collect()
     }
 
@@ -365,6 +425,7 @@ impl StateStore {
         }
         snap.pool = self.pool.lock().unwrap().clone();
         snap.rules = self.rule_runtime.lock().unwrap().clone();
+        snap.logs = self.logs.lock().unwrap().iter().cloned().collect();
         snap
     }
 
@@ -395,7 +456,7 @@ fn bucket_kind(samples: &[CheckSample]) -> CellKind {
 pub struct EngineCtx {
     pub cfg: Arc<Config>,
     pub state: Arc<StateStore>,
-    pub health_tx: mpsc::UnboundedSender<()>,
+    pub health_tx: mpsc::Sender<()>,
     pub kind_cache: Mutex<HashMap<String, ResolvedKind>>,
     pub url_warned: AtomicBool,
     /// CF 优选池（规则命中的 `cf` 动作使用）。
@@ -408,16 +469,16 @@ pub struct EngineCtx {
     pub conns: Arc<ConnRegistry>,
     /// 自动分流快照；数据热更新通过共享的 Arc 对新连接即时生效。
     pub split: Arc<SplitMatcher>,
+    /// 入站连接上限（从 accept 到任务结束的全生命周期许可）。
+    pub conn_limiter: Arc<ConnectionLimiter>,
+    /// 热路径日志聚合器（由 rates 每秒 flush）。
+    pub log_agg: LogAggregator,
 }
 
 impl EngineCtx {
     /// 测试用构造入口：规则表取自 `cfg.routes`。引擎启动走 [`Self::with_rules`]。
     #[cfg(test)]
-    pub fn new(
-        cfg: Arc<Config>,
-        state: Arc<StateStore>,
-        health_tx: mpsc::UnboundedSender<()>,
-    ) -> Arc<Self> {
+    pub fn new(cfg: Arc<Config>, state: Arc<StateStore>, health_tx: mpsc::Sender<()>) -> Arc<Self> {
         let rules = Arc::new(RuleTable::new(cfg.routes.clone()));
         Self::with_rules(cfg, state, health_tx, rules)
     }
@@ -427,7 +488,7 @@ impl EngineCtx {
     pub fn with_rules(
         cfg: Arc<Config>,
         state: Arc<StateStore>,
-        health_tx: mpsc::UnboundedSender<()>,
+        health_tx: mpsc::Sender<()>,
         rules: Arc<RuleTable>,
     ) -> Arc<Self> {
         Self::with_rules_and_split(cfg, state, health_tx, rules, Arc::new(SplitMatcher::new()))
@@ -437,11 +498,12 @@ impl EngineCtx {
     pub fn with_rules_and_split(
         cfg: Arc<Config>,
         state: Arc<StateStore>,
-        health_tx: mpsc::UnboundedSender<()>,
+        health_tx: mpsc::Sender<()>,
         rules: Arc<RuleTable>,
         split: Arc<SplitMatcher>,
     ) -> Arc<Self> {
         let pool = PoolRuntime::with_rules(&cfg, state.clone(), rules.clone());
+        let conn_limiter = Arc::new(ConnectionLimiter::new(cfg.general.max_connections));
         Arc::new(EngineCtx {
             cfg,
             state,
@@ -453,6 +515,8 @@ impl EngineCtx {
             rules,
             conns: Arc::new(ConnRegistry::new()),
             split,
+            conn_limiter,
+            log_agg: LogAggregator::new(),
         })
     }
 
@@ -465,6 +529,7 @@ impl EngineCtx {
             return 0;
         };
         let (new, _) = self.rules.snapshot();
+        self.pool.clear_rule_caches();
         self.state.realign_rules(&old, &new);
         self.cf_miss_logged.lock().unwrap().clear();
         let cut = self

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
 use maxminddb::{Reader, path};
@@ -761,7 +761,7 @@ struct SplitCache {
 /// 可热替换的自动分流快照 + 有界查询缓存。
 pub struct SplitMatcher {
     current: RwLock<Arc<SplitRules>>,
-    cache: Mutex<SplitCache>,
+    cache: RwLock<SplitCache>,
 }
 
 impl Default for SplitMatcher {
@@ -774,7 +774,7 @@ impl SplitMatcher {
     pub fn new() -> Self {
         SplitMatcher {
             current: RwLock::new(Arc::new(SplitRules::default())),
-            cache: Mutex::new(SplitCache::default()),
+            cache: RwLock::new(SplitCache::default()),
         }
     }
 
@@ -785,7 +785,7 @@ impl SplitMatcher {
     pub fn replace(&self, rules: Arc<SplitRules>) {
         let version = rules.report.data_version;
         *self.current.write().unwrap() = rules;
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.write().unwrap();
         if cache.version != version {
             cache.version = version;
             cache.entries.clear();
@@ -812,22 +812,26 @@ impl SplitMatcher {
         let rules = self.snapshot();
         let version = rules.report.data_version;
         {
-            let mut cache = self.cache.lock().unwrap();
-            if cache.version != version {
-                cache.version = version;
-                cache.entries.clear();
-            } else if let Some(hit) = cache.entries.get(&key) {
+            let cache = self.cache.read().unwrap();
+            if cache.version == version
+                && let Some(hit) = cache.entries.get(&key)
+            {
                 return hit.clone();
             }
         }
         let decision = rules.decide(&key);
-        let mut cache = self.cache.lock().unwrap();
-        if cache.version == version {
-            if cache.entries.len() >= CACHE_CAP {
-                cache.entries.clear();
-            }
-            cache.entries.insert(key, decision.clone());
+        let mut cache = self.cache.write().unwrap();
+        if cache.version != version {
+            cache.version = version;
+            cache.entries.clear();
         }
+        if cache.entries.len() >= CACHE_CAP {
+            // 有界淘汰一条而不是整表清空，避免满容量后的查询全部回到慢路径。
+            if let Some(k) = cache.entries.keys().next().cloned() {
+                cache.entries.remove(&k);
+            }
+        }
+        cache.entries.insert(key, decision.clone());
         decision
     }
 }

@@ -125,11 +125,17 @@ pub struct Candidate {
     pub suspect: u8,
 }
 
+/// 归一化策略：`Unknown` 与延迟优先等价，避免同一规则产生多个缓存 key。
+fn effective_strategy(rule: &RouteRule, fallback: RouteStrategy) -> RouteStrategy {
+    match rule.strategy.unwrap_or(fallback) {
+        RouteStrategy::Unknown => RouteStrategy::Latency,
+        s => s,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HostEntry {
     pub candidates: Vec<Candidate>,
-    /// 轮换游标：每次取候选后 +1，使 Top-K 均匀分摊。
-    pub cursor: usize,
 }
 
 /// 池任务类型：统计与时间戳按类型隔离，互不覆盖。
@@ -212,6 +218,12 @@ pub struct PoolRuntime {
     /// 当前规则表：与引擎共用，热更新后立即按新规则工作。
     rules: Arc<RuleTable>,
     data: RwLock<HashMap<HostKey, HostEntry>>,
+    /// 按 `(HostKey, 归一化策略)` 缓存排序后的候选索引；候选变化时整体失效。
+    rank_cache: RwLock<HashMap<(HostKey, RouteStrategy), Vec<usize>>>,
+    /// 每个 host 的轮转游标（与 data 读写锁分离，pick 可只读 data）。
+    cursors: Mutex<HashMap<HostKey, Arc<AtomicU64>>>,
+    /// 手写候选解析缓存（按候选内容键，规则热更新时清空）。
+    manual_cache: Mutex<HashMap<String, Arc<Vec<IpAddr>>>>,
     known_ips: RwLock<Vec<IpAddr>>,
     in_flight: Mutex<HashSet<HostKey>>,
     /// cleanip 列表缓存：`(抓取时间 unix, IP 列表)`；失败时沿用上次成功列表。
@@ -270,6 +282,9 @@ impl PoolRuntime {
             pool_cfg: cfg.cf_pool.clone(),
             rules,
             data: RwLock::new(data),
+            rank_cache: RwLock::new(HashMap::new()),
+            cursors: Mutex::new(HashMap::new()),
+            manual_cache: Mutex::new(HashMap::new()),
             known_ips: RwLock::new(Vec::new()),
             in_flight: Mutex::new(HashSet::new()),
             cleanip_cache: Mutex::new(None),
@@ -451,11 +466,23 @@ impl PoolRuntime {
     /// 调用方直接回退上游链。
     pub fn pick(&self, rule: &RouteRule) -> Option<IpAddr> {
         if !rule.candidates.is_empty() {
-            let ips: Vec<IpAddr> = rule
-                .candidates
-                .iter()
-                .filter_map(|s| s.trim().parse().ok())
-                .collect();
+            let cache_key = rule.candidates.join(",");
+            let ips = {
+                let cache = self.manual_cache.lock().ok()?;
+                cache.get(&cache_key).cloned()
+            }
+            .unwrap_or_else(|| {
+                let parsed: Arc<Vec<IpAddr>> = Arc::new(
+                    rule.candidates
+                        .iter()
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect(),
+                );
+                if let Ok(mut cache) = self.manual_cache.lock() {
+                    cache.insert(cache_key, parsed.clone());
+                }
+                parsed
+            });
             if !ips.is_empty() {
                 let n = self.manual_cursor.fetch_add(1, Ordering::Relaxed) as usize;
                 return ips.get(n % ips.len()).copied();
@@ -465,45 +492,88 @@ impl PoolRuntime {
             return None;
         }
         let key = HostKey::from_rule(rule);
-        let mut data = self.data.write().ok()?;
-        let entry = data.get_mut(&key)?;
-        let mut usable: Vec<usize> = entry
-            .candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.ok && c.suspect < 2)
-            .filter(|(_, c)| {
-                self.pool_cfg.max_latency_ms == 0 || c.latency_ms <= self.pool_cfg.max_latency_ms
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if usable.is_empty() {
-            // 绝对门槛把候选全滤掉时退化为“有可用即用”，避免池被阈值饿死。
-            usable = entry
-                .candidates
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.ok && c.suspect < 2)
-                .map(|(i, _)| i)
-                .collect();
-        }
-        if usable.is_empty() {
-            return None;
-        }
-        match rule.strategy.unwrap_or(self.pool_cfg.strategy) {
-            RouteStrategy::Throughput => usable.sort_by(|&a, &b| {
-                let (ca, cb) = (&entry.candidates[a], &entry.candidates[b]);
-                cb.throughput_bps
-                    .unwrap_or(0)
-                    .cmp(&ca.throughput_bps.unwrap_or(0))
-                    .then(ca.latency_ms.cmp(&cb.latency_ms))
-            }),
-            _ => usable.sort_by_key(|&i| entry.candidates[i].latency_ms),
-        }
+        let strategy = effective_strategy(rule, self.pool_cfg.strategy);
+        let data = self.data.read().ok()?;
+        let entry = data.get(&key)?;
+        let cache_key = (key.clone(), strategy);
+        let cached = self
+            .rank_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).cloned());
+        let usable = match cached {
+            Some(v) => v,
+            None => {
+                let mut usable: Vec<usize> = entry
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.ok && c.suspect < 2)
+                    .filter(|(_, c)| {
+                        self.pool_cfg.max_latency_ms == 0
+                            || c.latency_ms <= self.pool_cfg.max_latency_ms
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if usable.is_empty() {
+                    // 绝对门槛把候选全滤掉时退化为“有可用即用”，避免池被阈值饿死。
+                    usable = entry
+                        .candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.ok && c.suspect < 2)
+                        .map(|(i, _)| i)
+                        .collect();
+                }
+                if usable.is_empty() {
+                    return None;
+                }
+                match strategy {
+                    RouteStrategy::Throughput => usable.sort_by(|&a, &b| {
+                        let (ca, cb) = (&entry.candidates[a], &entry.candidates[b]);
+                        cb.throughput_bps
+                            .unwrap_or(0)
+                            .cmp(&ca.throughput_bps.unwrap_or(0))
+                            .then(ca.latency_ms.cmp(&cb.latency_ms))
+                    }),
+                    _ => usable.sort_by_key(|&i| entry.candidates[i].latency_ms),
+                }
+                if let Ok(mut cache) = self.rank_cache.write() {
+                    cache.insert(cache_key, usable.clone());
+                }
+                usable
+            }
+        };
         let k = self.pool_cfg.rotate_candidates.min(usable.len()).max(1);
-        let chosen = usable[entry.cursor % k];
-        entry.cursor = entry.cursor.wrapping_add(1);
+        let cursor = {
+            let mut cursors = self.cursors.lock().ok()?;
+            cursors
+                .entry(key)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                .clone()
+        };
+        let n = cursor.fetch_add(1, Ordering::Relaxed) as usize;
+        let chosen = usable[n % k];
         entry.candidates.get(chosen).map(|c| c.ip)
+    }
+
+    /// 手写候选缓存清空（规则热更新后调用；内容键本身也能保证旧内容不被误用）。
+    pub fn clear_manual_cache(&self) {
+        if let Ok(mut cache) = self.manual_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    fn invalidate_rank_cache(&self) {
+        if let Ok(mut cache) = self.rank_cache.write() {
+            cache.clear();
+        }
+    }
+
+    /// 规则热更新后清理规则相关的派生缓存（手写候选与排序缓存）。
+    pub fn clear_rule_caches(&self) {
+        self.clear_manual_cache();
+        self.invalidate_rank_cache();
     }
 
     /// 候选拨号失败：标记不健康并触发一次惰性复验。
@@ -519,6 +589,7 @@ impl PoolRuntime {
                 c.checked_at = Some(unix_now());
             }
         }
+        self.invalidate_rank_cache();
         self.ensure_host(rule);
         self.publish();
     }
@@ -597,13 +668,11 @@ impl PoolRuntime {
         let chosen = select_probe_ips(&ips, &[], limit);
         let candidates = self.probe_target(&target, &chosen, false, false).await;
         if !candidates.is_empty() {
-            self.data.write().unwrap().insert(
-                key,
-                HostEntry {
-                    candidates,
-                    cursor: 0,
-                },
-            );
+            self.data
+                .write()
+                .unwrap()
+                .insert(key, HostEntry { candidates });
+            self.invalidate_rank_cache();
             self.state.log(
                 LogLevel::Info,
                 format!("CF 池：{} 补验证完成", target.key.label()),
@@ -996,10 +1065,7 @@ impl PoolRuntime {
                     self.set_stage(format!("验证 {}", target.host));
                     self.publish();
                     let candidates = self.probe_target(target, &chosen, false, true).await;
-                    let mut entry = HostEntry {
-                        candidates,
-                        cursor: 0,
-                    };
+                    let mut entry = HostEntry { candidates };
                     entry.candidates.sort_by_key(|c| c.latency_ms);
                     matrix.insert(target.key.clone(), entry);
                 }
@@ -1020,6 +1086,7 @@ impl PoolRuntime {
                     data.insert(key, merged);
                 }
                 drop(data);
+                self.invalidate_rank_cache();
             }
         }
         self.finish_job(Which::Refresh, started, scanned, error, budget_start)
@@ -1079,14 +1146,13 @@ impl PoolRuntime {
             if let Some(entry) = data.get_mut(&target.key) {
                 entry.candidates = merge_entries(
                     Some(entry),
-                    HostEntry {
-                        candidates,
-                        cursor: entry.cursor,
-                    },
+                    HostEntry { candidates },
                     self.pool_cfg.max_candidates,
                 )
                 .candidates;
             }
+            drop(data);
+            self.invalidate_rank_cache();
         }
         self.finish_job(which, started, rescanned, error, budget_start)
             .await;
@@ -2000,13 +2066,7 @@ fn load_pool(path: &Path) -> (HashMap<HostKey, HostEntry>, Option<u64>) {
             })
             .collect();
         if !candidates.is_empty() {
-            map.insert(
-                key,
-                HostEntry {
-                    candidates,
-                    cursor: 0,
-                },
-            );
+            map.insert(key, HostEntry { candidates });
         }
     }
     (map, Some(doc.updated_at))
@@ -2149,7 +2209,6 @@ bad line
                 checked_at: None,
                 suspect: 0,
             }],
-            cursor: 0,
         };
         let fresh = HostEntry {
             candidates: vec![Candidate {
@@ -2160,7 +2219,6 @@ bad line
                 checked_at: None,
                 suspect: 0,
             }],
-            cursor: 0,
         };
         let merged = merge_entries(Some(&old), fresh, 12);
         assert_eq!(merged.candidates.len(), 2);
@@ -2215,7 +2273,6 @@ bad line
                         suspect: 0,
                     },
                 ],
-                cursor: 0,
             },
         );
         drop(data);
@@ -2238,7 +2295,6 @@ bad line
                 checked_at: Some(1),
                 suspect: 0,
             }],
-            cursor: 0,
         };
         let fresh = HostEntry {
             candidates: vec![Candidate {
@@ -2249,7 +2305,6 @@ bad line
                 checked_at: Some(2),
                 suspect: 0,
             }],
-            cursor: 0,
         };
         let merged = merge_entries(Some(&old), fresh, 12);
         assert_eq!(merged.candidates.len(), 1);
@@ -2319,7 +2374,6 @@ bad line
             generic_target_key(),
             HostEntry {
                 candidates: Vec::new(),
-                cursor: 0,
             },
         );
         assert!(!pool.needs_bootstrap());
@@ -2430,7 +2484,6 @@ bad line
                     checked_at: None,
                     suspect: 0,
                 }],
-                cursor: 0,
             },
         );
         let st = pool.status();

@@ -140,6 +140,18 @@ fn merge_config(draft: &mut config::Config, old: &config::Config, new: &config::
         &mut conflict,
     );
     merge_val(
+        &mut draft.general.max_connections,
+        &old.general.max_connections,
+        &new.general.max_connections,
+        &mut conflict,
+    );
+    merge_val(
+        &mut draft.general.handshake_timeout_secs,
+        &old.general.handshake_timeout_secs,
+        &new.general.handshake_timeout_secs,
+        &mut conflict,
+    );
+    merge_val(
         &mut draft.health.interval_secs,
         &old.health.interval_secs,
         &new.health.interval_secs,

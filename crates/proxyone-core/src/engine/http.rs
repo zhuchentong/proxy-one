@@ -8,7 +8,6 @@ use tokio::net::TcpStream;
 
 use super::router;
 use super::state::EngineCtx;
-use super::state::LogLevel;
 use super::stream::{CountingStream, noop_callbacks, read_head, traffic_callbacks};
 use super::upstream;
 use super::url::{authority_path, split_host_port};
@@ -136,7 +135,11 @@ async fn handle_connect(
             router::note_upstream_failure(&ctx, route, res.is_err());
         }
         Err(e) => {
-            ctx.log(LogLevel::Warn, format!("CONNECT {host}:{port} 失败: {e}"));
+            super::log_agg::record(
+                &ctx,
+                super::log_agg::LogCategory::ConnectFail,
+                format!("CONNECT {host}:{port} 失败: {e}"),
+            );
             let _ = stream.write_all(BAD_GATEWAY).await;
         }
     }
@@ -184,8 +187,9 @@ async fn handle_plain(mut stream: TcpStream, ctx: Arc<EngineCtx>, req: Request, 
             router::note_upstream_failure(&ctx, route, res.is_err());
         }
         Err(e) => {
-            ctx.log(
-                LogLevel::Warn,
+            super::log_agg::record(
+                &ctx,
+                super::log_agg::LogCategory::ConnectFail,
                 format!("{} {host}:{port} 失败: {e}", req.method),
             );
             let _ = stream.write_all(BAD_GATEWAY).await;
@@ -288,7 +292,7 @@ mod tests {
     }
 
     /// 构造仅含一个指定 mock 上游的引擎上下文，返回 (ctx, 健康触发接收端)。
-    fn ctx_with_mock(addr: String) -> (Arc<EngineCtx>, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    fn ctx_with_mock(addr: String) -> (Arc<EngineCtx>, tokio::sync::mpsc::Receiver<()>) {
         let cfg = Config {
             upstreams: vec![UpstreamConfig {
                 name: "mock".into(),
@@ -300,7 +304,7 @@ mod tests {
             }],
             ..Config::default()
         };
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
         let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
         (ctx, rx)
     }
@@ -347,7 +351,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.upstreams.clear();
         cfg.general.bypass_hosts = vec![target.clone()];
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
 
         let client = TcpStream::connect(listener.local_addr().unwrap())

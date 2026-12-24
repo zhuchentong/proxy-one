@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -22,26 +22,26 @@ use crate::split::SplitMatcher;
 
 /// 转发规则表：可整体替换，每次替换版本号加一。
 pub struct RuleTable {
-    inner: Mutex<(Arc<Vec<RouteRule>>, u64)>,
+    inner: RwLock<(Arc<Vec<RouteRule>>, u64)>,
 }
 
 impl RuleTable {
     /// 建表；初始版本号为 1。
     pub fn new(rules: Vec<RouteRule>) -> Self {
         RuleTable {
-            inner: Mutex::new((Arc::new(rules), 1)),
+            inner: RwLock::new((Arc::new(rules), 1)),
         }
     }
 
     /// 当前的规则与版本号（两者一定一致）。
     pub fn snapshot(&self) -> (Arc<Vec<RouteRule>>, u64) {
-        self.inner.lock().unwrap().clone()
+        self.inner.read().unwrap().clone()
     }
 
     /// 换入新规则并递增版本号，返回被换下的旧表。
     /// 新旧内容相同则什么都不做（版本号不变），返回 `None`。
     pub fn replace(&self, rules: Vec<RouteRule>) -> Option<(Arc<Vec<RouteRule>>, u64)> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.write().unwrap();
         if *guard.0 == rules {
             return None;
         }
@@ -104,9 +104,11 @@ pub fn verdict_of_with_split(
     Verdict::Chain
 }
 
-/// 进行中的连接登记表。
+/// 进行中的连接登记表：按连接 id 分片，降低注册/注销/规则扫描的锁竞争。
+const CONN_SHARDS: usize = 16;
+
 pub struct ConnRegistry {
-    inner: Mutex<HashMap<u64, ConnEntry>>,
+    shards: [Mutex<HashMap<u64, ConnEntry>>; CONN_SHARDS],
     next_id: AtomicU64,
 }
 
@@ -123,9 +125,13 @@ struct ConnEntry {
 impl ConnRegistry {
     pub fn new() -> Self {
         ConnRegistry {
-            inner: Mutex::new(HashMap::new()),
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    fn shard_of(id: u64) -> usize {
+        (id as usize) & (CONN_SHARDS - 1)
     }
 
     /// 登记一条连接。`recorded_version` 是选路时看到的规则版本；登记时规则已经
@@ -156,8 +162,10 @@ impl ConnRegistry {
         recorded_version: u64,
     ) -> ConnGuard {
         let (cancel, rx) = watch::channel(false);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let shard = Self::shard_of(id);
         // 锁内读当前规则：这之后发生的换表都会被换表后的扫描看到。
-        let mut inner = self.inner.lock().unwrap();
+        let mut entries = self.shards[shard].lock().unwrap();
         let (current, version) = rules.snapshot();
         let verdict = if recorded_version == version {
             verdict
@@ -168,8 +176,7 @@ impl ConnRegistry {
             }
             now
         };
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        inner.insert(
+        entries.insert(
             id,
             ConnEntry {
                 host: host.to_string(),
@@ -181,6 +188,7 @@ impl ConnRegistry {
         );
         ConnGuard {
             registry: Arc::clone(self),
+            shard,
             id,
             rx,
         }
@@ -200,22 +208,33 @@ impl ConnRegistry {
         cfg: &Config,
         split: Option<&SplitMatcher>,
     ) -> usize {
-        let mut inner = self.inner.lock().unwrap();
         let (current, version) = rules.snapshot();
         let mut cancelled = 0;
-        for entry in inner.values_mut() {
-            if entry.version == version {
-                continue;
-            }
-            let now = verdict_of_with_split(&current, cfg, split, &entry.host, entry.port);
-            entry.version = version;
-            if now != entry.verdict {
-                entry.verdict = now;
-                let _ = entry.cancel.send(true);
-                cancelled += 1;
+        for shard in &self.shards {
+            let mut entries = shard.lock().unwrap();
+            for entry in entries.values_mut() {
+                // 版本单调：并发 rescan 时不允许用较旧版本覆盖较新记录。
+                if entry.version >= version {
+                    continue;
+                }
+                let now = verdict_of_with_split(&current, cfg, split, &entry.host, entry.port);
+                entry.version = version;
+                if now != entry.verdict {
+                    entry.verdict = now;
+                    let _ = entry.cancel.send(true);
+                    cancelled += 1;
+                }
             }
         }
         cancelled
+    }
+
+    #[cfg(test)]
+    fn total_len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().len())
+            .sum()
     }
 }
 
@@ -228,6 +247,7 @@ impl Default for ConnRegistry {
 /// 一条已登记连接的凭证：丢弃时撤销登记；规则变化后可通过它得知连接被取消。
 pub struct ConnGuard {
     registry: Arc<ConnRegistry>,
+    shard: usize,
     id: u64,
     rx: watch::Receiver<bool>,
 }
@@ -254,7 +274,10 @@ impl ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.registry.inner.lock().unwrap().remove(&self.id);
+        self.registry.shards[self.shard]
+            .lock()
+            .unwrap()
+            .remove(&self.id);
     }
 }
 
@@ -485,7 +508,7 @@ mod tests {
 
         // 已对齐到当前版本的连接不会被重复取消
         assert_eq!(registry.rescan(&rules, &cfg), 0);
-        assert_eq!(registry.inner.lock().unwrap().len(), 3);
+        assert_eq!(registry.total_len(), 3);
 
         // 再次变化：这次轮到 a
         rules.replace(vec![
@@ -500,7 +523,7 @@ mod tests {
         drop(keep);
         drop(cut);
         drop(no_rule);
-        assert!(registry.inner.lock().unwrap().is_empty());
+        assert_eq!(registry.total_len(), 0);
     }
 
     /// 测试用配置：不碰磁盘与外网——监听临时端口、健康检查指向关闭的本机端口。

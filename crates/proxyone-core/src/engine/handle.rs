@@ -333,7 +333,7 @@ async fn engine_main(
         .map(|a| a.to_string())
         .unwrap_or_else(|_| cfg.general.listen.clone());
 
-    let (health_tx, health_rx) = mpsc::unbounded_channel();
+    let (health_tx, health_rx) = mpsc::channel(1);
     let rule_count = rules.len();
     let ctx = EngineCtx::with_rules_and_split(
         cfg.clone(),
@@ -348,6 +348,24 @@ async fn engine_main(
         LogLevel::Ok,
         format!("✅ 开始监听 {addr}（HTTP + SOCKS5 混合入口）"),
     );
+    state.log(
+        LogLevel::Info,
+        format!(
+            "连接上限 {}（0=不限制），握手超时 {}s",
+            if cfg.general.max_connections == 0 {
+                "不限制".into()
+            } else {
+                cfg.general.max_connections.to_string()
+            },
+            cfg.general.handshake_timeout_secs
+        ),
+    );
+    if let Some(w) = crate::platform::fd_limit::fd_limit_warning(
+        cfg.general.max_connections,
+        crate::platform::fd_limit::soft_nofile_limit(),
+    ) {
+        state.log(LogLevel::Warn, w);
+    }
     if cfg.upstreams.is_empty() {
         state.log(LogLevel::Warn, "未配置任何上游，请求将全部直连");
     }
@@ -400,7 +418,7 @@ async fn engine_main(
         stop_rx.clone(),
     ));
     let rules_task = tokio::spawn(rules_loop(ctx.clone(), rules_rx));
-    let _ = health_tx.send(()); // 启动即做一轮健康检查
+    let _ = health_tx.try_send(()); // 启动即做一轮健康检查
 
     // ---- TUN 模式：前置检查 → 数据面 + 路由 + 出站打标 + 上游豁免（失败降级为纯代理模式） ----
     let mut tun: Option<TunRuntime> = None;
@@ -442,10 +460,27 @@ async fn engine_main(
                         state.log(
                             LogLevel::Ok,
                             format!(
-                                "🌐 TUN 已启用：设备 {}，旁路 fwmark {} → 表 {}，fake-IP {}",
-                                rt.spec.tun_name, rt.spec.fwmark, rt.spec.table, cfg.tun.fake_ip_pool
+                                "🌐 TUN 已启用：设备 {}，旁路 fwmark {} → 表 {}，fake-IP {}，会话上限 {}，TCP/UDP 超时 {}s/{}s",
+                                rt.spec.tun_name,
+                                rt.spec.fwmark,
+                                rt.spec.table,
+                                cfg.tun.fake_ip_pool,
+                                cfg.tun.max_sessions,
+                                cfg.tun.tcp_timeout_secs,
+                                cfg.tun.udp_timeout
                             ),
                         );
+                        if cfg.general.max_connections != 0
+                            && cfg.tun.max_sessions > cfg.general.max_connections
+                        {
+                            state.log(
+                                LogLevel::Warn,
+                                format!(
+                                    "TUN 会话上限 {} 大于 max_connections {}；内部回环连接同样计入连接许可，可能提前触发限流",
+                                    cfg.tun.max_sessions, cfg.general.max_connections
+                                ),
+                            );
+                        }
                         // 上游豁免周期刷新（上游重启后规则自动重装）+ 环路看门狗
                         tokio::spawn(rt.exempt.clone().run(stop_rx.clone()));
                         tokio::spawn(super::tun_watch::run(
@@ -607,6 +642,9 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
         mtu: t.mtu,
         fake_ip_pool: t.fake_ip_pool.clone(),
         ipv6_enabled: t.ipv6_enabled,
+        max_sessions: t.max_sessions,
+        tcp_timeout_secs: t.tcp_timeout_secs,
+        udp_timeout_secs: t.udp_timeout,
     };
     let handle = match tun_embed::start(&embed_spec, logger).await {
         Ok(h) => h,

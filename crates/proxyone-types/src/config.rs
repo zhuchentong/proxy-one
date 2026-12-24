@@ -48,6 +48,18 @@ pub struct General {
     /// 是否已经提示过「关闭窗口后驻留托盘」；勾选「不再提示」后置为 true。
     #[serde(default, skip_serializing_if = "is_false")]
     pub close_hint_shown: bool,
+    /// 从 accept 开始计数的在途 TCP 连接上限；0 表示不限制。
+    #[serde(
+        default = "d_max_connections",
+        skip_serializing_if = "is_default_max_connections"
+    )]
+    pub max_connections: usize,
+    /// 首字节嗅探与 SOCKS5 认证/请求读取的超时（秒）；HTTP 请求头仍使用其 30s 超时。
+    #[serde(
+        default = "d_handshake_timeout_secs",
+        skip_serializing_if = "is_default_handshake_timeout_secs"
+    )]
+    pub handshake_timeout_secs: u64,
 }
 
 impl Default for General {
@@ -59,6 +71,8 @@ impl Default for General {
             sysproxy: false,
             bypass_hosts: d_bypass(),
             close_hint_shown: false,
+            max_connections: d_max_connections(),
+            handshake_timeout_secs: d_handshake_timeout_secs(),
         }
     }
 }
@@ -84,6 +98,22 @@ fn d_theme() -> String {
 
 fn d_forward_log() -> bool {
     true
+}
+
+fn d_max_connections() -> usize {
+    4096
+}
+
+fn is_default_max_connections(v: &usize) -> bool {
+    *v == d_max_connections()
+}
+
+fn d_handshake_timeout_secs() -> u64 {
+    10
+}
+
+fn is_default_handshake_timeout_secs(v: &u64) -> bool {
+    *v == d_handshake_timeout_secs()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,7 +286,7 @@ impl<'de> Deserialize<'de> for RouteAction {
 }
 
 /// CF 优选的排序策略：`latency` 延迟优先、`throughput` 吞吐优先。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RouteStrategy {
     #[default]
     Latency,
@@ -533,6 +563,18 @@ pub struct TunConfig {
     /// TUN 关闭/退出时的连接排水窗口（秒）。
     #[serde(default = "d_tun_drain")]
     pub drain_secs: u64,
+    /// tun2proxy 会话上限（TCP/UDP 共享）；默认 200 与 tun2proxy 原默认值一致。
+    #[serde(
+        default = "d_tun_max_sessions",
+        skip_serializing_if = "is_default_tun_max_sessions"
+    )]
+    pub max_sessions: usize,
+    /// tun2proxy TCP 会话空闲超时（秒）。
+    #[serde(
+        default = "d_tun_tcp_timeout",
+        skip_serializing_if = "is_default_tun_tcp_timeout"
+    )]
+    pub tcp_timeout_secs: u64,
 }
 
 impl Default for TunConfig {
@@ -549,6 +591,8 @@ impl Default for TunConfig {
             route_table: d_tun_table(),
             bypass_cidrs: Vec::new(),
             drain_secs: d_tun_drain(),
+            max_sessions: d_tun_max_sessions(),
+            tcp_timeout_secs: d_tun_tcp_timeout(),
         }
     }
 }
@@ -583,6 +627,22 @@ fn d_tun_table() -> u32 {
 
 fn d_tun_drain() -> u64 {
     3
+}
+
+fn d_tun_max_sessions() -> usize {
+    200
+}
+
+fn is_default_tun_max_sessions(v: &usize) -> bool {
+    *v == d_tun_max_sessions()
+}
+
+fn d_tun_tcp_timeout() -> u64 {
+    600
+}
+
+fn is_default_tun_tcp_timeout(v: &u64) -> bool {
+    *v == d_tun_tcp_timeout()
 }
 
 fn tun_is_default(t: &TunConfig) -> bool {
@@ -926,6 +986,30 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn general_and_tun_limit_defaults_are_backward_compatible() {
+        let parsed: Config = toml::from_str("[general]\nlisten = \"127.0.0.1:1\"\n").unwrap();
+        assert_eq!(parsed.general.max_connections, 4096);
+        assert_eq!(parsed.general.handshake_timeout_secs, 10);
+        assert_eq!(parsed.tun.max_sessions, 200);
+        assert_eq!(parsed.tun.tcp_timeout_secs, 600);
+
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!text.contains("max_connections"));
+        assert!(!text.contains("handshake_timeout_secs"));
+        assert!(!text.contains("max_sessions"));
+        assert!(!text.contains("tcp_timeout_secs"));
+
+        let custom: Config = toml::from_str(
+            "[general]\nmax_connections = 0\nhandshake_timeout_secs = 5\n[tun]\nmax_sessions = 512\ntcp_timeout_secs = 120\n",
+        )
+        .unwrap();
+        assert_eq!(custom.general.max_connections, 0);
+        assert_eq!(custom.general.handshake_timeout_secs, 5);
+        assert_eq!(custom.tun.max_sessions, 512);
+        assert_eq!(custom.tun.tcp_timeout_secs, 120);
     }
 
     #[test]

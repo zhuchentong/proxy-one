@@ -80,8 +80,8 @@ pub fn traffic_callbacks(
     idx: usize,
 ) -> (TrafficCallback, TrafficCallback) {
     let up_state = state.clone();
-    let on_write = Arc::new(move |n: u64| up_state.record_traffic(idx, n, 0));
-    let on_read = Arc::new(move |n: u64| state.record_traffic(idx, 0, n));
+    let on_write = Arc::new(move |n: u64| up_state.record_traffic_up(idx, n));
+    let on_read = Arc::new(move |n: u64| state.record_traffic_down(idx, n));
     (on_write, on_read)
 }
 

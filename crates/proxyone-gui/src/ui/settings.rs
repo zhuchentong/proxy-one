@@ -82,6 +82,34 @@ impl App {
                 self.toggle_theme(ui.ctx());
             }
             ui.add_space(SPACE_XS);
+            form_row(ui, "最大连接数", |ui| {
+                if number_input(
+                    ui,
+                    &mut self.cfg.general.max_connections,
+                    72.0,
+                    0..=65536,
+                    "",
+                )
+                .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+            ui.add_space(SPACE_XS);
+            form_row(ui, "握手超时", |ui| {
+                if number_input(
+                    ui,
+                    &mut self.cfg.general.handshake_timeout_secs,
+                    72.0,
+                    1..=60,
+                    "s",
+                )
+                .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+            ui.add_space(SPACE_XS);
             let mut fwd = self.cfg.general.forward_log;
             if switch_row(
                 ui,
@@ -246,6 +274,32 @@ impl App {
             ) {
                 self.set_tun(tun_on);
             }
+            ui.add_space(SPACE_XS);
+            form_row(ui, "会话上限", |ui| {
+                if number_input(ui, &mut self.cfg.tun.max_sessions, 72.0, 1..=4096, "").changed() {
+                    self.dirty = true;
+                }
+            });
+            ui.add_space(SPACE_XS);
+            form_row(ui, "TCP 空闲超时", |ui| {
+                if number_input(
+                    ui,
+                    &mut self.cfg.tun.tcp_timeout_secs,
+                    72.0,
+                    30..=86_400,
+                    "s",
+                )
+                .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+            ui.add_space(SPACE_XS);
+            form_row(ui, "UDP 空闲超时", |ui| {
+                if number_input(ui, &mut self.cfg.tun.udp_timeout, 72.0, 3..=300, "s").changed() {
+                    self.dirty = true;
+                }
+            });
             ui.add_space(SPACE_XS);
             let remote = self.engine.is_remote();
             if self.tun_cap {

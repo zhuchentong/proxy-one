@@ -336,6 +336,7 @@ RestartSec=1
 RuntimeDirectory=proxyone
 RuntimeDirectoryMode=0700
 TimeoutStopSec=20
+LimitNOFILE=65536
 
 [Install]
 WantedBy=default.target

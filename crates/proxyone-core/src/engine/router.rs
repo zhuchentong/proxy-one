@@ -1,14 +1,16 @@
 //! 出站路由：转发规则（代理/直连/CF 优选）→ 排除名单 → gfwlist → GeoData → 上游优先级链。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
 use crate::config::{RouteAction, RouteRule};
-use crate::split::{RuleSource, SplitMatcher};
+use crate::split::{RuleSource, SplitDecision, SplitMatcher};
 
-use super::rules::{ConnGuard, verdict_of_with_split};
+use super::log_agg::{self, LogCategory};
+use super::rules::{ConnGuard, Verdict};
 use super::state::{EngineCtx, HealthStatus, LogLevel};
 use super::stream::PrefixedStream;
 use super::upstream::{self, DialError};
@@ -42,6 +44,7 @@ pub fn candidate_order(priorities: &[i32], statuses: &[HealthStatus]) -> Vec<usi
 /// 其余为域名后缀（含裸域）或 IP 字面量精确匹配。
 fn pattern_matches(host: &str, pattern: &str) -> bool {
     let pattern = normalize_host(pattern);
+    let pattern = pattern.as_ref();
     if pattern.is_empty() {
         return false;
     }
@@ -50,7 +53,7 @@ fn pattern_matches(host: &str, pattern: &str) -> bool {
     } else if let Some(prefix) = pattern.strip_suffix('*') {
         host.starts_with(prefix)
     } else {
-        host == pattern || subdomain_of(host, &pattern).is_some()
+        host == pattern || subdomain_of(host, pattern).is_some()
     }
 }
 
@@ -62,7 +65,11 @@ pub fn is_bypassed(host: &str, rules: &[String]) -> bool {
     if host.is_empty() {
         return false;
     }
-    rules.iter().any(|rule| pattern_matches(&host, rule))
+    is_bypassed_normalized(host.as_ref(), rules)
+}
+
+fn is_bypassed_normalized(host: &str, rules: &[String]) -> bool {
+    rules.iter().any(|rule| pattern_matches(host, rule))
 }
 
 /// 转发规则 first-match：返回命中的规则下标。
@@ -75,16 +82,25 @@ pub fn match_rule(host: &str, port: u16, rules: &[RouteRule]) -> Option<usize> {
     if host.is_empty() {
         return None;
     }
+    match_rule_normalized(host.as_ref(), port, rules)
+}
+
+fn match_rule_normalized(host: &str, port: u16, rules: &[RouteRule]) -> Option<usize> {
     rules.iter().position(|rule| {
-        rule.enabled && rule.port.is_none_or(|p| p == port) && pattern_matches(&host, &rule.host)
+        rule.enabled && rule.port.is_none_or(|p| p == port) && pattern_matches(host, &rule.host)
     })
 }
 
-/// 小写化、去 FQDN 尾点、去 IPv6 方括号。
-fn normalize_host(s: &str) -> String {
-    let s = s.trim().to_ascii_lowercase();
-    let s = s.strip_suffix('.').unwrap_or(&s);
-    s.trim_start_matches('[').trim_end_matches(']').to_string()
+/// 小写化、去 FQDN 尾点、去 IPv6 方括号；已是规范形式时零分配借用。
+fn normalize_host(s: &str) -> Cow<'_, str> {
+    let s = s.trim();
+    let s = s.strip_suffix('.').unwrap_or(s);
+    let s = s.trim_start_matches('[').trim_end_matches(']');
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 /// `host` 是 `domain` 的子域时返回剩余前缀（以 `.` 结尾），否则 `None`。
@@ -103,7 +119,11 @@ async fn dial_direct(
     match upstream::connect_timeout(&format!("{host}:{port}"), timeout).await {
         Ok(s) => {
             if ctx.cfg.general.forward_log {
-                ctx.log(LogLevel::Info, format!("→ {proto} {host}:{port} 直连"));
+                log_agg::record(
+                    ctx,
+                    LogCategory::Forward,
+                    format!("→ {proto} {host}:{port} 直连"),
+                );
             }
             Ok((Route::Direct, PrefixedStream::new(s, Vec::new())))
         }
@@ -125,8 +145,9 @@ async fn dial_rule_direct(
     match upstream::connect_timeout(&format!("{host}:{port}"), timeout).await {
         Ok(s) => {
             if ctx.cfg.general.forward_log {
-                ctx.log(
-                    LogLevel::Info,
+                log_agg::record(
+                    ctx,
+                    LogCategory::Forward,
                     format!("→ {proto} {host}:{port} [规则#{} 直连]", rule + 1),
                 );
             }
@@ -158,8 +179,9 @@ async fn dial_split_direct(
                 let tag = detail
                     .map(|d| format!("{}({d})", source.label()))
                     .unwrap_or_else(|| source.label().to_string());
-                ctx.log(
-                    LogLevel::Info,
+                log_agg::record(
+                    ctx,
+                    LogCategory::Forward,
                     format!("→ {proto} {host}:{port} [自动分流 {tag} 直连]"),
                 );
             }
@@ -213,7 +235,7 @@ fn should_trigger(route: Route, failed: bool) -> bool {
 /// 转发阶段上游侧连接失败 → 静默触发一轮健康检查。
 pub fn note_upstream_failure(ctx: &Arc<EngineCtx>, route: Route, failed: bool) {
     if should_trigger(route, failed) {
-        let _ = ctx.health_tx.send(());
+        let _ = ctx.health_tx.try_send(());
     }
 }
 
@@ -249,8 +271,9 @@ async fn try_upstream(
                 );
             }
             if ctx.cfg.general.forward_log {
-                ctx.log(
-                    LogLevel::Info,
+                log_agg::record(
+                    ctx,
+                    LogCategory::Forward,
                     format!("→ {proto} {host}:{port} 经 [{name}]"),
                 );
             }
@@ -264,17 +287,19 @@ async fn try_upstream(
                     format!("⛔ 上游 [{name}] 拨号失败 → 标记 DOWN: {msg}"),
                 );
             } else {
-                ctx.log(
-                    LogLevel::Warn,
+                log_agg::record(
+                    ctx,
+                    LogCategory::ProxyDown,
                     format!("上游 [{name}] 拨号失败（已 DOWN）: {msg}"),
                 );
             }
-            let _ = ctx.health_tx.send(());
+            let _ = ctx.health_tx.try_send(());
             Err(format!("[{name}] {msg}"))
         }
         Err(DialError::OriginUnreachable(msg)) => {
-            ctx.log(
-                LogLevel::Warn,
+            log_agg::record(
+                ctx,
+                LogCategory::OriginUnreachable,
                 format!("经上游 [{name}] 连接 {host}:{port} 失败: {msg}"),
             );
             Err(format!("[{name}] {msg}"))
@@ -322,8 +347,9 @@ async fn dial_pinned(
     match upstream::connect_timeout(&format!("{ip}:{port}"), timeout).await {
         Ok(s) => {
             if ctx.cfg.general.forward_log {
-                ctx.log(
-                    LogLevel::Info,
+                log_agg::record(
+                    ctx,
+                    LogCategory::Forward,
                     format!(
                         "→ {proto} {host}:{port} [规则#{} 优选] {ip} (tcp {}ms)",
                         rule + 1,
@@ -334,6 +360,71 @@ async fn dial_pinned(
             Ok(PrefixedStream::new(s, Vec::new()))
         }
         Err(e) => Err(format!("{ip}:{port} 连接失败: {e}")),
+    }
+}
+
+/// 一次选路的结果：避免 connect_tracked / connect_target_with 重复归一化与匹配。
+struct Selection<'a> {
+    normalized_host: Cow<'a, str>,
+    rule_idx: Option<usize>,
+    direct_without_rule: bool,
+    split: Option<SplitDecision>,
+    verdict: Verdict,
+}
+
+/// 用一份规则快照完成一次完整选路判定（规则 → 排除名单/零上游 → 自动分流）。
+fn select_route<'a>(
+    ctx: &EngineCtx,
+    rules: &[RouteRule],
+    host: &'a str,
+    port: u16,
+    split: Option<&SplitMatcher>,
+) -> Selection<'a> {
+    let normalized_host = normalize_host(host);
+    let rule_idx = if normalized_host.is_empty() {
+        None
+    } else {
+        match_rule_normalized(normalized_host.as_ref(), port, rules)
+            .filter(|&i| rules[i].action != RouteAction::Unknown)
+    };
+    if let Some(ri) = rule_idx {
+        let rule = &rules[ri];
+        return Selection {
+            normalized_host,
+            rule_idx: Some(ri),
+            direct_without_rule: false,
+            split: None,
+            verdict: Verdict::Rule {
+                action: rule.action,
+                upstream: rule.upstream.clone(),
+            },
+        };
+    }
+    let direct_without_rule = (!normalized_host.is_empty()
+        && is_bypassed_normalized(normalized_host.as_ref(), &ctx.cfg.general.bypass_hosts))
+        || ctx.cfg.upstreams.is_empty();
+    let split_decision =
+        if !direct_without_rule && ctx.cfg.split_routing.enabled && !normalized_host.is_empty() {
+            split.and_then(|s| s.decide(normalized_host.as_ref()))
+        } else {
+            None
+        };
+    let verdict = if direct_without_rule {
+        Verdict::Direct
+    } else if let Some(decision) = &split_decision {
+        match decision.action {
+            RouteAction::Direct => Verdict::Direct,
+            RouteAction::Proxy | RouteAction::Cf | RouteAction::Unknown => Verdict::Chain,
+        }
+    } else {
+        Verdict::Chain
+    };
+    Selection {
+        normalized_host,
+        rule_idx: None,
+        direct_without_rule,
+        split: split_decision,
+        verdict,
     }
 }
 
@@ -351,7 +442,8 @@ pub async fn connect_target(
     port: u16,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
     let (rules, _) = ctx.rules.snapshot();
-    connect_target_with(ctx, proto, host, port, &rules, Some(&ctx.split)).await
+    let selection = select_route(ctx, &rules, host, port, Some(&ctx.split));
+    connect_target_with(ctx, proto, host, port, &rules, &selection).await
 }
 
 /// 按给定的一份规则表选路并建连接；规则表由调用方从 [`super::rules::RuleTable`] 取快照。
@@ -361,14 +453,15 @@ async fn connect_target_with(
     host: &str,
     port: u16,
     rules: &[RouteRule],
-    split: Option<&SplitMatcher>,
+    selection: &Selection<'_>,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
     // TUN 环路看门狗：同一目标短时间反复出现是环路的特征
     if super::egress::bypass_active() {
         super::tun_watch::note_target(host, port);
     }
-    if let Some(ri) = match_rule(host, port, rules) {
-        let rule = rules[ri].clone();
+    let _ = &selection.normalized_host;
+    if let Some(ri) = selection.rule_idx {
+        let rule = &rules[ri];
         if rule.action != RouteAction::Unknown {
             ctx.state.record_rule_hit(ri);
         }
@@ -398,7 +491,7 @@ async fn connect_target_with(
                 return connect_chain(ctx, proto, host, port, None).await;
             }
             RouteAction::Cf => {
-                if let Some(ip) = ctx.pool.pick(&rule) {
+                if let Some(ip) = ctx.pool.pick(rule) {
                     match dial_pinned(ctx, proto, host, port, ip, ri).await {
                         Ok(s) => {
                             ctx.state.record_rule_ip(ri, ip);
@@ -409,11 +502,11 @@ async fn connect_target_with(
                                 LogLevel::Warn,
                                 format!("规则#{} 优选拨号失败（{e}），回退上游链", ri + 1),
                             );
-                            ctx.pool.note_dial_failure(&rule, ip);
+                            ctx.pool.note_dial_failure(rule, ip);
                         }
                     }
                 } else {
-                    ctx.pool.ensure_host(&rule);
+                    ctx.pool.ensure_host(rule);
                     if ctx.cf_miss_logged.lock().unwrap().insert(ri) {
                         ctx.log(
                             LogLevel::Warn,
@@ -432,13 +525,10 @@ async fn connect_target_with(
     }
 
     // 规则未命中：排除名单或零上游仍走直连
-    if is_bypassed(host, &ctx.cfg.general.bypass_hosts) || ctx.cfg.upstreams.is_empty() {
+    if selection.direct_without_rule {
         return dial_direct(ctx, proto, host, port).await;
     }
-    if ctx.cfg.split_routing.enabled
-        && let Some(split) = split
-        && let Some(decision) = split.decide(host)
-    {
+    if let Some(decision) = &selection.split {
         match decision.action {
             RouteAction::Direct => {
                 return dial_split_direct(
@@ -458,8 +548,9 @@ async fn connect_target_with(
                         .as_deref()
                         .map(|d| format!("{}({d})", decision.source.label()))
                         .unwrap_or_else(|| decision.source.label().to_string());
-                    ctx.log(
-                        LogLevel::Info,
+                    log_agg::record(
+                        ctx,
+                        LogCategory::Forward,
                         format!("→ {proto} {host}:{port} [自动分流 {tag} 代理]"),
                     );
                 }
@@ -487,9 +578,9 @@ pub async fn connect_tracked(
     port: u16,
 ) -> Result<Connected, ConnectError> {
     let (rules, version) = ctx.rules.snapshot();
-    let verdict = verdict_of_with_split(&rules, &ctx.cfg, Some(&ctx.split), host, port);
-    let (route, stream) =
-        connect_target_with(ctx, proto, host, port, &rules, Some(&ctx.split)).await?;
+    let selection = select_route(ctx, &rules, host, port, Some(&ctx.split));
+    let verdict = selection.verdict.clone();
+    let (route, stream) = connect_target_with(ctx, proto, host, port, &rules, &selection).await?;
     let guard = ctx.conns.register_with_split(
         &ctx.rules,
         &ctx.cfg,
@@ -607,7 +698,7 @@ mod tests {
         }
         cfg.general.bypass_hosts = rules.iter().map(|s| s.to_string()).collect();
         cfg.health.timeout_secs = 1;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
         EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx)
     }
 
@@ -618,7 +709,7 @@ mod tests {
         }
         cfg.routes = rules;
         cfg.health.timeout_secs = 1;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
         EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx)
     }
 
@@ -654,7 +745,7 @@ mod tests {
     #[test]
     fn tunnel_failure_notifies_health_only_for_upstream_routes() {
         let cfg = Config::default();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
 
         note_upstream_failure(&ctx, Route::Direct, true);

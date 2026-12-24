@@ -4,6 +4,7 @@
 //! BIND 不支持。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use socks5_impl::Address;
 use socks5_impl::protocol::Reply;
@@ -58,13 +59,37 @@ pub(super) fn unsupported_cmd_ratelimit_at(cmd: u8, now: u64) -> bool {
 
 pub async fn handle(stream: TcpStream, ctx: Arc<EngineCtx>) {
     stream.set_nodelay(true).ok();
+    let timeout = Duration::from_secs(ctx.cfg.general.handshake_timeout_secs.max(1));
     // 无认证入口：客户端须提供 0x00，否则回 0xFF 并断开（与原手写解析一致）
     let auth: AuthAdaptor = Arc::new(NoAuth);
-    let conn = match IncomingConnection::new(stream, auth).authenticate().await {
+    let conn = match IncomingConnection::new(stream, auth)
+        .authenticate_with_timeout(timeout)
+        .await
+    {
         Ok(c) => c,
-        Err(_) => return,
+        Err(_) => {
+            ctx.state.record_handshake_timeout();
+            super::log_agg::record(
+                &ctx,
+                super::log_agg::LogCategory::HandshakeTimeout,
+                "SOCKS5 认证握手超时，已断开".into(),
+            );
+            return;
+        }
     };
-    match conn.wait_request().await {
+    let request = match tokio::time::timeout(timeout, conn.wait_request()).await {
+        Ok(r) => r,
+        Err(_) => {
+            ctx.state.record_handshake_timeout();
+            super::log_agg::record(
+                &ctx,
+                super::log_agg::LogCategory::HandshakeTimeout,
+                "SOCKS5 请求读取超时，已断开".into(),
+            );
+            return;
+        }
+    };
+    match request {
         Ok(ClientConnection::Connect(c, addr)) => connect_flow(c, addr, ctx).await,
         Ok(ClientConnection::UdpAssociate(a, _client_declared)) => {
             udp_relay::serve(a, ctx).await;
@@ -108,7 +133,11 @@ async fn connect_flow(c: Connect<ConnectNeedReply>, addr: Address, ctx: Arc<Engi
             router::note_upstream_failure(&ctx, route, res.is_err());
         }
         Err(e) => {
-            ctx.log(LogLevel::Warn, format!("SOCKS5 {host}:{port} 失败: {e}"));
+            super::log_agg::record(
+                &ctx,
+                super::log_agg::LogCategory::ConnectFail,
+                format!("SOCKS5 {host}:{port} 失败: {e}"),
+            );
             let _ = c
                 .reply(Reply::GeneralFailure, Address::unspecified_v4())
                 .await;

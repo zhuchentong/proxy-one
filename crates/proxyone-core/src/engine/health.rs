@@ -12,15 +12,17 @@ use super::url::parse_http_target;
 
 pub async fn run(
     ctx: Arc<EngineCtx>,
-    mut trigger: mpsc::UnboundedReceiver<()>,
+    mut trigger: mpsc::Receiver<()>,
     mut manual_rx: mpsc::UnboundedReceiver<()>,
     mut stop: watch::Receiver<bool>,
 ) {
     let interval = Duration::from_secs(ctx.cfg.health.interval_secs.max(1));
+    // 一轮结束后的最小冷却间隔，防止一轮期间的触发在轮末立刻引爆下一轮。
+    let min_gap = Duration::from_secs((ctx.cfg.health.interval_secs.max(1) / 2).max(1));
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await; // 消费立即触发的第一次 tick
-    loop {
+    'outer: loop {
         tokio::select! {
             _ = stop.changed() => break,
             _ = tick.tick() => {}
@@ -35,12 +37,31 @@ pub async fn run(
                     continue;
                 }
                 None => break,
-            }
+            },
         }
         if *stop.borrow() {
             break;
         }
-        round(&ctx, false).await;
+        let cooldown = min_gap;
+        if !cooldown.is_zero() {
+            let until = tokio::time::Instant::now() + cooldown;
+            loop {
+                if tokio::time::Instant::now() >= until {
+                    break;
+                }
+                tokio::select! {
+                    _ = stop.changed() => break 'outer,
+                    _ = tokio::time::sleep_until(until) => break,
+                    msg = manual_rx.recv() => match msg {
+                        Some(()) => {
+                            let ctx = ctx.clone();
+                            tokio::spawn(handle_manual_all(ctx));
+                        }
+                        None => break 'outer,
+                    },
+                }
+            }
+        }
     }
     ctx.log(LogLevel::Info, "健康检查循环已退出");
 }

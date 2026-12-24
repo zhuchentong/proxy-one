@@ -17,6 +17,10 @@ pub use proxyone_types::config::{
 /// 让整个应用回退到默认配置。
 pub fn sanitize(cfg: &mut Config) -> Vec<String> {
     let mut warnings = Vec::new();
+    if cfg.general.max_connections != 0 {
+        cfg.general.max_connections = cfg.general.max_connections.clamp(16, 65_536);
+    }
+    cfg.general.handshake_timeout_secs = cfg.general.handshake_timeout_secs.clamp(1, 60);
     let upstream_names: Vec<String> = cfg.upstreams.iter().map(|u| u.name.clone()).collect();
     let mut seen = std::collections::HashSet::new();
     let mut kept = Vec::with_capacity(cfg.routes.len());
@@ -165,6 +169,8 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
     t.drain_secs = t.drain_secs.clamp(0, 60);
     // UDP 会话空闲超时：太短会让游戏/QUIC 的静默流被频繁重建，太长占用 NAT 表
     t.udp_timeout = t.udp_timeout.clamp(3, 300);
+    t.max_sessions = t.max_sessions.clamp(1, 4096);
+    t.tcp_timeout_secs = t.tcp_timeout_secs.clamp(30, 86_400);
 
     let s = &mut cfg.split_routing;
     s.update_interval_hours = s.update_interval_hours.clamp(1, 720);
@@ -532,6 +538,10 @@ mod tests {
         cfg.tun.bypass_cidrs = vec!["10.0.0.0/8".into(), "bogus".into(), "10.0.0.0/8".into()];
         cfg.tun.drain_secs = 999;
         cfg.tun.udp_timeout = 1;
+        cfg.tun.max_sessions = 99999;
+        cfg.tun.tcp_timeout_secs = 1;
+        cfg.general.max_connections = 1;
+        cfg.general.handshake_timeout_secs = 0;
         let warnings = sanitize(&mut cfg);
         assert_eq!(cfg.tun.tun_name, "proxyone");
         assert_eq!(cfg.tun.mtu, 576);
@@ -541,6 +551,10 @@ mod tests {
         assert_eq!(cfg.tun.bypass_cidrs, vec!["10.0.0.0/8"]);
         assert_eq!(cfg.tun.drain_secs, 60);
         assert_eq!(cfg.tun.udp_timeout, 3, "UDP 空闲超时下限 3s");
+        assert_eq!(cfg.tun.max_sessions, 4096);
+        assert_eq!(cfg.tun.tcp_timeout_secs, 30);
+        assert_eq!(cfg.general.max_connections, 16);
+        assert_eq!(cfg.general.handshake_timeout_secs, 1);
         assert!(warnings.iter().any(|w| w.contains("设备名非法")));
         assert!(warnings.iter().any(|w| w.contains("fwmark")));
         assert!(warnings.iter().any(|w| w.contains("保留表")));

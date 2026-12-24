@@ -16,6 +16,8 @@ mod filelog;
 mod handle;
 mod health;
 mod http;
+mod limits;
+mod log_agg;
 mod rates;
 mod router;
 mod rules;

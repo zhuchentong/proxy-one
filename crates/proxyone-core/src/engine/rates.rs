@@ -15,12 +15,35 @@ pub async fn run(ctx: Arc<EngineCtx>, mut stop: watch::Receiver<bool>) {
     let mut last: Vec<(u64, u64)> = (0..ctx.cfg.upstreams.len())
         .map(|i| ctx.state.traffic_totals(i))
         .collect();
+    let mut last_rejected = ctx.conn_limiter.rejected();
+    let mut last_handshake = ctx.state.handshake_timeouts();
+    let mut last_log_dropped = ctx.state.log_dropped();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = stop.changed() => break,
-            _ = tick.tick() => sample(&ctx, &mut last),
+            _ = tick.tick() => {
+                sample(&ctx, &mut last);
+                super::log_agg::flush(&ctx);
+                let rejected = ctx.conn_limiter.rejected();
+                let handshake = ctx.state.handshake_timeouts();
+                let log_dropped = ctx.state.log_dropped();
+                let d_rejected = rejected.saturating_sub(last_rejected);
+                let d_handshake = handshake.saturating_sub(last_handshake);
+                let d_log = log_dropped.saturating_sub(last_log_dropped);
+                last_rejected = rejected;
+                last_handshake = handshake;
+                last_log_dropped = log_dropped;
+                if d_rejected + d_handshake + d_log > 0 {
+                    ctx.log(
+                        super::state::LogLevel::Warn,
+                        format!(
+                            "连接治理：超限拒绝 {d_rejected} 次，握手超时 {d_handshake} 次，日志丢弃 {d_log} 条（1s 窗口）"
+                        ),
+                    );
+                }
+            },
         }
     }
 }
@@ -77,7 +100,7 @@ mod tests {
 
     fn ctx() -> Arc<EngineCtx> {
         let cfg = Config::default();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
         EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx)
     }
 

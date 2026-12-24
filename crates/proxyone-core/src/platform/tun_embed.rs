@@ -24,6 +24,12 @@ pub struct TunEmbedSpec {
     pub mtu: u16,
     pub fake_ip_pool: String,
     pub ipv6_enabled: bool,
+    /// tun2proxy 会话上限（TCP/UDP 共享）。
+    pub max_sessions: usize,
+    /// tun2proxy TCP 会话空闲超时（秒）。
+    pub tcp_timeout_secs: u64,
+    /// tun2proxy UDP 会话空闲超时（秒）。
+    pub udp_timeout_secs: u64,
 }
 
 /// 进程是否具备创建 TUN 设备 / 改路由所需能力。
@@ -100,6 +106,12 @@ static LOGGER_TARGET: std::sync::Mutex<Option<LogSink>> = std::sync::Mutex::new(
 struct BridgeLogger;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+fn should_bridge_message(msg: &str) -> bool {
+    // general_run_async 不使用 args.verbosity；逐会话生命周期日志在桥接层过滤。
+    !(msg.starts_with("Beginning ") || msg.starts_with("Ending "))
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl log::Log for BridgeLogger {
     fn enabled(&self, meta: &log::Metadata) -> bool {
         meta.level() <= log::Level::Info
@@ -108,8 +120,12 @@ impl log::Log for BridgeLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        let text = record.args().to_string();
+        if !should_bridge_message(&text) {
+            return;
+        }
         if let Some(f) = LOGGER_TARGET.lock().unwrap().as_ref() {
-            f(&format!("[TUN] {}", record.args()));
+            f(&format!("[TUN] {text}"));
         }
     }
     fn flush(&self) {}
@@ -136,21 +152,9 @@ pub struct TunEmbedHandle {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub struct TunEmbedHandle;
 
-/// 启动 tun2proxy 数据面（spawn 到当前 runtime；调用方需持有返回的 handle
-/// 以便 [`stop`]）。
-///
-/// # Errors
-/// 代理地址解析失败；tun 设备创建失败（通常为缺 `cap_net_admin`，可用
-/// [`has_cap_net_admin`] 预检）。
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub async fn start(
-    spec: &TunEmbedSpec,
-    logger: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
-) -> std::io::Result<TunEmbedHandle> {
+fn build_args(spec: &TunEmbedSpec) -> std::io::Result<tun2proxy::Args> {
     use std::str::FromStr;
-
-    set_log_target(logger);
-    ensure_log_bridge();
 
     let mut args = tun2proxy::Args::default();
     args.proxy = tun2proxy::ProxyParameters::try_from(spec.proxy_url.as_str()).map_err(|e| {
@@ -171,7 +175,29 @@ pub async fn start(
             format!("TUN fake_ip_pool 非法: {e:?}"),
         )
     })?;
+    args.max_sessions = spec.max_sessions;
+    args.tcp_timeout = spec.tcp_timeout_secs;
+    args.udp_timeout = spec.udp_timeout_secs;
+    // general_run_async 不使用 verbosity；桥接层负责过滤逐会话日志。
     args.verbosity = tun2proxy::LevelFilter::Info;
+    Ok(args)
+}
+
+/// 启动 tun2proxy 数据面（spawn 到当前 runtime；调用方需持有返回的 handle
+/// 以便 [`stop`]）。
+///
+/// # Errors
+/// 代理地址解析失败；tun 设备创建失败（通常为缺 `cap_net_admin`，可用
+/// [`has_cap_net_admin`] 预检）。
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub async fn start(
+    spec: &TunEmbedSpec,
+    logger: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+) -> std::io::Result<TunEmbedHandle> {
+    set_log_target(logger);
+    ensure_log_bridge();
+
+    let args = build_args(spec)?;
 
     let token = tun2proxy::CancellationToken::new();
     let run_token = token.clone();
@@ -236,5 +262,32 @@ mod tests {
     fn cap_probe_does_not_panic() {
         // 结果依环境而定（测试进程通常无 cap_net_admin），只验证探测安全
         let _ = has_cap_net_admin();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn build_args_maps_session_and_timeout_limits() {
+        let spec = TunEmbedSpec {
+            tun_name: "proxyone".into(),
+            proxy_url: "socks5://127.0.0.1:8888".into(),
+            mtu: 1400,
+            fake_ip_pool: "198.18.0.0/15".into(),
+            ipv6_enabled: false,
+            max_sessions: 512,
+            tcp_timeout_secs: 120,
+            udp_timeout_secs: 45,
+        };
+        let args = build_args(&spec).unwrap();
+        assert_eq!(args.max_sessions, 512);
+        assert_eq!(args.tcp_timeout, 120);
+        assert_eq!(args.udp_timeout, 45);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn bridge_filters_per_session_lifecycle_logs() {
+        assert!(!should_bridge_message("Beginning TCP 1.2.3.4:443"));
+        assert!(!should_bridge_message("Ending TCP 1.2.3.4:443"));
+        assert!(should_bridge_message("TUN data plane started"));
     }
 }

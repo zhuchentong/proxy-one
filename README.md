@@ -315,6 +315,8 @@ fake_ip_pool = "198.18.0.0/15"
 ipv6_enabled = false         # 预留；当前仅接管 IPv4
 udp_enabled = true           # TUN 内 UDP 转发（SOCKS5 UDP ASSOCIATE）；false 时回 0x07，QUIC 等回落 TCP
 udp_timeout = 10             # UDP NAT 会话空闲超时（秒，3–300）
+max_sessions = 200           # tun2proxy TCP/UDP 共享会话上限（1–4096）
+tcp_timeout_secs = 600       # tun2proxy TCP 会话空闲超时（秒，30–86400）
 fwmark = 666
 route_table = 100
 drain_secs = 10
@@ -322,7 +324,7 @@ drain_secs = 10
 # bypass_cidrs = ["39.107.90.188/32"]
 ```
 
-**已知边界**：IPv6 数据面未接管（当前仅 IPv4）；TUN 内 UDP 不支持分片报文（`FRAG≠0` 丢弃）与目标 53 端口，http 上游不参与 UDP 转发，CF 优选规则在 UDP 上按上游优先级链处理；Linux 链式本地代理（上游再把流量转给另一个本机进程，如 fmclient）时实际出站进程不在豁免中，自检失败会回滚并拒绝启用；同用户带 filecap/setuid 的上游进程无法通过 `/proc/<pid>/fd` 识别，拒绝启用；Windows 回环上游基于节点连接嗅探，UDP 类节点（hysteria/tuic 等）或上游空闲时可能暂不转发，有流量后自动补；上游短暂不可用时每个失败请求都会触发一轮健康检查（既有行为，短时高频）；无需/不提供 root 后台服务。
+**已知边界**：IPv6 数据面未接管（当前仅 IPv4）；TUN 内 UDP 不支持分片报文（`FRAG≠0` 丢弃）与目标 53 端口，http 上游不参与 UDP 转发，CF 优选规则在 UDP 上按上游优先级链处理；Linux 链式本地代理（上游再把流量转给另一个本机进程，如 fmclient）时实际出站进程不在豁免中，自检失败会回滚并拒绝启用；同用户带 filecap/setuid 的上游进程无法通过 `/proc/<pid>/fd` 识别，拒绝启用；Windows 回环上游基于节点连接嗅探，UDP 类节点（hysteria/tuic 等）或上游空闲时可能暂不转发，有流量后自动补；上游短暂不可用时失败请求触发的健康检查已合并并带最小冷却间隔，避免短时高频探测风暴；无需/不提供 root 后台服务。
 
 ## 自动分流（gfwlist + GeoData）
 
@@ -374,6 +376,8 @@ drain_secs = 10
 ```toml
 [general]
 listen = "127.0.0.1:8888"
+max_connections = 4096       # 从 accept 起计数的在途 TCP 连接上限；0 表示不限制（非 0 时 16–65536）
+handshake_timeout_secs = 10  # 首字节嗅探与 SOCKS5 认证/请求读取超时（秒，1–60）
 # 新装的配置在规则表顶部带有 4 条默认直连规则（localhost / 127.* / ::1 / 192.168.*）；
 # 旧版的 general.bypass_hosts 在导入时自动转换成同样的规则。
 # 规则匹配方式：example.com 含子域；*.a.com 仅子域；192.168.* 前缀通配；IP 精确匹配。
@@ -638,7 +642,7 @@ pnpm zip          # 输出 .output/proxyone-extension-<版本>-chrome.zip
 
 **代理语义**
 
-- 不代理 UDP（SOCKS5 仅支持 CONNECT，BIND / UDP ASSOCIATE 明确拒绝）；QUIC/HTTP3 不经过网关，转发规则对其不生效
+- SOCKS5 支持 CONNECT 与 UDP ASSOCIATE（UDP 转发受 `[tun] udp_enabled` 控制）；BIND 明确拒绝；UDP 经网关转发时受 `MAX_SESSIONS=1024` 与每会话出站队列上限约束
 - 转发规则与 CF 优选仅覆盖经本网关的 TCP 入站（HTTP CONNECT / SOCKS5）
 - `cf` 动作在代理侧只做 TCP 拨号，TLS 由客户端校验；错误 IP 表现为客户端握手失败，靠 Top-K 轮换与复验收敛
 - 优选池刷新默认 15MB/轮、仅访问公共种子域名与规则 host 的 `test_path`

@@ -154,13 +154,13 @@ impl Outbound {
 
     /// 读一包应答到 `buf`，返回长度。固定数组缓冲：tokio 对 `Vec<u8>` 的接收
     /// 缓冲在 Windows 上会报 WSAEMSGSIZE（实测），不出所料的尺寸用切片最稳。
-    async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+    async fn recv(&self, buf: &mut [u8], scratch: &mut Vec<u8>) -> std::io::Result<usize> {
         match self {
             Outbound::Direct { sock } => sock.recv(buf).await,
             Outbound::Upstream { dg } => {
-                let mut tmp = Vec::new();
+                scratch.clear();
                 let (n, _) = dg
-                    .recv_from(RECV_IDLE, &mut tmp)
+                    .recv_from(RECV_IDLE, scratch)
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                 if n > buf.len() {
@@ -169,19 +169,29 @@ impl Outbound {
                         "应答超出缓冲",
                     ));
                 }
-                buf[..n].copy_from_slice(&tmp[..n]);
+                buf[..n].copy_from_slice(&scratch[..n]);
                 Ok(n)
             }
         }
     }
 }
 
+struct WriteJob {
+    pkt: Vec<u8>,
+    dst: Address,
+}
+
+/// 每会话有界出站队列容量；满时丢弃并计数，避免单个慢上游拖住整个中继循环。
+const OUTBOUND_QUEUE_CAP: usize = 256;
+static OUTBOUND_DROPS: AtomicU64 = AtomicU64::new(0);
+
 /// 一个 NAT 表项。
 struct Session {
-    out: Arc<Outbound>,
+    /// 出站写侧任务与有界队列；表项回收时中止。
+    writer_tx: mpsc::Sender<WriteJob>,
+    writer: tokio::task::JoinHandle<()>,
     /// 出站读侧任务；表项回收时中止。
     reader: tokio::task::JoinHandle<()>,
-    on_write: TrafficCallback,
     on_read: TrafficCallback,
     last_active: Instant,
     _count: CountGuard,
@@ -200,13 +210,16 @@ impl Session {
     fn start(
         key: SessionKey,
         parts: SessionParts,
-        reader_tx: &mpsc::UnboundedSender<FromReader>,
+        reader_tx: &mpsc::Sender<FromReader>,
+        ctx: Arc<EngineCtx>,
     ) -> Self {
+        let (writer_tx, writer_rx) = mpsc::channel::<WriteJob>(OUTBOUND_QUEUE_CAP);
+        let writer = spawn_writer(writer_rx, parts.out.clone(), parts.on_write, ctx);
         let reader = spawn_reader(key, parts.out.clone(), reader_tx.clone());
         Session {
-            out: parts.out,
+            writer_tx,
+            writer,
             reader,
-            on_write: parts.on_write,
             on_read: parts.on_read,
             last_active: Instant::now(),
             _count: parts.count,
@@ -217,6 +230,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.reader.abort();
+        self.writer.abort();
     }
 }
 
@@ -283,20 +297,30 @@ async fn run(
     ctx: Arc<EngineCtx>,
     idle: Duration,
 ) {
-    let (reader_tx, mut reader_rx) = mpsc::unbounded_channel::<FromReader>();
-    let (est_tx, mut est_rx) = mpsc::unbounded_channel::<Established>();
+    let (reader_tx, mut reader_rx) = mpsc::channel::<FromReader>(256);
+    let (est_tx, mut est_rx) = mpsc::channel::<Established>(64);
     let mut table = NatTable::new();
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
+    // 无会话且长期无 UDP 活动时回收控制连接，避免 UDP ASSOCIATE 永久占用 TCP/fd/许可。
+    let control_idle = idle.saturating_mul(3).max(Duration::from_secs(30));
+    let mut last_activity = Instant::now();
 
     loop {
         tokio::select! {
             _ = assoc.wait_until_closed() => break,
             _ = sweep.tick() => {
                 table.sessions.retain(|_, s| s.last_active.elapsed() < idle);
+                if table.sessions.is_empty()
+                    && table.pending.is_empty()
+                    && last_activity.elapsed() >= control_idle
+                {
+                    break;
+                }
             }
             r = sock.recv_from() => {
                 match r {
                     Ok((pkt, frag, dst, src)) => {
+                        last_activity = Instant::now();
                         inbound(
                             &ctx, &mut table,
                             &pkt, frag, dst, src,
@@ -314,6 +338,7 @@ async fn run(
             }
             Some(m) = reader_rx.recv() => match m {
                 FromReader::Reply { key, pkt } => {
+                    last_activity = Instant::now();
                     if let Some(s) = table.sessions.get_mut(&key) {
                         s.last_active = Instant::now();
                         (s.on_read)(pkt.len() as u64);
@@ -329,10 +354,11 @@ async fn run(
                 }
             },
             Some(est) = est_rx.recv() => {
+                last_activity = Instant::now();
                 table.pending.remove(&est.key);
                 match est.result {
                     Ok(parts) => {
-                        let s = Session::start(est.key.clone(), parts, &reader_tx);
+                        let s = Session::start(est.key.clone(), parts, &reader_tx, ctx.clone());
                         table.sessions.insert(est.key, s);
                     }
                     Err(e) => {
@@ -355,7 +381,7 @@ async fn inbound(
     frag: u8,
     dst: Address,
     src: SocketAddr,
-    est_tx: &mpsc::UnboundedSender<Established>,
+    est_tx: &mpsc::Sender<Established>,
 ) {
     if frag != 0 {
         if LOG_DROP.allow() {
@@ -373,11 +399,28 @@ async fn inbound(
     let key = (src, dst);
     if let Some(s) = table.sessions.get_mut(&key) {
         s.last_active = Instant::now();
-        match s.out.send(pkt, &key.1).await {
-            Ok(_) => (s.on_write)(pkt.len() as u64),
-            Err(e) => {
+        let job = WriteJob {
+            pkt: pkt.to_vec(),
+            dst: key.1.clone(),
+        };
+        match s.writer_tx.try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                OUTBOUND_DROPS.fetch_add(1, Ordering::Relaxed);
+                if LOG_DROP.allow() {
+                    ctx.log(
+                        LogLevel::Warn,
+                        format!(
+                            "UDP {} 出站队列已满，丢弃报文（累计 {} 条）",
+                            key.1,
+                            OUTBOUND_DROPS.load(Ordering::Relaxed)
+                        ),
+                    );
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
                 if LOG_FAIL.allow() {
-                    ctx.log(LogLevel::Warn, format!("UDP 转发 {} 失败: {e}", key.1));
+                    ctx.log(LogLevel::Warn, format!("UDP {} 写侧任务已退出", key.1));
                 }
             }
         }
@@ -420,20 +463,42 @@ async fn inbound(
             Ok(Err(e)) => Err(e),
             Err(_) => Err("建立 UDP 出站超时".into()),
         };
-        let _ = est_tx.send(Established { key, result });
+        let _ = est_tx.send(Established { key, result }).await;
     });
+}
+
+/// 出站写侧任务：串行发送队列中的报文，成功后按报文长度记账。
+fn spawn_writer(
+    mut rx: mpsc::Receiver<WriteJob>,
+    out: Arc<Outbound>,
+    on_write: TrafficCallback,
+    ctx: Arc<EngineCtx>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            match out.send(&job.pkt, &job.dst).await {
+                Ok(_) => (on_write)(job.pkt.len() as u64),
+                Err(e) => {
+                    if LOG_FAIL.allow() {
+                        ctx.log(LogLevel::Warn, format!("UDP 转发 {} 失败: {e}", job.dst));
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// 出站读侧任务：应答回流到主循环；出错即通知关闭该表项。
 fn spawn_reader(
     key: SessionKey,
     out: Arc<Outbound>,
-    tx: mpsc::UnboundedSender<FromReader>,
+    tx: mpsc::Sender<FromReader>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = [0u8; RECV_BUF];
+        let mut scratch = Vec::with_capacity(RECV_BUF);
         loop {
-            match out.recv(&mut buf).await {
+            match out.recv(&mut buf, &mut scratch).await {
                 Ok(0) => continue,
                 Ok(n) => {
                     if tx
@@ -441,13 +506,14 @@ fn spawn_reader(
                             key: key.clone(),
                             pkt: buf[..n].to_vec(),
                         })
+                        .await
                         .is_err()
                     {
                         break;
                     }
                 }
                 Err(_) => {
-                    let _ = tx.send(FromReader::Closed { key: key.clone() });
+                    let _ = tx.send(FromReader::Closed { key: key.clone() }).await;
                     break;
                 }
             }
@@ -539,7 +605,7 @@ async fn establish(
                         format!("上游 [{name}] UDP 拨号失败（已 DOWN）: {msg}"),
                     );
                 }
-                let _ = ctx.health_tx.send(());
+                let _ = ctx.health_tx.try_send(());
                 last = format!("[{name}] {msg}");
             }
             Err(DialError::OriginUnreachable(msg)) => {
@@ -724,7 +790,7 @@ mod tests {
         cfg.general.bypass_hosts = bypass.iter().map(|s| s.to_string()).collect();
         cfg.health.timeout_secs = 2;
         cfg.tun.udp_timeout = 5;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -839,7 +905,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.upstreams.clear();
         cfg.tun.udp_enabled = false;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
