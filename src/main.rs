@@ -221,7 +221,7 @@ fn open_config_store() -> Boot {
 /// 退出码 0=当前进程可用；1=未授权、需重启或平台不支持（供安装脚本/排障脚本判断）。
 fn check_tun_cap() -> i32 {
     if !proxyone_core::platform::tun_auth::supported() {
-        console::print_line("TUN 模式仅支持 Linux，当前平台不可用");
+        console::print_line("当前平台不支持 TUN 模式");
         return 1;
     }
     if proxyone_core::platform::tun_embed::has_cap_net_admin() {
@@ -239,7 +239,7 @@ fn check_tun_cap() -> i32 {
             proxyone_core::platform::tun_auth::grant_hint()
         ));
         console::print_line(
-            "提示: 自动更新替换可执行文件后需要重新授权（也可在应用内「设置 → TUN 权限」授权）",
+            "提示: 自动更新替换可执行文件后需要重新授权（也可在应用内「TUN 模式」页授权）",
         );
         1
     }

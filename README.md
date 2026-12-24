@@ -111,7 +111,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 - 同时写入桌面项（`~/.local/share/applications/proxyone.desktop`），安装后即可在应用启动器（KRunner / rofi / wofi 等，如 Alt+Space 呼出）中搜索 `proxyone`；
 - 检测到可用的 systemd 用户实例时，安装脚本会生成并启用 `~/.config/systemd/user/proxyone.service`（`--no-service` 可跳过），让 `proxyone --daemon` 随用户管理器常驻（不依赖桌面登录）；启用 `Linger` 后未登录桌面也可代理，未启用时脚本会提示 `loginctl enable-linger`；检测到旧 `proxyone-headless.service` 时不会擅自停止，会打印迁移命令；
 - 默认同时安装 Chrome 插件支持组件 `proxyone-nmh` 并写入用户级 Chrome Host 清单（`--no-browser` 可跳过；支持 Beta / Dev 通道目录）；
-- 安装后自动尝试 `setcap cap_net_admin+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；更新后需重新授权（应用内「设置 → TUN 权限」可一键授权并重启后台服务）；
+- 安装后自动尝试 `setcap cap_net_admin+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；更新后需重新授权（应用内「TUN 模式」页可一键授权并重启后台服务）；
 - 自动下载 GitHub Releases 最新版并校验 sha256；下载遵循 `https_proxy` 环境变量，网络受限时设置代理后重试即可；
 - 需较新发行版（glibc ≥ 2.35、OpenSSL 3），安装后自动检查缺失动态库并提示；
 - 卸载：`systemctl --user disable --now proxyone.service`，删除安装的可执行文件、桌面项与 `~/.config/systemd/user/proxyone.service`；若安装过 Chrome 插件支持组件，同时删除 `proxyone-nmh` 与对应的 Chrome Host 清单。
@@ -221,15 +221,15 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 
 > Windows 11 下若需托盘图标常显：在任务栏「设置 > 个人设置」中开启，或将 `HKCU\Control Panel\NotifyIconSettings\<id>\IsPromoted` 设为 `1`。
 
-### 设置页
+### 设置页与 TUN 模式页
 
-主界面「⚙」进入独立设置页，「← 返回」或 `Esc` 退回主界面：
+主界面「⚙」进入独立设置页，「← 返回」或 `Esc` 退回主界面；侧栏提供独立的「TUN 模式」页（Linux / Windows）：
 
 | 分区 | 内容 |
 | --- | --- |
 | 通用 | 监听地址（保存前校验 `host:port` 可解析性）、深色主题、转发日志、系统代理、开机启动、自动检查更新、打开日志目录、打开配置所在目录；「前往转发规则」跳转直连目标配置 |
 | 健康检查 | 检查间隔、单次超时、连续失败/成功阈值、测试 URL |
-| TUN 模式（Linux / Windows） | TUN 开关（与系统代理互斥）、权限状态与授权入口（Linux：`cap_net_admin` 授权按钮与手动命令提示；Windows：「以管理员启动后台服务（UAC）」） |
+| TUN 模式（独立页） | TUN 开关（与系统代理互斥）、权限状态与授权入口（Linux：`cap_net_admin` 授权按钮与手动命令提示；Windows：「以管理员启动后台服务（UAC）」）、会话/超时设置、绕过 TUN 地址列表（仅 IPv4 单地址 `/32`，保存自动规范化并去重） |
 | 关于与更新 | 当前版本、检查更新、下载进度、重启并完成更新 |
 
 ## Chrome 插件
@@ -293,10 +293,10 @@ ProxyOne 提供 Chrome 插件，在浏览器工具栏弹出紧凑面板（Linux 
 
 TUN 模式通过虚拟网卡全局接管本机 IPv4 流量（TCP 与 DNS），无需逐个应用配置代理；TUN 内 UDP 经引擎 SOCKS5 UDP ASSOCIATE 转发（直连出站按平台打标 / 绑物理口旁路 TUN，socks5 上游做 UDP 级联，http 上游跳过；默认开启，可用 `[tun].udp_enabled = false` 关闭回退旧行为）。**默认关闭**。它与系统代理互斥：开启 TUN 时会自动关闭系统代理，反之亦然（配置加载时也会强制互斥并在日志/告警中说明）。
 
-- **开关**：设置页「TUN 模式」卡片或托盘右键菜单「TUN 模式」；切换后自动重启引擎生效。daemon 以持久化配置中的 `[tun].enabled` 为准。
+- **开关**：独立「TUN 模式」页或托盘右键菜单「TUN 模式」；切换后自动重启引擎生效。同一页面可调整会话上限、TCP/UDP 空闲超时，以及编辑「绕过 TUN 的地址」列表（仅 IPv4 单地址 `/32`，保存时自动规范化去重）。daemon 以持久化配置中的 `[tun].enabled` 为准。
 - **权限**：
-  - **Linux（`cap_net_admin`）**：创建 TUN 设备与写入路由/nft 规则需要该能力。二选一：`install.sh` 安装时自动执行 `setcap cap_net_admin+eip <可执行文件>`；或点击设置页「授权 TUN 权限」按钮在桌面 GUI 会话中调用 `grant_tun_cap_at()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin+eip <路径>`），成功后自动重启后台服务使新 filecap 生效。自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。
-  - **Windows（管理员令牌）**：TUN 数据面运行在后台服务进程内（wintun），创建适配器与写入路由需要管理员权限。在桌面端设置页点击「以管理员启动后台服务（UAC）」后启用 TUN；未提权时 TUN 开关不可用并给出提示。
+  - **Linux（`cap_net_admin`）**：创建 TUN 设备与写入路由/nft 规则需要该能力。二选一：`install.sh` 安装时自动执行 `setcap cap_net_admin+eip <可执行文件>`；或点击「TUN 模式」页「授权 TUN 权限」按钮在桌面 GUI 会话中调用 `grant_tun_cap_at()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin+eip <路径>`），成功后自动重启后台服务使新 filecap 生效。自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。
+  - **Windows（管理员令牌）**：TUN 数据面运行在后台服务进程内（wintun），创建适配器与写入路由需要管理员权限。在桌面端「TUN 模式」页点击「以管理员启动后台服务（UAC）」后启用 TUN；未提权时 TUN 开关不可用并给出提示。
 - **环境要求与提示**：Linux 需要 `/dev/net/tun`（缺失时拒绝启用并提示 `modprobe tun`）；Windows 需要 `wintun.dll`（随发行包提供，与程序同目录或位于 `System32`）。启动时若检测到 systemd-resolved stub（`127.0.0.53`）或存在全局 IPv6 默认路由，会分别记录 WARN 提示。当前数据面仅接管 IPv4（IPv6 未接管）；TUN 内 UDP 仅支持未分片 IPv4 报文（`FRAG≠0` 丢弃；目标端口 53 由 virtual DNS 接管）。
 - **上游豁免（防环路）**：TUN 开启后本机回环上游的出站也必须绕过 TUN，否则会形成环路：
   - **Linux**：引擎自动识别上游监听端口对应进程并写入 nft 表 `inet proxyone_tun`（chain `output`，标记后走旁路表）：root 上游按 `meta skuid 0` 豁免；同用户上游按 `/proc/<pid>/fd` 找到监听进程并定位其 cgroup v2 路径，写入 `socket cgroupv2 level N` 精确豁免；其它用户/无法识别或同用户带 filecap/setuid 的上游拒绝启用。上游监听尚未就绪时暂不转发并记录「尚未建立出站豁免」，等待监听后 2 秒内自动补豁免；上游重启后 cgroup id 变化会自动刷新规则。

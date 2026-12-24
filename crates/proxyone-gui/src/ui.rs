@@ -15,6 +15,7 @@ mod stats;
 #[cfg(test)]
 mod style_guard_tests;
 mod theme;
+mod tun;
 mod update_flow;
 pub(crate) mod widgets;
 pub(crate) mod window_state;
@@ -44,6 +45,8 @@ pub(crate) enum Page {
     Rules,
     /// 自动分流页：启用开关、更新间隔、数据源与数据状态。
     Split,
+    /// TUN 模式页：开关、权限、会话超时与绕过 TUN 的地址。
+    Tun,
     /// CF 优选池管理页：池启停、默认策略、刷新状态与候选明细。
     CfPool,
     Stats,
@@ -252,10 +255,11 @@ fn incidental_snapshot(
 
 impl Page {
     /// 侧栏导航项：(页面, 悬停提示)，顺序即侧栏自上而下的顺序。
-    pub(crate) const NAV: [(Page, &'static str); 7] = [
+    pub(crate) const NAV: [(Page, &'static str); 8] = [
         (Page::Main, "主页"),
         (Page::Rules, "转发规则"),
         (Page::Split, "自动分流"),
+        (Page::Tun, "TUN 模式"),
         (Page::CfPool, "CF 优选"),
         (Page::Stats, "统计"),
         (Page::Logs, "日志"),
@@ -266,7 +270,7 @@ impl Page {
     pub(crate) fn shows_footer(self) -> bool {
         matches!(
             self,
-            Page::Main | Page::Rules | Page::Split | Page::CfPool | Page::Settings
+            Page::Main | Page::Rules | Page::Split | Page::Tun | Page::CfPool | Page::Settings
         )
     }
 }
@@ -307,6 +311,8 @@ pub struct App {
     pub(crate) split_status: Option<SplitStatusWire>,
     /// 自动分流配置校验/保存错误，展示在自动分流页卡片内。
     pub(crate) split_error: Option<String>,
+    /// TUN 配置校验/保存错误，展示在 TUN 模式页。
+    pub(crate) tun_error: Option<String>,
     /// 手动触发更新后的本地 pending 状态机。
     pub(crate) split_update_pending: bool,
     pub(crate) split_update_baseline: Option<(Option<u64>, u64)>,
@@ -434,6 +440,7 @@ impl App {
             show_add_rule: false,
             split_status,
             split_error: None,
+            tun_error: None,
             split_update_pending: false,
             split_update_baseline: None,
             split_update_started: None,
@@ -546,7 +553,7 @@ impl App {
             let text = if app.tun_cap_disk {
                 "TUN 已启用：cap_net_admin 已写入可执行文件，重启 proxyone 后生效"
             } else {
-                "TUN 已启用但缺少 cap_net_admin：请在「设置 → TUN 权限」授权，或重启后重新授权"
+                "TUN 已启用但缺少 cap_net_admin：请在「TUN 模式」页授权，或重启后重新授权"
             };
             app.notify((
                 text.to_string(),
@@ -605,7 +612,7 @@ impl App {
                 let text = if app.tun_cap_disk {
                     "TUN 已启用：cap_net_admin 已写入可执行文件，请重启后台服务后生效"
                 } else {
-                    "TUN 已启用但后台缺少 cap_net_admin：请在「设置 → TUN 权限」授权并重启后台服务"
+                    "TUN 已启用但后台缺少 cap_net_admin：请在「TUN 模式」页授权并重启后台服务"
                 };
                 app.notify((
                     text.to_string(),
@@ -1051,6 +1058,13 @@ impl App {
             })?;
         self.cfg.split_routing = normalized;
         self.split_error = None;
+        let bypass_cidrs =
+            config::normalize_tun_bypass_cidrs(&self.cfg.tun.bypass_cidrs).map_err(|msg| {
+                self.tun_error = Some(msg.clone());
+                SaveError::Message(msg)
+            })?;
+        self.cfg.tun.bypass_cidrs = bypass_cidrs;
+        self.tun_error = None;
         let old_persisted = self.persisted_cfg.clone();
         let old_revision = self.config_revision;
         match self.engine.save_config(&self.cfg, restart_if_running) {
@@ -1079,10 +1093,13 @@ impl App {
                 Err(SaveError::VersionMismatch(msg))
             }
             Err(e @ SaveError::Message(_)) => {
-                if let SaveError::Message(msg) = &e
-                    && msg.contains("自动分流")
-                {
-                    self.split_error = Some(msg.clone());
+                if let SaveError::Message(msg) = &e {
+                    if msg.contains("自动分流") {
+                        self.split_error = Some(msg.clone());
+                    }
+                    if msg.contains("绕过 TUN") {
+                        self.tun_error = Some(msg.clone());
+                    }
                 }
                 Err(e)
             }
@@ -1548,6 +1565,7 @@ impl eframe::App for App {
                                 Page::Main => self.main_view(ui, &snap),
                                 Page::Rules => self.rules_view(ui, &snap),
                                 Page::Split => self.split_view(ui),
+                                Page::Tun => self.tun_view(ui),
                                 Page::CfPool => self.cf_pool_view(ui, &snap),
                                 Page::Stats => self.stats_view(ui, &snap),
                                 Page::Logs => self.logs_view(ui, &snap),
@@ -1743,7 +1761,7 @@ impl App {
         if on {
             if !proxyone_core::platform::tun_auth::supported() {
                 self.notify((
-                    "TUN 模式仅支持 Linux".into(),
+                    "当前平台不支持 TUN 模式".into(),
                     palette(self.dark).tone(theme::Tone::Warning).fg,
                 ));
                 return false;
@@ -1752,7 +1770,7 @@ impl App {
                 // 远程模式以 daemon 上报的 tun_cap 为准，不在 GUI 进程重新探测
                 if !self.tun_cap {
                     let msg: String = if cfg!(windows) {
-                        "后台服务缺少管理员权限：请在设置页 TUN 卡片点「以管理员启动后台服务」（UAC）后再开启 TUN".into()
+                        "后台服务缺少管理员权限：请在「TUN 模式」页点「以管理员启动后台服务」（UAC）后再开启 TUN".into()
                     } else if self.tun_cap_disk {
                         "已授予 cap_net_admin，请先重启后台服务再开启 TUN 模式".into()
                     } else {
@@ -1953,6 +1971,7 @@ mod tests {
         assert!(Page::Main.shows_footer());
         assert!(Page::Rules.shows_footer());
         assert!(Page::Split.shows_footer());
+        assert!(Page::Tun.shows_footer());
         assert!(Page::CfPool.shows_footer());
         assert!(Page::Settings.shows_footer());
         assert!(!Page::Stats.shows_footer());
@@ -1960,13 +1979,14 @@ mod tests {
     }
 
     #[test]
-    fn nav_lists_seven_pages_in_order() {
+    fn nav_lists_eight_pages_in_order() {
         assert_eq!(
             Page::NAV.map(|(p, _)| p),
             [
                 Page::Main,
                 Page::Rules,
                 Page::Split,
+                Page::Tun,
                 Page::CfPool,
                 Page::Stats,
                 Page::Logs,
@@ -1976,8 +1996,9 @@ mod tests {
         assert_eq!(Page::NAV[0].1, "主页");
         assert_eq!(Page::NAV[1].1, "转发规则");
         assert_eq!(Page::NAV[2].1, "自动分流");
-        assert_eq!(Page::NAV[3].1, "CF 优选");
-        assert_eq!(Page::NAV[6].1, "设置");
+        assert_eq!(Page::NAV[3].1, "TUN 模式");
+        assert_eq!(Page::NAV[4].1, "CF 优选");
+        assert_eq!(Page::NAV[7].1, "设置");
     }
 
     #[test]

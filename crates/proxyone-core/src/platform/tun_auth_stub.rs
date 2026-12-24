@@ -17,9 +17,9 @@ pub fn grant_hint() -> String {
 }
 
 pub fn grant_tun_cap_at(_exe: &std::path::Path) -> Result<(), String> {
-    Err("TUN 模式仅支持 Linux".to_string())
+    Err("当前平台不支持 TUN 模式".to_string())
 }
 
 pub fn regrant_exe(_exe: &std::path::Path) -> Result<(), String> {
-    Err("TUN 模式仅支持 Linux".to_string())
+    Err("当前平台不支持 TUN 模式".to_string())
 }

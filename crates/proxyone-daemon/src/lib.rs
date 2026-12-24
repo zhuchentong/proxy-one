@@ -594,6 +594,8 @@ impl DaemonCore {
         let mut cfg = cfg.clone();
         cfg.split_routing = config::validate_split_routing(&cfg.split_routing)
             .map_err(|m| ProtocolError::new(ErrorCode::InvalidConfig, m))?;
+        cfg.tun.bypass_cidrs = config::normalize_tun_bypass_cidrs(&cfg.tun.bypass_cidrs)
+            .map_err(|m| ProtocolError::new(ErrorCode::InvalidConfig, m))?;
         self.commit_config(shared, cfg, restart_if_running)
     }
 
@@ -1366,7 +1368,7 @@ impl DaemonCore {
         }
         if on {
             if !proxyone_core::platform::tun_auth::supported() {
-                return Err(ProtocolError::failed("TUN 模式仅支持 Linux"));
+                return Err(ProtocolError::failed("当前平台不支持 TUN 模式"));
             }
             self.tun_cap = proxyone_core::platform::tun_embed::has_cap_net_admin();
             self.tun_cap_disk = proxyone_core::platform::tun_auth::file_has_tun_cap(&self.exe_path);
@@ -1377,7 +1379,7 @@ impl DaemonCore {
                 } else if self.tun_cap_disk {
                     "已授予 cap_net_admin，请先重启后台服务（停止代理服务后再启动或重启系统服务）再开启 TUN 模式".to_string()
                 } else {
-                    "缺少 cap_net_admin：请先在设置页授权 TUN 权限并重启后台服务".to_string()
+                    "缺少 cap_net_admin：请先在「TUN 模式」页授权并重启后台服务".to_string()
                 };
                 return Err(ProtocolError::failed(msg));
             }

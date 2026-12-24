@@ -11,6 +11,45 @@ pub use proxyone_types::config::{
     TunConfig, UpstreamConfig, UpstreamKind, candidate_paths, default_config_path,
 };
 
+/// 规范化单个 TUN bypass 目标：仅接受 IPv4 单地址，统一返回 `a.b.c.d/32`。
+///
+/// 裸 IPv4 地址按主机地址处理；IPv6、非 `/32` 网段和非法项返回可展示给用户的错误。
+pub fn normalize_tun_bypass_cidr(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("TUN bypass 地址不能为空".into());
+    }
+    if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+        return Ok(format!("{ip}/32"));
+    }
+    match s.parse::<cidr::AnyIpCidr>() {
+        Ok(c) if c.is_host_address() => match c.first_address() {
+            Some(std::net::IpAddr::V4(ip)) => Ok(format!("{ip}/32")),
+            Some(std::net::IpAddr::V6(_)) => Err(format!("TUN bypass 地址 {s} 仅支持 IPv4")),
+            None => Err(format!("TUN bypass 地址 {s} 非法")),
+        },
+        Ok(_) => Err(format!("TUN bypass 地址 {s} 仅支持 IPv4 单地址（/32）")),
+        Err(_) => Err(format!("TUN bypass 地址 {s} 非法")),
+    }
+}
+
+/// 规范化并去重一组 TUN bypass 目标；空行忽略，任何非法项返回错误。
+pub fn normalize_tun_bypass_cidrs(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (idx, item) in raw.iter().enumerate() {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let normalized = normalize_tun_bypass_cidr(s)
+            .map_err(|e| format!("绕过 TUN 地址第 {} 项：{e}", idx + 1))?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
 /// 加载期清洗：丢弃非法规则、降级未知取值、收敛数值参数。
 ///
 /// 返回的告警由调用方写入日志；任何情况下都不 panic，保证坏配置不会
@@ -156,13 +195,16 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
     }
     let mut kept_cidrs = Vec::new();
     for raw in t.bypass_cidrs.drain(..) {
-        let s = raw.trim().to_string();
-        if s.parse::<cidr::AnyIpCidr>().is_err() {
-            warnings.push(format!("TUN bypass_cidr 非法（{s}），已丢弃"));
+        if raw.trim().is_empty() {
             continue;
         }
-        if !kept_cidrs.contains(&s) {
-            kept_cidrs.push(s);
+        match normalize_tun_bypass_cidr(&raw) {
+            Ok(s) => {
+                if !kept_cidrs.contains(&s) {
+                    kept_cidrs.push(s);
+                }
+            }
+            Err(e) => warnings.push(format!("{e}，已丢弃")),
         }
     }
     t.bypass_cidrs = kept_cidrs;
@@ -535,7 +577,12 @@ mod tests {
         cfg.tun.fwmark = 0;
         cfg.tun.route_table = 254;
         cfg.tun.fake_ip_pool = "not-a-cidr".into();
-        cfg.tun.bypass_cidrs = vec!["10.0.0.0/8".into(), "bogus".into(), "10.0.0.0/8".into()];
+        cfg.tun.bypass_cidrs = vec![
+            "39.107.90.188".into(),
+            "10.0.0.0/8".into(),
+            "bogus".into(),
+            "39.107.90.188/32".into(),
+        ];
         cfg.tun.drain_secs = 999;
         cfg.tun.udp_timeout = 1;
         cfg.tun.max_sessions = 99999;
@@ -548,7 +595,7 @@ mod tests {
         assert_eq!(cfg.tun.fwmark, 666);
         assert_eq!(cfg.tun.route_table, 100);
         assert_eq!(cfg.tun.fake_ip_pool, "198.18.0.0/15");
-        assert_eq!(cfg.tun.bypass_cidrs, vec!["10.0.0.0/8"]);
+        assert_eq!(cfg.tun.bypass_cidrs, vec!["39.107.90.188/32"]);
         assert_eq!(cfg.tun.drain_secs, 60);
         assert_eq!(cfg.tun.udp_timeout, 3, "UDP 空闲超时下限 3s");
         assert_eq!(cfg.tun.max_sessions, 4096);
@@ -559,7 +606,35 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("fwmark")));
         assert!(warnings.iter().any(|w| w.contains("保留表")));
         assert!(warnings.iter().any(|w| w.contains("fake_ip_pool")));
-        assert!(warnings.iter().any(|w| w.contains("bypass_cidr 非法")));
+        assert!(warnings.iter().any(|w| w.contains("仅支持 IPv4 单地址")));
+        assert!(warnings.iter().any(|w| w.contains("非法")));
+    }
+
+    #[test]
+    fn normalize_tun_bypass_cidrs_accepts_hosts_and_rejects_non_hosts() {
+        assert_eq!(
+            normalize_tun_bypass_cidr(" 39.107.90.188 ").unwrap(),
+            "39.107.90.188/32"
+        );
+        assert_eq!(
+            normalize_tun_bypass_cidr("39.107.90.188/32").unwrap(),
+            "39.107.90.188/32"
+        );
+        assert!(normalize_tun_bypass_cidr("10.0.0.0/8").is_err());
+        assert!(normalize_tun_bypass_cidr("2001:db8::1/128").is_err());
+        assert!(normalize_tun_bypass_cidr("bogus").is_err());
+        assert!(normalize_tun_bypass_cidr("  ").is_err());
+
+        let list = normalize_tun_bypass_cidrs(&[
+            "".into(),
+            "39.107.90.188".into(),
+            "39.107.90.188/32".into(),
+            "1.2.3.4/32".into(),
+        ])
+        .unwrap();
+        assert_eq!(list, vec!["39.107.90.188/32", "1.2.3.4/32"]);
+        let err = normalize_tun_bypass_cidrs(&["10.0.0.0/8".into()]).unwrap_err();
+        assert!(err.contains("第 1 项"), "错误应包含位置：{err}");
     }
 
     #[test]
