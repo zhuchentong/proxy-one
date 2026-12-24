@@ -108,7 +108,15 @@ struct BridgeLogger;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn should_bridge_message(msg: &str) -> bool {
     // general_run_async 不使用 args.verbosity；逐会话生命周期日志在桥接层过滤。
-    !(msg.starts_with("Beginning ") || msg.starts_with("Ending "))
+    if msg.starts_with("Beginning ") || msg.starts_with("Ending ") {
+        return false;
+    }
+    // ICMP 等非 TCP/UDP 传输、无法解析的网络包会被 tun2proxy 记录 INFO 后丢弃；
+    // 它们不参与代理转发，不外溢成引擎日志噪声。
+    if msg.starts_with("#0 unhandled transport") || msg.starts_with("#0 unknown transport") {
+        return false;
+    }
+    true
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -289,5 +297,17 @@ mod tests {
         assert!(!should_bridge_message("Beginning TCP 1.2.3.4:443"));
         assert!(!should_bridge_message("Ending TCP 1.2.3.4:443"));
         assert!(should_bridge_message("TUN data plane started"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn bridge_filters_unhandled_packet_noise() {
+        assert!(!should_bridge_message(
+            "#0 unhandled transport - Ip Protocol 1 (ICMP - Internet Control Message), length 155"
+        ));
+        assert!(!should_bridge_message("#0 unknown transport - 64 bytes"));
+        assert!(should_bridge_message(
+            "Failed to create UDP connection: timed out"
+        ));
     }
 }
