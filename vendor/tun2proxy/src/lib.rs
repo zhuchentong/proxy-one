@@ -71,6 +71,10 @@ const DNS_PORT: u16 = 53;
 /// 本机发现与广播流量不应进入代理会话表：SSDP/WS-Discovery、LLMNR、mDNS
 /// 会周期性向组播地址发包，每个客户端源端口都建一个会话会迅速耗尽 tun2proxy
 /// 的会话额度和 SOCKS UDP 中继端口。在 `SessionCountGuard` 之前丢弃。
+///
+/// 与 `proxyone-core/src/engine/udp_relay.rs::is_forwardable_udp_destination`
+/// 保持同一套判定口径（有意差异：本层过滤 loopback，core 层保留 loopback 以兼容
+/// 本机 SOCKS 测试与用法）；修改过滤规则时请同步两处及测试向量。
 fn is_proxyable_unicast(addr: SocketAddr, local_ip: IpAddr) -> bool {
     match addr.ip() {
         IpAddr::V4(ip) => {

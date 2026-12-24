@@ -304,7 +304,7 @@ fn overlap_len(old: &[LogEntry], new: &[LogEntry]) -> usize {
 }
 
 /// `RuleLookup` 的答复：这个域名命中哪条规则、引擎运行时会走哪条线路。
-/// 没有规则命中时，`action` 是引擎实际会走的线路（排除名单或没有上游 → 直连，否则上游链）。
+/// 没有规则命中时，`action` 是引擎实际会走的线路（没有上游 → 直连，否则上游链）。
 fn rule_lookup(
     cfg: &Config,
     split: Option<&SplitMatcher>,
@@ -317,14 +317,12 @@ fn rule_lookup(
             RoutePlan::Rule { index, action } => {
                 (Some(index), action, Some("manual".to_string()), None)
             }
-            RoutePlan::DirectWithoutRule => {
-                let source = if cfg.upstreams.is_empty() {
-                    "no_upstream"
-                } else {
-                    "bypass"
-                };
-                (None, RouteAction::Direct, Some(source.to_string()), None)
-            }
+            RoutePlan::DirectWithoutRule => (
+                None,
+                RouteAction::Direct,
+                Some("no_upstream".to_string()),
+                None,
+            ),
             RoutePlan::Chain => (None, RouteAction::Proxy, Some("default".to_string()), None),
             RoutePlan::Split {
                 action,
@@ -686,7 +684,7 @@ impl DaemonCore {
         shared: &Shared,
         source: &Path,
     ) -> Result<(SaveOutcomeWire, Vec<String>, Option<PathBuf>), ProtocolError> {
-        let parsed = store::read_toml_file(source, store::MissingBypass::Empty).map_err(|e| {
+        let parsed = store::read_toml_file(source).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::InvalidConfig,
                 format!(
@@ -708,13 +706,7 @@ impl DaemonCore {
         let loaded = st
             .load()
             .map_err(|e| ProtocolError::failed(format!("导入后读取配置失败: {e}")))?;
-        let mut warnings = parsed.warnings;
-        if parsed.migrated > 0 {
-            warnings.push(format!(
-                "已将 {} 条旧版排除名单迁移为直连规则",
-                parsed.migrated
-            ));
-        }
+        let warnings = parsed.warnings;
         let changed = loaded.config != self.config;
         let outcome = self.apply_config_change(
             shared,
@@ -2245,7 +2237,7 @@ mod tests {
         assert_eq!(
             rule_lookup(&cfg, None, "localhost", 80, true).action,
             RouteAction::Direct,
-            "排除名单：直连"
+            "默认直连规则：直连"
         );
     }
 

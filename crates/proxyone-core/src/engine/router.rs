@@ -1,4 +1,4 @@
-//! 出站路由：转发规则（代理/直连/CF 优选）→ 排除名单 → gfwlist → GeoData → 上游优先级链。
+//! 出站路由：转发规则（代理/直连/CF 优选）→ gfwlist → GeoData → 上游优先级链。
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -40,7 +40,7 @@ pub fn candidate_order(priorities: &[i32], statuses: &[HealthStatus]) -> Vec<usi
 
 /// 单条模式匹配（host 需已归一化）。
 ///
-/// 语义与排除名单一致：`*.example.com` 仅子域；`192.168.*` 前缀通配；
+/// `*.example.com` 仅子域；`192.168.*` 前缀通配；
 /// 其余为域名后缀（含裸域）或 IP 字面量精确匹配。
 fn pattern_matches(host: &str, pattern: &str) -> bool {
     let pattern = normalize_host(pattern);
@@ -55,21 +55,6 @@ fn pattern_matches(host: &str, pattern: &str) -> bool {
     } else {
         host == pattern || subdomain_of(host, pattern).is_some()
     }
-}
-
-/// 排除名单匹配：命中则该目标直连、不经上游。
-///
-/// host 与条目均小写化比较，条目两端空白忽略。
-pub fn is_bypassed(host: &str, rules: &[String]) -> bool {
-    let host = normalize_host(host);
-    if host.is_empty() {
-        return false;
-    }
-    is_bypassed_normalized(host.as_ref(), rules)
-}
-
-fn is_bypassed_normalized(host: &str, rules: &[String]) -> bool {
-    rules.iter().any(|rule| pattern_matches(host, rule))
 }
 
 /// 转发规则 first-match：返回命中的规则下标。
@@ -108,7 +93,7 @@ fn subdomain_of<'a>(host: &'a str, domain: &str) -> Option<&'a str> {
     host.strip_suffix(domain).filter(|s| s.ends_with('.'))
 }
 
-/// 直连拨号：排除名单命中与零上游回退共用，失败不影响上游健康状态。
+/// 直连拨号：零上游回退与 cf 回落共用，失败不影响上游健康状态。
 async fn dial_direct(
     ctx: &Arc<EngineCtx>,
     proto: &str,
@@ -199,7 +184,7 @@ async fn dial_split_direct(
 /// 本连接的出站路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// 直连目标（排除名单 / 零上游 / cf 回落零上游）。
+    /// 直连目标（零上游 / cf 回落零上游）。
     Direct,
     /// 经配置中第 `usize` 个上游隧道转发（优先级链）。
     Upstream(usize),
@@ -372,7 +357,7 @@ struct Selection<'a> {
     verdict: Verdict,
 }
 
-/// 用一份规则快照完成一次完整选路判定（规则 → 排除名单/零上游 → 自动分流）。
+/// 用一份规则快照完成一次完整选路判定（规则 → 零上游 → 自动分流）。
 fn select_route<'a>(
     ctx: &EngineCtx,
     rules: &[RouteRule],
@@ -400,9 +385,7 @@ fn select_route<'a>(
             },
         };
     }
-    let direct_without_rule = (!normalized_host.is_empty()
-        && is_bypassed_normalized(normalized_host.as_ref(), &ctx.cfg.general.bypass_hosts))
-        || ctx.cfg.upstreams.is_empty();
+    let direct_without_rule = ctx.cfg.upstreams.is_empty();
     let split_decision =
         if !direct_without_rule && ctx.cfg.split_routing.enabled && !normalized_host.is_empty() {
             split.and_then(|s| s.decide(normalized_host.as_ref()))
@@ -430,7 +413,7 @@ fn select_route<'a>(
 
 /// 为目标 `host:port` 选择一条出站路径并建立连接。
 ///
-/// 顺序：转发规则（first-match）→ 排除名单 / 零上游 → 上游优先级链。
+/// 顺序：转发规则（first-match）→ 零上游 → 上游优先级链。
 /// `cf` 规则失败（无候选 / 拨号失败）回落上游链；零上游时链本身退化为直连。
 ///
 /// 只选路、不登记连接；引擎的处理流程走 [`connect_tracked`]，这里供测试直接调用。
@@ -524,7 +507,7 @@ async fn connect_target_with(
         }
     }
 
-    // 规则未命中：排除名单或零上游仍走直连
+    // 规则未命中且零上游时仍走直连
     if selection.direct_without_rule {
         return dial_direct(ctx, proto, host, port).await;
     }
@@ -632,7 +615,7 @@ pub fn plan_route_with_split(
             action: rule.action,
         };
     }
-    if is_bypassed(host, &cfg.general.bypass_hosts) || cfg.upstreams.is_empty() {
+    if cfg.upstreams.is_empty() {
         return RoutePlan::DirectWithoutRule;
     }
     if cfg.split_routing.enabled
@@ -653,7 +636,7 @@ pub fn plan_route_with_split(
 pub enum RoutePlan {
     /// 命中第 `index` 条规则（从 0 起），按规则的动作走。
     Rule { index: usize, action: RouteAction },
-    /// 没有命中规则：在排除名单里，或者没有配置上游。
+    /// 没有命中规则：没有配置上游。
     DirectWithoutRule,
     /// 没有命中规则：走上游优先级链。
     Chain,
@@ -667,7 +650,7 @@ pub enum RoutePlan {
 
 /// 判断 `host:port` 会走哪条线路，不建连接。
 ///
-/// 判定顺序与 [`connect_target`] 一致：转发规则（first-match）→ 排除名单 / 零上游 → 上游优先级链。
+/// 判定顺序与 [`connect_target`] 一致：转发规则（first-match）→ 零上游 → 上游优先级链。
 /// 只给出规则指定的动作；规则指定失败后的回落（上游拨不通、优选无候选）不在这里体现。
 /// 动作未知的规则与 [`connect_target`] 一样视同未命中。
 pub fn plan_route(cfg: &crate::config::Config, host: &str, port: u16) -> RoutePlan {
@@ -691,12 +674,16 @@ mod tests {
     }
 
     /// 测试用引擎上下文：真实 Config/StateStore，超时压到 1s。
+    /// 传入的 host 模式转换为置顶 direct 规则。
     fn ctx_with(rules: &[&str], upstreams: bool) -> Arc<EngineCtx> {
         let mut cfg = Config::default();
         if !upstreams {
             cfg.upstreams.clear();
         }
-        cfg.general.bypass_hosts = rules.iter().map(|s| s.to_string()).collect();
+        cfg.routes = rules
+            .iter()
+            .map(|host| rule(host, RouteAction::Direct))
+            .collect();
         cfg.health.timeout_secs = 1;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx)
@@ -776,67 +763,6 @@ mod tests {
         assert_eq!(candidate_order(&pri, &st), vec![0, 1]);
     }
 
-    fn one(rule: &str) -> Vec<String> {
-        vec![rule.to_string()]
-    }
-
-    #[test]
-    fn bypass_suffix_rule_covers_domain_and_subdomains() {
-        let r = one("example.com");
-        assert!(is_bypassed("example.com", &r));
-        assert!(is_bypassed("sub.example.com", &r));
-        assert!(is_bypassed("deep.sub.example.com", &r));
-        assert!(!is_bypassed("notexample.com", &r));
-        assert!(!is_bypassed("example.org", &r));
-    }
-
-    #[test]
-    fn bypass_star_dot_rule_excludes_bare_domain() {
-        let r = one("*.example.com");
-        assert!(is_bypassed("sub.example.com", &r));
-        assert!(is_bypassed("a.b.example.com", &r));
-        assert!(!is_bypassed("example.com", &r));
-        assert!(!is_bypassed("aexample.com", &r));
-    }
-
-    #[test]
-    fn bypass_trailing_star_prefixes_ip() {
-        let r = one("192.168.*");
-        assert!(is_bypassed("192.168.1.1", &r));
-        assert!(is_bypassed("192.168.0.0", &r));
-        assert!(!is_bypassed("10.0.0.1", &r));
-        assert!(!is_bypassed("192.169.1.1", &r));
-    }
-
-    #[test]
-    fn bypass_matches_ip_literals() {
-        assert!(is_bypassed("127.0.0.1", &one("127.0.0.1")));
-        assert!(is_bypassed("::1", &one("::1")));
-        assert!(!is_bypassed("::2", &one("::1")));
-    }
-
-    #[test]
-    fn bypass_is_case_and_bracket_tolerant() {
-        let r = one("Example.COM");
-        assert!(is_bypassed("SUB.example.com", &r));
-        assert!(is_bypassed("::1", &one("[::1]")));
-        assert!(is_bypassed("[::1]", &one("::1")));
-        assert!(is_bypassed("example.com.", &one("example.com")));
-    }
-
-    #[test]
-    fn bypass_blank_rules_and_hosts_never_match() {
-        assert!(!is_bypassed("example.com", &[]));
-        assert!(!is_bypassed("example.com", &one("   ")));
-        assert!(!is_bypassed("  ", &one("example.com")));
-    }
-
-    #[test]
-    fn bypass_bare_star_matches_everything() {
-        assert!(is_bypassed("anything.internal", &one("*")));
-        assert!(is_bypassed("1.2.3.4", &one("*")));
-    }
-
     #[test]
     fn match_rule_is_first_match_and_respects_port() {
         let mut r1 = rule("example.com", RouteAction::Direct);
@@ -868,7 +794,7 @@ mod tests {
         let (route, _up) = connect_target(&ctx, "CONNECT", &addr.ip().to_string(), addr.port())
             .await
             .unwrap();
-        assert_eq!(route, Route::Direct);
+        assert_eq!(route, Route::RuleDirect { rule: 0 });
 
         let (_sock, peer) = listener.accept().await.unwrap();
         assert_eq!(peer.ip().to_string(), "127.0.0.1");
@@ -938,12 +864,13 @@ mod tests {
     /// `plan_route` 只给结论不建连接：后台用它回答「这个域名会走哪条线路」。
     #[test]
     fn plan_route_mirrors_the_routing_order() {
-        let mut cfg = Config::default();
-        cfg.general.bypass_hosts = vec!["localhost".into(), "192.168.*".into()];
-        cfg.routes = vec![
-            rule("api.example.com", RouteAction::Cf),
-            rule("example.com", RouteAction::Direct),
-        ];
+        let cfg = Config {
+            routes: vec![
+                rule("api.example.com", RouteAction::Cf),
+                rule("example.com", RouteAction::Direct),
+            ],
+            ..Config::default()
+        };
         assert_eq!(
             plan_route(&cfg, "api.example.com", 443),
             RoutePlan::Rule {
@@ -963,26 +890,27 @@ mod tests {
         assert_eq!(
             plan_route(&cfg, "printer.lan", 8080),
             RoutePlan::Chain,
-            "不在排除名单里且有上游时走优先级链"
+            "没有命中规则且有上游时走优先级链"
         );
     }
 
     #[test]
-    fn plan_route_matches_connect_target_on_bypass_and_unknown_rules() {
-        let mut cfg = Config::default();
-        cfg.general.bypass_hosts = vec!["*.corp".into()];
-        cfg.routes = vec![rule("broken.example.com", RouteAction::Unknown)];
-        assert_eq!(
-            plan_route(&cfg, "host.corp", 443),
-            RoutePlan::DirectWithoutRule,
-            "排除名单直连"
-        );
+    fn plan_route_matches_connect_target_on_unknown_rules_and_zero_upstreams() {
+        let mut cfg = Config {
+            routes: vec![rule("broken.example.com", RouteAction::Unknown)],
+            ..Config::default()
+        };
         assert_eq!(
             plan_route(&cfg, "broken.example.com", 443),
             RoutePlan::Chain,
             "动作未知的规则不算命中，按未命中继续"
         );
         cfg.upstreams.clear();
+        assert_eq!(
+            plan_route(&cfg, "host.example.com", 443),
+            RoutePlan::DirectWithoutRule,
+            "没有命中规则且零上游时直连"
+        );
         assert_eq!(
             plan_route(&cfg, "unknown.example.org", 443),
             RoutePlan::DirectWithoutRule,

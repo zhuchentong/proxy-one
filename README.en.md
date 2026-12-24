@@ -129,7 +129,6 @@ cargo build --release
 | (none) | Opens the GUI; proxying starts automatically |
 | `--daemon` | Background daemon: owns the proxy engine, config, logs, system proxy, TUN and auto-update; on Linux managed by `proxyone.service`, on Windows started automatically by the GUI (one instance per user, no window) |
 | `--headless` | Compatibility alias for `--daemon` |
-| `--local-backend` | Windows only: emergency fallback that runs the engine inside the GUI (v0.3 behaviour) without the background service |
 | `--minimized` | Starts minimized to the tray (used by the login entry) |
 | `--updated` | Internal: delayed start after an auto-update/manual restart, waiting for the old process to release locks and the listen port |
 | `--check-tun-cap` | Checks whether the current binary/file has `cap_net_admin` (exit 0 if usable, otherwise 1 with grant hint); live daemon capability is shown in the GUI |
@@ -148,9 +147,9 @@ cargo build --release
 - **Windows**: the same split, with a different host and transport —
   - `proxyone.exe --daemon` runs as a **per-user** background process (no window, no administrator rights), started by the desktop GUI on launch (or by the install script / a scheduled task). No Windows service: the system proxy, autostart entry and config database are all per-user (HKCU / `%LOCALAPPDATA%`), which a LocalSystem service cannot manage.
   - Control channel: named pipe `\\.\pipe\proxyone-<user SID>` with a DACL granting only the current user and remote clients rejected; overlapped I/O allows concurrent read/write and write timeouts.
-  - The single-instance lock is per user (`Global\proxyone-<SID>`); the daemon also takes the legacy machine-wide lock `Global\proxyone` so it cannot run side by side with a v0.3 instance still holding the engine.
+  - The single-instance lock is per user (`Global\proxyone-<SID>`).
   - GUI activation channel `\\.\pipe\proxyone-gui-<SID>`: a second launch only raises the existing window; tray "Quit" closes just the GUI.
-  - Updates: the daemon restarts itself with `--updated --daemon` (no systemd); `--headless` equals `--daemon`; `--local-backend` temporarily falls back to the in-process engine.
+  - Updates: the daemon restarts itself with `--updated --daemon` (no systemd); `--headless` equals `--daemon`.
 
 ### Verify
 
@@ -285,7 +284,7 @@ See the Chinese README for the `[tun]` configuration example. **Known boundaries
 Disabled by default, so upgrading does not change existing routing. Enable it in the desktop app's "Split routing" tab, the Chrome extension's "Settings" tab, or via `[split_routing]` (`enabled = true`) in the config. When enabled, routing is resolved in first-match order:
 
 1. **Manual rules** `routes` (highest priority; can override automatic rules).
-2. Legacy `bypass_hosts` and the zero-upstream direct fallback (existing migration and behavior are preserved).
+2. Zero-upstream direct fallback (when no rule matches and no upstreams are configured).
 3. **gfwlist**: matching proxy entries route through the upstream chain; `@@` exception entries route direct and take precedence over proxy entries within the gfwlist layer. Unsupported regex/path entries are ignored, counted and logged.
 4. **GeoData**: hostnames matching GeoSite CN / `geolocation-cn` route direct; IP literals matching CN in `Country.mmdb` route direct; everything else (non-CN or undetermined) is proxied.
 5. Default fallback to the upstream priority chain (global proxy); with no upstreams, the existing direct fallback still applies.
@@ -371,12 +370,10 @@ update_interval_hours = 24   # 1–720
 - **Search order**: the exe's directory (portable mode) → the user config directory → the data directory → the working directory; if none exists, one is created in the user config directory (the data directory on Windows).
 - A `config.db` next to the exe always wins, making portable use easy; it still works when the exe sits in a read-only directory.
 - **Upgrading from an older version**: on first start, if there is no `config.db` but an old `config.toml` is found, the database is created next to it and the old file's contents are imported. The `config.toml` is kept untouched and never read again (its permissions are tightened to owner-only), and the UI shows where the config was imported from. If the old file has a syntax error, the defaults are used and the UI suggests the import command.
-- **Legacy bypass list on upgrade**: the migration reads the old file the way 0.2.x did. When the old `config.toml` does not set `general.bypass_hosts`, the old default direct list (`localhost`, `127.*`, `::1`, `192.168.*`) is converted into leading `direct` rules and carried into the database, so forwarding behaves the same before and after the upgrade. From then on rules live in the database: once deleted they stay deleted (0.2.x re-added them on every start). `--import-config` imports exactly what the file says.
 - **Restart the background service and the UI after upgrading**: after an upgrade, restart the background service (the install script does this itself; after a package upgrade run `systemctl --user restart proxyone.service`) and quit and reopen the UI. An older UI that was already running, or an older background service that has not been restarted, is limited to read-only (the UI says so) because the protocol versions differ, until it is restarted.
 - **Downgrading to an older version**: the older version still reads the retained `config.toml` and does not see changes made after the upgrade; run `--export-config` before downgrading and, if needed, overwrite the retained `config.toml` with it.
 - **User config directory**: `%LOCALAPPDATA%\proxyone` on Windows, `$XDG_CONFIG_HOME/proxyone` (default `~/.config/proxyone`) on Linux.
 - **Data directory** (state files, logs): the same path as the config directory on Windows, `$XDG_DATA_HOME/proxyone` (default `~/.local/share/proxyone`) on Linux.
-- On Windows, a legacy-named data directory (`%LOCALAPPDATA%\failgate`) is migrated automatically as a whole.
 - **Engine logs** go to `<data dir>/logs/proxyone.log`, rotating to `proxyone.log.1` past 5 MB; the settings page offers shortcuts to open the log and config directories.
 - **Downgrade, then upgrade again**: if `config.toml` was edited while running an older version, upgrading only shows a hint — nothing is merged automatically; import the file by hand.
 - **Damaged database**: if it cannot be opened, it is set aside as `config.db.corrupt.<timestamp>` and rebuilt by the rules above; the UI says so.
@@ -427,7 +424,7 @@ crates/                 Dependency direction: types <- protocol <- ipc and types
   proxyone-nmh/          Chrome native messaging host (Linux / Windows): reuses proxyone-ipc::Session, forwards state / logs / actions via a whitelist; never depends on core / client / GUI
   proxyone-core/         Backend core: config persistence, proxy engine, auto-update and system-side platform code
     store.rs             Database bootstrap: locate config.db, automatic migration from the old config.toml, notices, TOML import / export
-    config.rs            Config sanitizing, rule normalization, legacy bypass-list migration, backup file names and immediately-persisted fields
+    config.rs            Config sanitizing, rule normalization, backup file names and immediately-persisted fields
     update.rs            Auto-update: GitHub Releases check, gateway-first download, atomic replacement
     httpc.rs             Minimal HTTPS client (native-tls, CONNECT tunnel via the gateway)
     util.rs              Small utilities (human-readable byte formatting, listen address validation)
@@ -439,7 +436,7 @@ crates/                 Dependency direction: types <- protocol <- ipc and types
       autostart_linux.rs    Run at login (Linux): XDG autostart desktop entry
       sysproxy_windows.rs   System proxy (Windows): WinINet registry + snapshot/crash-healing/conflict protection
       sysproxy_linux.rs     System proxy (Linux): environment.d snippet
-      instance_windows.rs   Single-instance lock (Windows): named mutex Global\<name>-<user SID>, plus the legacy machine-wide lock Global\proxyone as a migration guard
+      instance_windows.rs   Single-instance lock (Windows): named mutex Global\<name>-<user SID>
       daemon_launch_*.rs    Start the background daemon: Linux systemctl --user start; Windows windowless spawn of proxyone.exe --daemon
       instance_linux.rs     Single-instance lock (Linux): data_dir lock file + flock
       tun_auth_linux.rs / tun_auth_stub.rs  TUN capability (cap_net_admin) detection, on-demand grant and re-grant after update
@@ -472,7 +469,7 @@ crates/                 Dependency direction: types <- protocol <- ipc and types
       stream.rs          Tunnel stream utilities: PrefixedStream (prefix replay), read_head, CountingStream (live traffic accounting)
       url.rs             host:port / authority / probe-URL parsing
   proxyone-daemon/       Background daemon (lib.rs, Linux / Windows): config/engine/sysproxy/TUN/update, local control channel server (Unix socket / named pipe) & action worker; never depends on client / GUI
-  proxyone-client/       Unified Backend API: RemoteBackend (IPC reconnect/event cache, Linux / Windows) & LocalBackend (in-process engine, Windows --local-backend fallback)
+  proxyone-client/       Unified Backend API: RemoteBackend (IPC reconnect/event cache, Linux / Windows) & LocalBackend (in-process engine, non-Linux platforms)
     lib.rs              Backend abstraction, events and result types
     local.rs            In-process backend: owns the engine and the config database directly
     config_cmd.rs       Command-line import / export: delegated to a running daemon, otherwise reads/writes the database directly

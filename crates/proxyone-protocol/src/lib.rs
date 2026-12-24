@@ -342,12 +342,12 @@ pub struct NoticeWire {
 pub struct RuleLookupWire {
     /// 命中的规则在规则表里的序号；没有规则命中时为 `None`。
     pub rule: Option<usize>,
-    /// 引擎运行时会走的线路。没有规则命中时：排除名单命中/没有上游/自动直连 → `direct`，
+    /// 引擎运行时会走的线路。没有规则命中时：没有上游/自动直连 → `direct`，
     /// 否则 `proxy`（上游优先级链或自动代理）。
     pub action: RouteAction,
     /// 引擎是否在运行；没在运行时 `action` 只是「启动后会这么走」。
     pub engine_running: bool,
-    /// 选路来源（`manual` / `gfwlist` / `geosite` / `geoip` / `geodata` / `bypass` / ...）。
+    /// 选路来源（`manual` / `gfwlist` / `geosite` / `geoip` / `geodata` / `no_upstream` / ...）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// 来源细节（命中的域名后缀、国家码等）。

@@ -7,18 +7,16 @@
 //! - 降级到旧版本期间手改过 `config.toml` 的话，升级回来时给出提示；
 //! - `--export-config` / `--import-config` 两个命令的实现。
 //!
-//! 读 TOML 一律走只读的加载流程（解析 → 清洗 → 旧排除名单转规则），从不写回文件。
+//! 读 TOML 一律走只读的加载流程（解析 → 清洗），从不写回文件。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use proxyone_types::config::{General, LoadError, LoadErrorKind};
+use proxyone_types::config::{LoadError, LoadErrorKind};
 
-use super::config::{
-    Config, candidate_paths, default_config_path, migrate_legacy_bypass, sanitize,
-};
+use super::config::{Config, candidate_paths, default_config_path, sanitize};
 
 pub use proxyone_store::{
     Loaded, Notice, OpenError, SCHEMA_VERSION, Store, StoreError, Updated, restrict_to_owner,
@@ -50,9 +48,9 @@ pub struct Boot {
     /// 当前生效的配置与版本号（数据库不可用时来自 TOML，版本号为 0）。
     pub config: Config,
     pub revision: u64,
-    /// 启动后写进日志的说明（规范化告警、迁移记录等）。
+    /// 启动后写进日志的说明（规范化告警等）。
     pub log: Vec<String>,
-    /// 启动时配置被自动修正的说明（规范化告警、旧版排除名单迁移）。
+    /// 启动时配置被自动修正的说明（规范化告警等）。
     /// 界面展示到下一次保存为止，与旧版加载 `config.toml` 时的「配置已自动修正」一致。
     pub warnings: Vec<String>,
     /// 需要由调用方在内存里保管的提示：数据库不可用或只读时，提示没法落库。
@@ -101,8 +99,6 @@ pub struct ParsedToml {
     pub config: Config,
     /// 加载期清洗告警（非法规则被丢弃/降级等）。
     pub warnings: Vec<String>,
-    /// 由旧版排除名单转成规则的条数。
-    pub migrated: usize,
 }
 
 /// `--import-config` 的结果。
@@ -114,7 +110,6 @@ pub struct ImportOutcome {
     pub config: Config,
     pub revision: u64,
     pub warnings: Vec<String>,
-    pub migrated: usize,
 }
 
 /// 配置库的候选位置，顺序与 `config.toml` 一致：程序所在目录 → 用户配置目录 →
@@ -243,7 +238,7 @@ fn open_existing(path: &Path, tomls: &[PathBuf]) -> Result<Boot, BootError> {
             ))
             .map_err(store_err)?;
     }
-    // 库里的配置应该是干净的（写进来的都经过规范化，旧版排除名单也已转成规则）。
+    // 库里的配置应该是干净的（写进来的都经过规范化）。
     // 和以前的加载流程一样，每次打开再过一遍；万一有出入（例如建库后立刻崩溃），
     // 就地修正并记日志。
     if opened.store.is_writable() {
@@ -251,7 +246,6 @@ fn open_existing(path: &Path, tomls: &[PathBuf]) -> Result<Boot, BootError> {
         let original = loaded.config;
         let mut config = original.clone();
         let warnings = sanitize(&mut config);
-        let migrated = migrate_legacy_bypass(&mut config);
         if config != original {
             opened
                 .store
@@ -259,15 +253,6 @@ fn open_existing(path: &Path, tomls: &[PathBuf]) -> Result<Boot, BootError> {
                 .map_err(store_err)?;
             opened.log.extend(warnings.iter().cloned());
             opened.warnings = warnings;
-            if migrated > 0 {
-                opened.log.push(format!(
-                    "已将 {} 条旧版排除名单迁移为直连规则（置于规则表顶部）",
-                    migrated
-                ));
-                opened
-                    .warnings
-                    .push(format!("已将 {migrated} 条旧版排除名单迁移为直连规则"));
-            }
         }
     }
     downgrade_hint(&mut opened).map_err(store_err)?;
@@ -406,11 +391,9 @@ fn open_fresh(
 
     let mut log = Vec::new();
     let Some(src) = toml else {
-        // 没有可迁移的文件：默认配置。和以前的加载流程一样，默认排除名单
-        // 转成置于规则表顶部的直连规则。
+        // 没有可迁移的文件：使用带默认直连规则的默认配置。
         let mut cfg = Config::default();
         sanitize(&mut cfg);
-        migrate_legacy_bypass(&mut cfg);
         store.replace_all(&cfg, None).map_err(store_err)?;
         return Opened {
             store,
@@ -421,13 +404,12 @@ fn open_fresh(
         .into_boot(db_path, store_err);
     };
 
-    let parsed = match read_toml_file(&src, MissingBypass::LegacyDefault) {
+    let parsed = match read_toml_file(&src) {
         Ok(parsed) => parsed,
         Err(e) => {
             // 读不出来就按默认配置运行——和全新安装时写进库的那份一致。
             let mut cfg = Config::default();
             sanitize(&mut cfg);
-            migrate_legacy_bypass(&mut cfg);
             store.replace_all(&cfg, None).map_err(store_err)?;
             let mut opened = Opened {
                 store,
@@ -449,18 +431,8 @@ fn open_fresh(
             return opened.into_boot(db_path, store_err);
         }
     };
-    let mut warnings = parsed.warnings.clone();
+    let warnings = parsed.warnings.clone();
     log.extend(parsed.warnings.iter().cloned());
-    if parsed.migrated > 0 {
-        log.push(format!(
-            "已将 {} 条旧版排除名单迁移为直连规则（置于规则表顶部）",
-            parsed.migrated
-        ));
-        warnings.push(format!(
-            "已将 {} 条旧版排除名单迁移为直连规则",
-            parsed.migrated
-        ));
-    }
     store.replace_all(&parsed.config, None).map_err(store_err)?;
     let back = store.load().map_err(store_err)?;
     if !consistent(&back.config, &parsed.config) {
@@ -562,51 +534,19 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// TOML 文件里没写 `general.bypass_hosts` 时按什么处理。
-///
-/// 数据结构本身没写就是空名单（见 `General::bypass_hosts`，配置经 IPC 送回时不能多出东西）；
-/// 读文件时由调用方按场景决定。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MissingBypass {
-    /// 按 0.2.x 的读法补上旧版默认名单，随后照旧转成置顶直连规则。用于把 0.2.x 的 `config.toml`
-    /// 搬进配置库：搬进来的必须是 0.2.x 启动时会加载出来的那一份，升级前后的转发行为才一致。
-    LegacyDefault,
-    /// 就是空名单。用于导入文件：导出时空名单整个省略，原样导回去不能多出规则。
-    Empty,
-}
-
-/// TOML 文本里是否明写了 `general.bypass_hosts`（三种写法都算：表内、点号键、内联表）。
-fn toml_has_bypass_key(text: &str) -> bool {
-    fn inner(text: &str) -> Option<bool> {
-        let table = toml::from_str::<toml::Table>(text).ok()?;
-        let general = table.get("general")?.as_table()?;
-        Some(general.contains_key("bypass_hosts"))
-    }
-    // 能解析成配置的文本一定也能解析成表；解析失败只可能是文本本身有问题，交给后面的解析报错。
-    inner(text).unwrap_or(false)
-}
-
-/// 只读地解析一份 TOML 文本：解析 → 清洗 → 旧排除名单转规则。不写任何文件。
-pub fn parse_toml(text: &str, missing: MissingBypass) -> Result<ParsedToml, LoadError> {
+/// 只读地解析一份 TOML 文本：解析 → 清洗。不写任何文件。
+pub fn parse_toml(text: &str) -> Result<ParsedToml, LoadError> {
     let mut config: Config =
         toml::from_str(text).map_err(|e| LoadError::new(LoadErrorKind::Parse, e.to_string()))?;
-    if missing == MissingBypass::LegacyDefault && !toml_has_bypass_key(text) {
-        config.general.bypass_hosts = General::default().bypass_hosts;
-    }
     let warnings = sanitize(&mut config);
-    let migrated = migrate_legacy_bypass(&mut config);
-    Ok(ParsedToml {
-        config,
-        warnings,
-        migrated,
-    })
+    Ok(ParsedToml { config, warnings })
 }
 
 /// 只读地加载一个 TOML 文件。文件读不了或语法错误时返回 [`LoadError`]，什么都不改。
-pub fn read_toml_file(path: &Path, missing: MissingBypass) -> Result<ParsedToml, LoadError> {
+pub fn read_toml_file(path: &Path) -> Result<ParsedToml, LoadError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| LoadError::new(LoadErrorKind::Read, format!("读取失败: {e}")))?;
-    parse_toml(&text, missing)
+    parse_toml(&text)
 }
 
 /// 把加载错误说成一句用户能看懂的话。
@@ -674,7 +614,7 @@ pub fn import_file_into(
     default_toml: &Path,
     source: &Path,
 ) -> Result<ImportOutcome> {
-    let parsed = read_toml_file(source, MissingBypass::Empty).map_err(|e| {
+    let parsed = read_toml_file(source).map_err(|e| {
         anyhow::anyhow!(
             "没有导入，什么都没改：{} {}",
             source.display(),
@@ -752,7 +692,6 @@ pub fn import_into(
         config: loaded.config,
         revision: loaded.revision,
         warnings: parsed.warnings,
-        migrated: parsed.migrated,
     })
 }
 
@@ -899,9 +838,7 @@ mod tests {
         let boot = reopen(&dbs, &tomls, &default_toml);
         let mut expected = Config::default();
         sanitize(&mut expected);
-        migrate_legacy_bypass(&mut expected);
         assert_eq!(boot.config, expected);
-        assert_eq!(boot.config.general.bypass_hosts, Vec::<String>::new());
         assert!(
             boot.config
                 .routes
@@ -927,9 +864,7 @@ mod tests {
         write(&tomls[2], GOOD);
         let before = std::fs::read(&tomls[2]).unwrap();
         let boot = reopen(&dbs, &tomls, &default_toml);
-        let expected = read_toml_file(&tomls[2], MissingBypass::LegacyDefault)
-            .unwrap()
-            .config;
+        let expected = read_toml_file(&tomls[2]).unwrap().config;
         assert_eq!(boot.config, expected);
         assert_eq!(boot.db_path, dbs[2], "库建在 config.toml 所在目录");
         assert_eq!(
@@ -972,113 +907,26 @@ mod tests {
     }
 
     #[test]
-    fn legacy_bypass_list_becomes_leading_direct_rules() {
-        let tmp = TempDir::new("legacy");
-        let (dbs, tomls, default_toml) = layout(&tmp);
-        write(
-            &tomls[1],
+    fn legacy_bypass_key_is_ignored_without_creating_rules() {
+        let parsed = parse_toml(
             "[general]\nlisten = \"127.0.0.1:18899\"\nbypass_hosts = [\"localhost\", \"*.corp\"]\n\n[[routes]]\nhost = \"example.com\"\naction = \"direct\"\n",
-        );
-        let boot = reopen(&dbs, &tomls, &default_toml);
-        let hosts: Vec<&str> = boot.config.routes.iter().map(|r| r.host.as_str()).collect();
-        assert_eq!(hosts, ["localhost", "*.corp", "example.com"]);
-        assert!(
-            boot.config.routes[..2]
-                .iter()
-                .all(|r| r.action == proxyone_types::config::RouteAction::Direct)
-        );
-        assert!(boot.log.iter().any(|l| l.contains("旧版排除名单")));
-        // 再启动一次：不会再迁移一次。
-        let boot = reopen(&dbs, &tomls, &default_toml);
-        assert_eq!(boot.config.routes.len(), 3);
-    }
-
-    #[test]
-    fn importing_a_toml_without_a_bypass_key_does_not_get_the_old_default_list() {
-        // 0.2.x 存盘时会省略空的排除名单，本程序导出的文件也是这样。这类文件导入时
-        // 不能被填回旧版默认名单，否则用户早已删掉的默认直连规则会回来。
-        let parsed = parse_toml(GOOD, MissingBypass::Empty).unwrap();
-        assert_eq!(parsed.migrated, 0);
-        assert_eq!(parsed.config.routes.len(), 1);
-        assert_eq!(parsed.config.general.bypass_hosts, Vec::<String>::new());
-        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
-    }
-
-    #[test]
-    fn migrating_a_toml_without_a_bypass_key_loads_what_0_2_x_loaded() {
-        use proxyone_types::config::RouteAction;
-
-        // 0.2.x 读 config.toml 时没写这个键就是旧版默认名单，启动时转成置顶直连规则。
-        // 升级迁移搬进库的必须是那一份，升级前后的转发行为才一致。
-        let parsed = parse_toml(GOOD, MissingBypass::LegacyDefault).unwrap();
-        assert_eq!(parsed.migrated, 4);
-        let hosts: Vec<_> = parsed
+        )
+        .unwrap();
+        let hosts: Vec<&str> = parsed
             .config
             .routes
             .iter()
             .map(|r| r.host.as_str())
             .collect();
-        assert_eq!(
-            hosts,
-            ["localhost", "127.*", "::1", "192.168.*", "example.com"]
-        );
-        assert!(
-            parsed.config.routes[..4]
-                .iter()
-                .all(|r| r.action == RouteAction::Direct)
-        );
-        assert_eq!(parsed.config.general.bypass_hosts, Vec::<String>::new());
-
-        // 明写着（哪怕是空名单）就按文件；已有同 host 的规则时不重复加。
-        let empty = parse_toml(
-            "[general]\nbypass_hosts = []\n",
-            MissingBypass::LegacyDefault,
-        )
-        .unwrap();
-        assert_eq!(empty.migrated, 0);
-        assert!(empty.config.routes.is_empty());
-        let inline = parse_toml(
-            "general = { bypass_hosts = [] }\n",
-            MissingBypass::LegacyDefault,
-        )
-        .unwrap();
-        assert_eq!(inline.migrated, 0);
-        let dotted = parse_toml(
-            "general.bypass_hosts = []\n[[routes]]\nhost = \"localhost\"\naction = \"direct\"\n",
-            MissingBypass::LegacyDefault,
-        )
-        .unwrap();
-        assert_eq!(dotted.migrated, 0);
-        assert_eq!(dotted.config.routes.len(), 1);
+        assert_eq!(hosts, ["example.com"]);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
     }
 
     #[test]
-    fn upgrade_from_a_toml_without_the_bypass_key_keeps_the_rules_0_2_x_loaded() {
-        let tmp = TempDir::new("legacy-default");
-        let (dbs, tomls, default_toml) = layout(&tmp);
-        write(&tomls[1], "[general]\nlisten = \"127.0.0.1:18899\"\n");
-        let boot = reopen(&dbs, &tomls, &default_toml);
-        let hosts: Vec<_> = boot.config.routes.iter().map(|r| r.host.clone()).collect();
-        assert_eq!(hosts, ["localhost", "127.*", "::1", "192.168.*"]);
-        assert!(
-            boot.log.iter().any(|l| l.contains("4 条旧版排除名单")),
-            "{:?}",
-            boot.log
-        );
-        assert!(
-            !std::fs::read_to_string(&tomls[1])
-                .unwrap()
-                .contains("routes")
-        );
-
-        // 之后以库为准：删掉这几条规则再启动，不会回来（0.2.x 每次启动都会补回来）。
-        let mut store = boot.store.unwrap();
-        let mut config = store.load().unwrap().config;
-        config.routes.clear();
-        store.replace_all(&config, None).unwrap();
-        drop(store);
-        let again = reopen(&dbs, &tomls, &default_toml);
-        assert!(again.config.routes.is_empty());
+    fn toml_without_routes_does_not_get_the_old_default_list() {
+        let parsed = parse_toml("[general]\nlisten = \"127.0.0.1:18899\"\n").unwrap();
+        assert!(parsed.config.routes.is_empty());
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
     }
 
     #[test]
@@ -1090,7 +938,6 @@ mod tests {
             "[general]\nlisten = \"127.0.0.1:18899\"\n\n[[routes]]\nhost = \"EXAMPLE.com.\"\naction = \"what\"\n",
         );
         let boot = reopen(&dbs, &tomls, &default_toml);
-        // 没写排除名单的旧文件按 0.2.x 的读法补上默认名单，转出来的直连规则排在前面。
         assert!(
             boot.config.routes.iter().any(|r| r.host == "example.com"),
             "{:?}",
@@ -1101,12 +948,7 @@ mod tests {
             "{:?}",
             boot.log
         );
-        assert_eq!(
-            boot.config,
-            read_toml_file(&tomls[1], MissingBypass::LegacyDefault)
-                .unwrap()
-                .config
-        );
+        assert_eq!(boot.config, read_toml_file(&tomls[1]).unwrap().config);
     }
 
     #[test]
@@ -1119,7 +961,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&tomls[1]).unwrap(), broken);
         let mut expected = Config::default();
         sanitize(&mut expected);
-        migrate_legacy_bypass(&mut expected);
         assert_eq!(boot.config, expected);
         let n = all_notices(&boot);
         assert_eq!(n.len(), 1, "{n:?}");
@@ -1142,12 +983,7 @@ mod tests {
         let boot = open_fresh(&dbs[1], Some(tomls[1].clone()), |_, _| false).unwrap();
         assert!(boot.store.is_none());
         assert!(!dbs[1].exists(), "校验不过的库不能留下");
-        assert_eq!(
-            boot.config,
-            read_toml_file(&tomls[1], MissingBypass::LegacyDefault)
-                .unwrap()
-                .config
-        );
+        assert_eq!(boot.config, read_toml_file(&tomls[1]).unwrap().config);
         assert_eq!(std::fs::read_to_string(&tomls[1]).unwrap(), GOOD);
         assert!(
             boot.pending_notices[0].contains("校验不一致"),
@@ -1225,12 +1061,7 @@ mod tests {
         drop(reopen(&dbs, &tomls, &default_toml));
         std::fs::write(&dbs[1], b"this is definitely not a sqlite file").unwrap();
         let boot = reopen(&dbs, &tomls, &default_toml);
-        assert_eq!(
-            boot.config,
-            read_toml_file(&tomls[1], MissingBypass::LegacyDefault)
-                .unwrap()
-                .config
-        );
+        assert_eq!(boot.config, read_toml_file(&tomls[1]).unwrap().config);
         let aside: Vec<_> = std::fs::read_dir(tmp.path().join("config"))
             .unwrap()
             .flatten()
@@ -1300,23 +1131,11 @@ mod tests {
         }
         // 空库导入导出的文件，得到同一份配置。
         let empty = layout(&TempDir::new("export-empty"));
-        let outcome = import_into(
-            &empty.0,
-            &empty.2,
-            &out,
-            read_toml_file(&out, MissingBypass::Empty).unwrap(),
-        )
-        .unwrap();
+        let outcome = import_into(&empty.0, &empty.2, &out, read_toml_file(&out).unwrap()).unwrap();
         assert!(outcome.backup.is_none(), "第一次建库没有东西可备份");
         assert_eq!(outcome.config, original);
         // 已有库再导入：先备份。
-        let again = import_into(
-            &dbs,
-            &default_toml,
-            &out,
-            read_toml_file(&out, MissingBypass::Empty).unwrap(),
-        )
-        .unwrap();
+        let again = import_into(&dbs, &default_toml, &out, read_toml_file(&out).unwrap()).unwrap();
         let backup = again.backup.unwrap();
         assert!(
             backup.exists() && backup.to_string_lossy().contains("config.db.bak"),
@@ -1367,14 +1186,10 @@ mod tests {
 
     #[test]
     fn load_errors_are_described_in_one_line() {
-        let e = read_toml_file(
-            Path::new("/definitely/missing/config.toml"),
-            MissingBypass::Empty,
-        )
-        .unwrap_err();
+        let e = read_toml_file(Path::new("/definitely/missing/config.toml")).unwrap_err();
         assert_eq!(e.kind, LoadErrorKind::Read);
         assert!(describe_load_error(&e).starts_with("读取失败"));
-        let e = parse_toml("listen = [\n", MissingBypass::Empty).unwrap_err();
+        let e = parse_toml("listen = [\n").unwrap_err();
         assert_eq!(e.kind, LoadErrorKind::Parse);
         let d = describe_load_error(&e);
         assert!(d.starts_with("语法错误") && !d.contains('\n'), "{d}");

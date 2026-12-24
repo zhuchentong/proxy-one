@@ -10,7 +10,7 @@ mod platform;
 mod runner;
 mod ui;
 
-/// 桌面模式（本地进程内引擎后端）：Windows 上仅作 `--local-backend` 回退路径。
+/// 桌面模式（本地进程内引擎后端）：非 Linux 平台使用。
 #[cfg(not(target_os = "linux"))]
 pub use runner::run_gui_local;
 /// 桌面 GUI：连接后台 daemon；daemon 不可用时保持窗口可见显示连接错误页。

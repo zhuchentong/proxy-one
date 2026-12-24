@@ -8,7 +8,7 @@
 //! - Upstream：对该 socks5 上游做 UDP ASSOCIATE 级联（每表项一条）。应答经各自 socket
 //!   天然分流，无需按上游回填的地址形态（可能是解析后的 IP）反查表项。
 //!
-//! 选路复用 [`router::plan_route_with_split`]：规则 / 排除名单 / 自动分流 / 优先级链
+//! 选路复用 [`router::plan_route_with_split`]：规则 / 零上游 / 自动分流 / 优先级链
 //! 与 TCP 一致。资源约束：空闲超时回收、控制连接关闭即整体回收、全局表项上限；
 //! 分片报文（FRAG≠0）与 53 端口丢弃。流量经 [`traffic_callbacks`] 实时入账。
 
@@ -86,8 +86,12 @@ fn now_ms() -> u64 {
 
 /// 是否允许把该目标送入 UDP 会话表。本机发现协议（SSDP/WS-Discovery、
 /// LLMNR、mDNS）会周期性发往组播地址，不能为它们建立代理会话；链路本地、
-/// 环回、未指定和广播目标也不应进入代理上游。域名目标（fake-IP 场景）保留，
+/// 未指定和广播目标也不应进入代理上游。域名目标（fake-IP 场景）保留，
 /// 由后续解析/选路处理。
+///
+/// 与 `vendor/tun2proxy/src/lib.rs::is_proxyable_unicast` 保持同一套判定口径
+/// （有意差异：本层保留 loopback 以兼容本机 SOCKS 测试与用法，tun2proxy 层会过滤
+/// loopback）；修改过滤规则时请同步两处及测试向量。
 fn is_forwardable_udp_destination(dst: &Address, source_ip: IpAddr) -> bool {
     let host = dst.host();
     let Ok(ip) = host.parse::<IpAddr>() else {
@@ -861,7 +865,7 @@ mod tests {
 
     // ---------------- 集成：真实 SOCKS5 入口 → udp_relay ----------------
 
-    use crate::config::{Config, UpstreamConfig, UpstreamKind};
+    use crate::config::{Config, RouteAction, RouteRule, UpstreamConfig, UpstreamKind};
     use crate::engine::state::StateStore;
     use socks5_impl::client::SocksDatagram;
     use tokio::io::BufStream;
@@ -873,7 +877,14 @@ mod tests {
             upstreams,
             ..Config::default()
         };
-        cfg.general.bypass_hosts = bypass.iter().map(|s| s.to_string()).collect();
+        cfg.routes = bypass
+            .iter()
+            .map(|host| RouteRule {
+                host: (*host).into(),
+                action: RouteAction::Direct,
+                ..RouteRule::default()
+            })
+            .collect();
         cfg.health.timeout_secs = 2;
         cfg.tun.udp_timeout = 5;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -963,7 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn cascades_through_socks5_upstream_engine() {
-        // 上游引擎 B：全直连；引擎 A：唯一上游 = B（socks5），目标不在排除名单 → 走链
+        // 上游引擎 B：全直连；引擎 A：唯一上游 = B（socks5），目标不在直连规则 → 走链
         let b = spawn_engine(&["127.*"], vec![]).await;
         let a = spawn_engine(
             &[],

@@ -121,7 +121,7 @@ pub struct Candidate {
     pub throughput_bps: Option<u64>,
     pub ok: bool,
     pub checked_at: Option<u64>,
-    /// 疑似坏 IP 计数（短连接降级用，保留字段供后续版本使用）。
+    /// 疑似坏 IP 计数（短连接降级用；达到阈值后候选暂不参与选取）。
     pub suspect: u8,
 }
 
@@ -2354,7 +2354,8 @@ bad line
 
     #[test]
     fn generic_target_fallback_without_rules() {
-        let cfg = crate::config::Config::default();
+        let mut cfg = crate::config::Config::default();
+        cfg.routes.clear();
         let pool = PoolRuntime::new(&cfg, Arc::new(StateStore::new(&cfg)));
         assert!(cfg.routes.is_empty());
         let targets = pool.probe_targets();
@@ -2400,12 +2401,14 @@ bad line
 
     #[tokio::test]
     async fn has_work_follows_pool_enabled_only() {
-        let cfg = crate::config::Config::default();
+        let mut cfg = crate::config::Config::default();
+        cfg.routes.clear();
         assert!(cfg.routes.is_empty());
         let pool = PoolRuntime::new(&cfg, Arc::new(StateStore::new(&cfg)));
         assert!(pool.has_work(), "无规则但池启用时也应维护通用池");
 
         let mut off = crate::config::Config::default();
+        off.routes.clear();
         off.cf_pool.enabled = false;
         let pool_off = PoolRuntime::new(&off, Arc::new(StateStore::new(&off)));
         assert!(!pool_off.has_work());

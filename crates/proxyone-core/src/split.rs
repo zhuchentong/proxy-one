@@ -1,6 +1,6 @@
 //! 自动分流：gfwlist + GeoData（GeoSite + GeoIP）规则集、加载与更新。
 //!
-//! 规则优先级由路由层统一决定：手动规则 → 排除名单/零上游 → gfwlist →
+//! 规则优先级由路由层统一决定：手动规则 → 零上游 → gfwlist →
 //! GeoData → 上游优先级链。本模块只负责数据解析、快照替换与缓存。
 
 use std::collections::{HashMap, HashSet};
@@ -30,43 +30,31 @@ const CACHE_CAP: usize = 4096;
 /// 选路来源；协议里用小写字符串表示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleSource {
-    Manual,
-    Bypass,
-    NoUpstream,
     Gfwlist,
     GfwlistWhitelist,
     GeoSite,
     GeoIp,
     GeoData,
-    Default,
 }
 
 impl RuleSource {
     pub fn key(self) -> &'static str {
         match self {
-            RuleSource::Manual => "manual",
-            RuleSource::Bypass => "bypass",
-            RuleSource::NoUpstream => "no_upstream",
             RuleSource::Gfwlist => "gfwlist",
             RuleSource::GfwlistWhitelist => "gfwlist_whitelist",
             RuleSource::GeoSite => "geosite",
             RuleSource::GeoIp => "geoip",
             RuleSource::GeoData => "geodata",
-            RuleSource::Default => "default",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            RuleSource::Manual => "手动规则",
-            RuleSource::Bypass => "排除名单",
-            RuleSource::NoUpstream => "无上游",
             RuleSource::Gfwlist => "gfwlist",
             RuleSource::GfwlistWhitelist => "gfwlist 例外",
             RuleSource::GeoSite => "GeoSite CN",
             RuleSource::GeoIp => "GeoIP CN",
             RuleSource::GeoData => "GeoData",
-            RuleSource::Default => "默认线路",
         }
     }
 }
@@ -1179,7 +1167,6 @@ mod tests {
         matcher.replace(load_rules_from_dir(&dir, true));
 
         let mut cfg = Config::default();
-        cfg.general.bypass_hosts.clear();
         cfg.split_routing.enabled = true;
         let manual = RouteRule {
             host: "blocked.com".into(),
@@ -1238,13 +1225,6 @@ mod tests {
                 ..
             }
         ));
-
-        cfg.general.bypass_hosts = vec!["bypass.test".into()];
-        assert_eq!(
-            plan("bypass.test", &cfg, &routes),
-            RoutePlan::DirectWithoutRule
-        );
-        cfg.general.bypass_hosts.clear();
 
         cfg.split_routing.enabled = false;
         assert_eq!(plan("blocked.com", &cfg, &[]), RoutePlan::Chain);

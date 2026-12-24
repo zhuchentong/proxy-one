@@ -7,7 +7,7 @@
 //! `--export-config` / `--import-config` 的编排来自 `proxyone-client`。
 //!
 //! Windows：GUI 不再内嵌引擎，启动时确保每用户后台 daemon 在运行后走远程后端；
-//! `--headless` 是 `--daemon` 的别名；`--local-backend` 保留为紧急回退路径。
+//! `--headless` 是 `--daemon` 的别名。
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +19,6 @@ fn main() -> proxyone_gui::eframe::Result<()> {
     if args.iter().any(|a| a == "--check-tun-cap") {
         std::process::exit(check_tun_cap());
     }
-    proxyone_core::config::migrate_legacy_data_dir();
 
     // 配置库的导出 / 导入：处理完就退出，不拿单实例锁、不起引擎和界面。
     match parse_config_command(&args[1..]) {
@@ -89,17 +88,6 @@ fn main() -> proxyone_gui::eframe::Result<()> {
     {
         let daemon_mode = args.iter().any(|a| a == "--daemon") || headless;
         if daemon_mode {
-            // 迁移保护：旧版（v0.3-）GUI 持有机器级锁 `Global\proxyone` 且内嵌引擎；
-            // 它仍在运行时拒绝启动，避免新旧两个引擎抢监听端口。
-            let _legacy = match acquire_legacy_instance(updated) {
-                Some(guard) => guard,
-                None => {
-                    eprintln!(
-                        "[ERROR] 旧版本 proxyone 仍在运行（持有旧单实例锁），请先退出它再启动后台服务"
-                    );
-                    std::process::exit(1);
-                }
-            };
             let _instance = match acquire_instance(updated) {
                 Some(guard) => guard,
                 None => {
@@ -110,20 +98,6 @@ fn main() -> proxyone_gui::eframe::Result<()> {
             let boot = open_config_store();
             let code = proxyone_daemon::run(boot, false);
             std::process::exit(code);
-        }
-
-        // 紧急回退：进程内引擎 + 界面（与 v0.3 行为一致，使用旧机器级锁）。
-        if args.iter().any(|a| a == "--local-backend") {
-            let _instance = match acquire_legacy_instance(updated) {
-                Some(guard) => guard,
-                None => {
-                    eprintln!("[ERROR] proxyone 已在运行（单实例锁被占用），本次启动退出");
-                    return Ok(());
-                }
-            };
-            let boot = open_config_store();
-            let dark = boot.config.general.theme != "light";
-            return proxyone_gui::run_gui_local(boot, dark, minimized);
         }
 
         // 桌面 GUI：独立单实例锁 + 激活通道；不打开配置库、不启动引擎。
@@ -196,11 +170,6 @@ fn ensure_daemon_running(updated: bool) -> Result<(), String> {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
-    }
-    if proxyone_core::platform::instance::acquire_legacy_global("proxyone").is_none() {
-        return Err(
-            "旧版本 proxyone 仍在运行（持有旧单实例锁），后台服务未启动；请先退出旧版本".into(),
-        );
     }
     Err("后台服务在 5 秒内未就绪，界面将以离线模式打开；可稍后点击「启动后台服务」重试".into())
 }
@@ -334,23 +303,6 @@ fn print_import_report(from: &Path, report: &proxyone_client::ImportReport) {
 /// 获取单实例锁；`patient` 为 true 时旧进程尚未退出就轮询等待（更新交接）。
 fn acquire_instance(patient: bool) -> Option<proxyone_core::platform::instance::InstanceGuard> {
     acquire_named("proxyone", patient)
-}
-
-/// 获取旧版（v0.3-）机器级单实例锁 `Global\proxyone`（仅 Windows）。
-#[cfg(windows)]
-fn acquire_legacy_instance(
-    patient: bool,
-) -> Option<proxyone_core::platform::instance::InstanceGuard> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-    loop {
-        match proxyone_core::platform::instance::acquire_legacy_global("proxyone") {
-            Some(guard) => return Some(guard),
-            None if patient && std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            None => return None,
-        }
-    }
 }
 
 fn acquire_named(

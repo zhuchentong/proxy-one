@@ -36,15 +36,6 @@ pub struct General {
     /// 用户意图：引擎运行时把 Windows 系统代理指向监听地址（跨重启保持）
     #[serde(default)]
     pub sysproxy: bool,
-    /// 排除名单：命中的目标直连、不经上游。匹配语义见
-    /// `engine::router::is_bypassed`（域名后缀 / `*.子域` / `前缀*` / IP 字面量）。
-    ///
-    /// 没写这个键就是空名单。空名单序列化时整个省略，所以缺省值必须是空的：否则后台发给
-    /// 桌面端/命令行的配置原样送回来时会凭空多出旧版默认名单，入库后还会在下次启动时被
-    /// 迁移成置顶直连规则。旧版默认名单只出现在全新安装的默认配置里（[`General::default`]）；
-    /// 0.2.x 的 `config.toml` 升级迁移时没写这个键也按那份名单补（`proxyone_core::store::parse_toml`）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bypass_hosts: Vec<String>,
     /// 是否已经提示过「关闭窗口后驻留托盘」；勾选「不再提示」后置为 true。
     #[serde(default, skip_serializing_if = "is_false")]
     pub close_hint_shown: bool,
@@ -69,19 +60,11 @@ impl Default for General {
             theme: d_theme(),
             forward_log: d_forward_log(),
             sysproxy: false,
-            bypass_hosts: d_bypass(),
             close_hint_shown: false,
             max_connections: d_max_connections(),
             handshake_timeout_secs: d_handshake_timeout_secs(),
         }
     }
-}
-
-fn d_bypass() -> Vec<String> {
-    ["localhost", "127.*", "::1", "192.168.*"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
 }
 
 fn is_false(v: &bool) -> bool {
@@ -353,9 +336,6 @@ pub struct RouteRule {
     pub upstream: String,
     #[serde(default = "d_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
-    /// 已废弃：旧配置的 `use_pool` 仅用于加载告警，不再序列化。
-    #[serde(default, rename = "use_pool", skip_serializing)]
-    pub legacy_use_pool: Option<bool>,
 }
 
 impl Default for RouteRule {
@@ -369,7 +349,6 @@ impl Default for RouteRule {
             test_path: d_test_path(),
             upstream: String::new(),
             enabled: true,
-            legacy_use_pool: None,
         }
     }
 }
@@ -659,7 +638,7 @@ pub struct Config {
     pub update: UpdateCfg,
     #[serde(default = "default_upstreams")]
     pub upstreams: Vec<UpstreamConfig>,
-    /// 转发规则表：first-match，优先于 `general.bypass_hosts` 与上游链。
+    /// 转发规则表：first-match，优先于上游链。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteRule>,
     /// CF 优选池参数；全默认时整个段不落盘。
@@ -680,12 +659,23 @@ impl Default for Config {
             health: Health::default(),
             update: UpdateCfg::default(),
             upstreams: default_upstreams(),
-            routes: Vec::new(),
+            routes: default_routes(),
             cf_pool: CfPool::default(),
             tun: TunConfig::default(),
             split_routing: SplitRouting::default(),
         }
     }
+}
+
+fn default_routes() -> Vec<RouteRule> {
+    ["localhost", "127.*", "::1", "192.168.*"]
+        .into_iter()
+        .map(|host| RouteRule {
+            host: host.into(),
+            action: RouteAction::Direct,
+            ..RouteRule::default()
+        })
+        .collect()
 }
 
 fn default_upstreams() -> Vec<UpstreamConfig> {
@@ -914,36 +904,11 @@ mod tests {
     }
 
     #[test]
-    fn bypass_hosts_absent_means_empty_so_sending_a_config_back_is_lossless() {
-        let parsed: Config = toml::from_str("[general]\nlisten = \"127.0.0.1:1\"\n").unwrap();
-        assert!(parsed.general.bypass_hosts.is_empty());
-
-        // 后台发出去的配置里空名单被省略；原样送回来（TOML 或 IPC 的 JSON）不能多出东西
-        let mut sent = General::default();
-        sent.bypass_hosts.clear();
-        let toml_text = toml::to_string(&sent).unwrap();
-        assert!(!toml_text.contains("bypass_hosts"));
-        let back: General = toml::from_str(&toml_text).unwrap();
-        assert_eq!(back, sent);
-        let json_text = serde_json::to_string(&sent).unwrap();
-        assert!(!json_text.contains("bypass_hosts"));
-        let back: General = serde_json::from_str(&json_text).unwrap();
-        assert_eq!(back, sent);
-    }
-
-    #[test]
-    fn fresh_default_config_still_carries_the_legacy_bypass_list() {
-        // 全新安装：旧版默认名单照旧出现在默认配置里，随后被迁移成置顶直连规则
-        assert_eq!(
-            General::default().bypass_hosts,
-            ["localhost", "127.*", "::1", "192.168.*"]
-        );
-    }
-
-    #[test]
-    fn bypass_hosts_preserved_when_present() {
-        let parsed: Config = toml::from_str("[general]\nbypass_hosts = [\"a.com\"]\n").unwrap();
-        assert_eq!(parsed.general.bypass_hosts, ["a.com"]);
+    fn fresh_default_config_carries_direct_rules_for_local_targets() {
+        let routes = Config::default().routes;
+        let hosts: Vec<&str> = routes.iter().map(|r| r.host.as_str()).collect();
+        assert_eq!(hosts, ["localhost", "127.*", "::1", "192.168.*"]);
+        assert!(routes.iter().all(|r| r.action == RouteAction::Direct));
     }
 
     #[test]
@@ -980,7 +945,6 @@ mod tests {
             test_path: "/models".into(),
             upstream: String::new(),
             enabled: true,
-            legacy_use_pool: None,
         });
         cfg.cf_pool.scan_sample = 1500;
         let text = toml::to_string_pretty(&cfg).unwrap();
@@ -1015,13 +979,12 @@ mod tests {
     #[test]
     fn default_rule_serializes_to_host_and_action_only() {
         let mut cfg = Config::default();
-        cfg.general.bypass_hosts.clear();
+        cfg.routes.clear();
         cfg.routes.push(rule("a.com", RouteAction::Direct));
         let text = toml::to_string_pretty(&cfg).unwrap();
         assert!(!text.contains("use_pool"));
         assert!(!text.contains("strategy"));
         assert!(!text.contains("test_path"));
-        assert!(!text.contains("bypass_hosts"));
         assert!(!text.contains("[cf_pool]"));
         let block = text.split("[[routes]]").nth(1).unwrap();
         assert!(block.contains("host = \"a.com\""));

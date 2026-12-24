@@ -65,7 +65,7 @@ impl App {
             ui.add_space(SPACE_MD);
             ui.label(
                 egui::RichText::new(
-                    "判定顺序：转发规则 → 排除名单 → 自动分流（启用时）→ 上游优先级链；修改后需通过底部保存按钮应用。",
+                    "判定顺序：转发规则 → 自动分流（启用时）→ 上游优先级链；修改后需通过底部保存按钮应用。",
                 )
                 .size(SZ_CAPTION)
                 .color(p.text_muted),
@@ -85,7 +85,7 @@ impl App {
                 ui,
                 self.dark,
                 "分流配置",
-                Some("手动规则与排除名单优先；数据缺失时跳过对应层"),
+                Some("手动规则优先；数据缺失时跳过对应层"),
                 |ui| {
                     badge(ui, badge_label, badge_tone, self.dark);
                     if pending {
@@ -113,7 +113,7 @@ impl App {
                     ui,
                     self.dark,
                     "启用自动分流",
-                    "国内直连、非国内代理；手动规则与排除名单优先",
+                    "国内直连、非国内代理；手动规则优先",
                     &mut enabled,
                 ) {
                     self.cfg.split_routing.enabled = enabled;

@@ -161,7 +161,11 @@ fn e2e() -> Result<(), Box<dyn std::error::Error>> {
     // 由测试环境通过 veth 对端主机提供回声；旁路 UDP socket 未打 SO_MARK 会被 TUN 抓回形成环路。
     let direct_target = std::env::var("PROXYONE_E2E_DIRECT_TARGET").ok();
     if direct_target.is_some() {
-        cfg.general.bypass_hosts = vec!["1.2.3.4".into()];
+        cfg.routes.push(proxyone_core::config::RouteRule {
+            host: "1.2.3.4".into(),
+            action: proxyone_core::config::RouteAction::Direct,
+            ..Default::default()
+        });
     }
     cfg.tun.enabled = true;
     cfg.tun.udp_enabled = true;

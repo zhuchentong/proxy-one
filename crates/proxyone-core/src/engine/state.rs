@@ -168,8 +168,8 @@ impl StateStore {
         }
     }
 
-    /// 连接结束时累计上下行字节数（测试/批量接口；数据面使用单方向方法）。
-    #[allow(dead_code)]
+    /// 连接结束时累计上下行字节数（仅测试接口；数据面使用单方向方法）。
+    #[cfg(test)]
     pub fn record_traffic(&self, idx: usize, up: u64, down: u64) {
         if let Some(s) = self.stats.get(idx) {
             s.bytes_up.fetch_add(up, Ordering::Relaxed);
@@ -483,8 +483,8 @@ impl EngineCtx {
         Self::with_rules(cfg, state, health_tx, rules)
     }
 
-    /// 按给定的规则表构造（引擎启动路径）：池运行时与引擎共用同一张规则表。
-    #[allow(dead_code)]
+    /// 测试用构造入口：按给定规则表构造（生产引擎启动走 [`Self::with_rules_and_split`]）。
+    #[cfg(test)]
     pub fn with_rules(
         cfg: Arc<Config>,
         state: Arc<StateStore>,

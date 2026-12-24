@@ -1,6 +1,6 @@
 //! 转发规则页：三态规则（代理 / 直连 / CF 优选）编辑。
 //!
-//! 规则按配置顺序 first-match，优先于「旧版排除名单」与上游链；
+//! 规则按配置顺序 first-match，优先于上游链；
 //! CF 优选池的管理入口收敛到独立的 CF 优选页，本页只保留只读摘要。
 //! 保存统一走页脚 [`super::cards::App::footer`] → `save_and_apply` 重启引擎。
 
@@ -137,7 +137,6 @@ fn parse_lookup_port(text: &str) -> Result<u16, String> {
 fn source_label(source: Option<&str>) -> &'static str {
     match source {
         Some("manual") => "手动规则",
-        Some("bypass") => "排除名单",
         Some("no_upstream") => "无上游",
         Some("gfwlist") => "gfwlist",
         Some("gfwlist_whitelist") => "gfwlist 例外",
@@ -198,7 +197,7 @@ impl App {
                     self.dark,
                     "暂无转发规则",
                     Some(
-                        "添加规则后按从上到下 first-match 匹配；未命中时依次走排除名单 → 自动分流（启用时：gfwlist / GeoData）→ 上游链。",
+                        "添加规则后按从上到下 first-match 匹配；未命中时走自动分流（启用时：gfwlist / GeoData）→ 上游链。",
                     ),
                     |ui| {
                         if styled_button_sm(ui, "添加第一条规则", ButtonVariant::Primary, self.dark)
@@ -376,7 +375,6 @@ impl App {
         }
         let lookup_dirty = self.cfg.routes != self.persisted_cfg.routes
             || self.cfg.upstreams != self.persisted_cfg.upstreams
-            || self.cfg.general.bypass_hosts != self.persisted_cfg.general.bypass_hosts
             || self.cfg.split_routing != self.persisted_cfg.split_routing;
         if lookup_dirty {
             ui.label(
@@ -397,7 +395,7 @@ impl App {
             && !split.enabled
             && matches!(
                 wire.source.as_deref(),
-                Some("default") | Some("bypass") | Some("no_upstream") | None
+                Some("default") | Some("no_upstream") | None
             )
         {
             ui.label(
@@ -776,7 +774,6 @@ impl RuleEdit {
                 test_path: self.test_path.clone(),
                 upstream: self.upstream.clone(),
                 enabled: self.enabled,
-                legacy_use_pool: None,
             },
         )
     }
@@ -1129,7 +1126,6 @@ mod tests {
     #[test]
     fn lookup_source_labels_cover_backend_keys() {
         assert_eq!(source_label(Some("manual")), "手动规则");
-        assert_eq!(source_label(Some("bypass")), "排除名单");
         assert_eq!(source_label(Some("no_upstream")), "无上游");
         assert_eq!(source_label(Some("gfwlist")), "gfwlist");
         assert_eq!(source_label(Some("gfwlist_whitelist")), "gfwlist 例外");

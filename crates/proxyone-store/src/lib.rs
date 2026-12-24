@@ -331,10 +331,9 @@ impl Store {
         rule: &RouteRule,
         base: u64,
     ) -> Result<Updated, StoreError> {
-        let rule = normalized(rule);
         self.edit_rules(base, move |rules| {
             let at = position.unwrap_or(0).min(rules.len());
-            rules.insert(at, rule);
+            rules.insert(at, rule.clone());
             Ok(())
         })
     }
@@ -345,7 +344,7 @@ impl Store {
         rule: &RouteRule,
         base: u64,
     ) -> Result<Updated, StoreError> {
-        let rule = normalized(rule);
+        let rule = rule.clone();
         self.edit_rules(base, move |rules| {
             check_index(rules, index)?;
             rules[index] = rule;
@@ -650,7 +649,7 @@ fn write_rules(tx: &Transaction<'_>, rules: &[RouteRule]) -> Result<(), StoreErr
     let values = rules
         .iter()
         .map(|rule| {
-            serde_json::to_string(&normalized(rule))
+            serde_json::to_string(rule)
                 .map_err(|e| StoreError::BadData(format!("规则无法编码：{e}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -708,19 +707,8 @@ fn read_pairs(tx: &Transaction<'_>, sql_text: &str) -> Result<Vec<(String, Strin
 
 fn section_json(config: &Config, section: &str) -> Result<String, StoreError> {
     let bad = |e: serde_json::Error| StoreError::BadData(format!("{section} 段无法编码：{e}"));
-    // 库里始终显式写出 `bypass_hosts`（空名单也写），读回时不依赖缺省值，保证「存什么读什么」。
-    let general = || -> Result<String, StoreError> {
-        let mut value = serde_json::to_value(&config.general).map_err(bad)?;
-        if let serde_json::Value::Object(map) = &mut value {
-            map.insert(
-                "bypass_hosts".into(),
-                serde_json::json!(config.general.bypass_hosts),
-            );
-        }
-        serde_json::to_string(&value).map_err(bad)
-    };
     let value = match section {
-        "general" => return general(),
+        "general" => serde_json::to_string(&config.general),
         "health" => serde_json::to_string(&config.health),
         "update" => serde_json::to_string(&config.update),
         "cf_pool" => serde_json::to_string(&config.cf_pool),
@@ -746,13 +734,6 @@ fn apply_section(config: &mut Config, section: &str, value: &str) -> Result<(), 
         _ => {}
     }
     Ok(())
-}
-
-/// 去掉只用于加载告警的旧字段，保证「写进去再读出来」与原值相等。
-fn normalized(rule: &RouteRule) -> RouteRule {
-    let mut rule = rule.clone();
-    rule.legacy_use_pool = None;
-    rule
 }
 
 fn check_index(rules: &[RouteRule], index: usize) -> Result<(), StoreError> {
@@ -1225,37 +1206,29 @@ mod tests {
     }
 
     #[test]
-    fn legacy_load_only_field_does_not_break_equality() {
-        let dir = temp_dir("legacy");
-        let mut config = Config::default();
-        let mut old = rule("old.example");
-        old.legacy_use_pool = Some(false);
-        config.routes = vec![old];
-        let mut store = open(&dir);
-        store.replace_all(&config, None).unwrap();
+    fn old_general_json_with_removed_keys_still_loads() {
+        let dir = temp_dir("legacy-general");
+        let path = dir.join("config.db");
+        {
+            let mut store = open(&dir);
+            let config = Config {
+                routes: vec![rule("localhost")],
+                ..Config::default()
+            };
+            store.replace_all(&config, None).unwrap();
+            // 模拟 0.5.5 及更早版本写下的 general 段（含已删除的 bypass_hosts）。
+            store
+                .conn
+                .execute(
+                    "UPDATE settings SET value = ?1 WHERE section = 'general'",
+                    [r#"{"listen":"127.0.0.1:8888","bypass_hosts":["old.example"]}"#],
+                )
+                .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
         let loaded = store.load().unwrap().config;
-        assert_eq!(loaded.routes[0].legacy_use_pool, None);
-        assert_eq!(loaded.routes[0].host, "old.example");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn empty_legacy_bypass_list_stays_empty() {
-        // 这个字段为空时 serde 会省略键、读回时又填默认值；库里必须原样保持为空。
-        let dir = temp_dir("bypass");
-        let mut config = Config::default();
-        config.general.bypass_hosts.clear();
-        config.routes = vec![rule("localhost")];
-        let mut store = open(&dir);
-        store.replace_all(&config, None).unwrap();
-        assert_eq!(store.load().unwrap().config, config);
-        // 只改别的设置段，也不能把排除名单改回去。
-        store
-            .update_settings(None, |c| c.general.sysproxy = true)
-            .unwrap();
-        let mut expected = config.clone();
-        expected.general.sysproxy = true;
-        assert_eq!(store.load().unwrap().config, expected);
+        assert_eq!(loaded.general.listen, "127.0.0.1:8888");
+        assert_eq!(loaded.routes, vec![rule("localhost")]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

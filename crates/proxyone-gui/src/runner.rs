@@ -6,8 +6,7 @@
 #[cfg(not(target_os = "linux"))]
 use proxyone_core::store::Boot;
 
-/// 桌面模式（本地进程内引擎后端）：加载中文字体与主题后进入 GUI。
-/// Windows 上仅作 `--local-backend` 紧急回退路径；默认走 [`run_gui_remote`]。
+/// 桌面模式（本地进程内引擎后端）：加载中文字体与主题后进入 GUI（非 Linux 平台）。
 #[cfg(not(target_os = "linux"))]
 pub fn run_gui_local(boot: Boot, dark: bool, minimized: bool) -> eframe::Result<()> {
     let win = crate::ui::window_state::load();

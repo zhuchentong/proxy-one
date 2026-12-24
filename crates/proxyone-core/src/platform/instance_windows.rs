@@ -3,10 +3,7 @@
 //! 互斥量句柄随进程存活，崩溃由内核自动回收，无陈旧锁问题。
 //!
 //! - [`acquire`]：`Global\<name>-<用户SID>`，按用户隔离（与命名管道的命名规则
-//!   一致：每用户一个 daemon / GUI）；
-//! - [`acquire_legacy_global`]：`Global\<name>`，即 v0.3 及之前版本使用的机器级
-//!   锁。新版 daemon 启动时同时获取它：既避免与仍在运行的旧版本形成双引擎，
-//!   也阻止旧版本在本版本运行期间启动。
+//!   一致：每用户一个 daemon / GUI）。
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -43,9 +40,4 @@ pub fn acquire(name: &str) -> Option<InstanceGuard> {
         "Global\\{name}-{}",
         proxyone_types::paths::user_sid()
     ))
-}
-
-/// 尝试获取旧版（v0.3 及之前）机器级单实例锁 `Global\<name>`。
-pub fn acquire_legacy_global(name: &str) -> Option<InstanceGuard> {
-    create_mutex(&format!("Global\\{name}"))
 }

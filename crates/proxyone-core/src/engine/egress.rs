@@ -320,7 +320,7 @@ fn parse_a_reply(buf: &[u8]) -> DnsAnswer {
     }
 }
 
-/// 兼容旧测试/调用：只取 A 记录地址。
+/// 只取 A 记录地址（测试辅助）。
 #[cfg(test)]
 fn parse_a_answers(buf: &[u8]) -> Vec<Ipv4Addr> {
     parse_a_reply(buf).addrs

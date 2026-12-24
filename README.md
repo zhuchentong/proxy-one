@@ -47,8 +47,7 @@
 - **透明故障切换**：上游失效时，在向客户端转发任何字节之前就地切换；恢复后新连接自动切回。
 - **健康检查**：周期主动探测 + 连续失败/成功滞后阈值，防止状态抖动。
 - **上游认证**：SOCKS5 RFC 1929 与 HTTP Basic，按配置按需透传。
-- **兼容旧排除名单**：旧配置中的 `general.bypass_hosts` 仍会被读取并自动迁移为置顶直连规则；新配置统一使用「转发规则」。
-- **转发规则**：按 host（可选端口）三态转发——代理 / 直连 / CF 优选，first-match 且优先于旧排除名单；规则页可视化编辑。
+- **转发规则**：按 host（可选端口）三态转发——代理 / 直连 / CF 优选，first-match；规则页可视化编辑。
 - **自动分流（可选）**：开启后按「手动规则 → gfwlist（含 `@@` 例外）→ GeoData（GeoSite CN / GeoIP CN 直连，其余代理）→ 上游优先级链」判定；默认关闭，自动下载并定期更新 gfwlist 与 Clash/Mihomo 兼容 GeoData，数据缺失时跳过对应层并降级到原逻辑；桌面端提供独立「自动分流」页管理开关、更新间隔、数据源与加载状态。
 - **CF 优选**：自动发现并验证 Cloudflare 边缘 IP，按延迟或吞吐排序、Top-K 轮换，失败自动回退上游链；无规则时以通用池（内置 `cloudflare.com`）持续维护；独立「CF 优选」页负责池启停、默认策略、刷新进度与候选明细。
 - **零上游直连**：未配置任何上游时，请求自动转为直连，网关仍可作为转发规则入口使用。
@@ -135,7 +134,6 @@ cargo build --release
 | （无参数） | 打开 GUI，启动即自动开始代理 |
 | `--daemon` | 后台常驻守护进程：持有代理引擎、配置、日志、系统代理、TUN 与自动更新；Linux 推荐由 `proxyone.service` 托管，Windows 由 GUI 自动拉起（每用户一个实例，无窗口） |
 | `--headless` | 兼容别名，等同 `--daemon` |
-| `--local-backend` | 仅 Windows：紧急回退路径，GUI 内嵌引擎（v0.3 行为），不使用后台服务 |
 | `--minimized` | 启动后最小化到托盘（开机启动项使用；无托盘宿主时保持窗口可见并记录日志） |
 | `--updated` | 内部参数：自动更新替换完成后延迟启动，等待旧进程释放监听端口 |
 | `--check-tun-cap` | 检查当前二进制/文件是否具备 TUN 权限（`cap_net_admin`）：可用退出码 0，否则 1 并打印授权命令；运行中守护进程是否生效以 GUI 内状态为准 |
@@ -154,9 +152,9 @@ cargo build --release
 - **Windows**：同样的拆分，差异在承载方式与传输层——
   - 后台进程 `proxyone.exe --daemon` 作为**每用户**后台进程运行（无窗口、无需管理员），由桌面 GUI 启动时自动拉起并等待就绪（也可由安装脚本/计划任务拉起）；不需要 Windows 服务（系统代理、开机启动、配置库都是用户级 HKCU / `%LOCALAPPDATA%`，LocalSystem 服务不适用）；
   - 控制通道为命名管道 `\\.\pipe\proxyone-<用户 SID>`，DACL 仅授予当前用户，拒绝远程客户端；overlapped I/O 支持读写并发与写超时；
-  - 单实例锁按用户隔离（`Global\proxyone-<SID>`），启动时同时占用旧版的机器级锁 `Global\proxyone`，避免与仍在运行的 v0.3 形成双引擎；
+  - 单实例锁按用户隔离（`Global\proxyone-<SID>`）；
   - GUI 激活通道 `\\.\pipe\proxyone-gui-<SID>`，再次启动只唤起已有窗口；托盘「退出」仅关闭 GUI；
-  - daemon 更新：替换 exe 后以 `--updated --daemon` 自行重启（不走 systemd）；`--headless` 等同 `--daemon`；`--local-backend` 可临时回退到进程内引擎模式。
+  - daemon 更新：替换 exe 后以 `--updated --daemon` 自行重启（不走 systemd）；`--headless` 等同 `--daemon`。
 
 ### 验证
 
@@ -190,7 +188,6 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 - **单条测试**：「测」按钮按该规则的实际出站路径建连（不进入转发、不记流量）：`direct` 直连探测；`proxy` 测指定上游（未指定时取链上第一个非 DOWN）；`cf` 用池/手写候选优选 IP 拨号。通配主机剥掉前导 `*.` 后取具体域名测试；引擎运行中才可用。
 - **三态字段**：`proxy` 可指定上游（不可用时按优先级链回退）；`direct` 系统 DNS 直连；`cf` 可选延迟/吞吐策略、手写候选与探活路径。
 - **CF 优选摘要**：顶部只读展示池启停、host/存活数量与「管理 →」入口；启停、默认策略和候选明细统一在独立「CF 优选」页管理。
-- **旧版排除名单**：不再提供界面编辑；加载时自动迁移为置顶直连规则并写回配置。
 - 修改点「保存并应用」后写盘并重启引擎生效。
 
 ### CF 优选页
@@ -332,7 +329,7 @@ drain_secs = 10
 默认关闭，升级不会改变现有路由。可在桌面端「自动分流」标签页或 Chrome 插件「设置」标签开启，也可通过配置 `[split_routing]`（`enabled = true`）开启。开启后按 first-match 顺序判定：
 
 1. **手动规则** `routes`（最高优先级，可覆盖自动规则）；
-2. 旧版 `bypass_hosts` 与零上游回退直连（保留原有迁移与行为）；
+2. 零上游回退直连（未命中规则且未配置任何上游时）；
 3. **gfwlist**：域名命中代理条目时走代理；`@@` 例外条目命中时直连，且在 gfwlist 层内优先于代理条目；不支持的正则/路径等条目会被忽略并计数记录日志；
 4. **GeoData**：域名命中 GeoSite CN / `geolocation-cn` 时直连；IP 字面量命中 `Country.mmdb` 中的 CN 时直连；其余（非国内或无法判断）走代理；
 5. 默认回退上游优先级链（全局代理）；无上游时仍按原逻辑直连。
@@ -379,8 +376,7 @@ drain_secs = 10
 listen = "127.0.0.1:8888"
 max_connections = 4096       # 从 accept 起计数的在途 TCP 连接上限；0 表示不限制（非 0 时 16–65536）
 handshake_timeout_secs = 10  # 首字节嗅探与 SOCKS5 认证/请求读取超时（秒，1–60）
-# 新装的配置在规则表顶部带有 4 条默认直连规则（localhost / 127.* / ::1 / 192.168.*）；
-# 旧版的 general.bypass_hosts 在导入时自动转换成同样的规则。
+# 新装的配置在规则表顶部带有 4 条默认直连规则（localhost / 127.* / ::1 / 192.168.*）。
 # 规则匹配方式：example.com 含子域；*.a.com 仅子域；192.168.* 前缀通配；IP 精确匹配。
 
 [health]
@@ -407,7 +403,7 @@ addr = "127.0.0.1:7890"
 type = "auto"
 priority = 2
 
-# 转发规则：自上而下 first-match，命中即停；优先于 general.bypass_hosts。
+# 转发规则：自上而下 first-match，命中即停。
 # 默认值不落盘，通常只需 host + action 两行。
 [[routes]]
 host = "opencode.ai"       # 精确 / *.子域 / 前缀 * / IP 字面量
@@ -455,8 +451,7 @@ strategy = "latency"       # 全局默认排序：latency | throughput
 # rotate_candidates = 3 / budget_mb_per_refresh = 15
 ```
 
-> 旧版的 `general.bypass_hosts` 在导入或迁移时自动转换成置顶的 `direct` 规则；
-> 规则中的 `use_pool` 已废弃（手写候选自动优先、池始终兜底），旧值仅触发一次告警后忽略。
+> 旧版的 `general.bypass_hosts` 与规则中的 `use_pool` 不再读取或迁移；升级前请手动将需要的直连项写成 `[[routes]]`（`action = "direct"`）。
 
 ### 配置存放位置
 
@@ -464,12 +459,10 @@ strategy = "latency"       # 全局默认排序：latency | throughput
 - **查找顺序**：exe 同目录（便携模式）→ 用户配置目录 → 数据目录 → 工作目录；都不存在时在用户配置目录（Windows 为数据目录）新建。
 - exe 同目录存在 `config.db` 时始终优先使用，便于便携携带；exe 位于只读目录时依然可用。
 - **从旧版升级**：首次启动时若没有 `config.db` 而找到了旧版 `config.toml`，就在它所在目录建库并导入其中的内容。原 `config.toml` 保留不动、之后不再读取（权限收紧为仅本人可读写），界面会提示导入来源。旧文件有语法错误时按默认配置运行，并提示用导入命令修复。
-- **升级时的旧排除名单**：迁移按旧版的读法——旧 `config.toml` 没写 `general.bypass_hosts` 时，旧版默认的直连名单（`localhost`、`127.*`、`::1`、`192.168.*`）照旧转成置顶 `direct` 规则一起搬进配置库，升级前后转发行为不变；此后规则以配置库为准，删掉后不会再被补回（旧版每次启动都会补回）。`--import-config` 则严格按文件内容导入。
 - **升级后重启后台和界面**：升级后重启后台服务（安装脚本会自动执行；用软件包升级时手动执行 `systemctl --user restart proxyone.service`），并退出后重新打开界面。升级前就在运行的旧版界面、或尚未重启的旧版后台，会因协议版本不一致被限制为只读（界面有提示），直到重启。
 - **降级到旧版**：旧版读取的仍是保留下来的 `config.toml`，看不到升级后的改动；降级前先用 `--export-config` 导出，需要时用它覆盖保留的 `config.toml`。
 - **用户配置目录**：Windows 为 `%LOCALAPPDATA%\proxyone`，Linux 为 `$XDG_CONFIG_HOME/proxyone`（默认 `~/.config/proxyone`）。
 - **数据目录**（状态文件、日志）：Windows 同配置目录，Linux 为 `$XDG_DATA_HOME/proxyone`（默认 `~/.local/share/proxyone`）。
-- Windows 曾用名数据目录（`%LOCALAPPDATA%\failgate`）存在时会整体自动迁移。
 - **引擎日志**落盘至 `<数据目录>/logs/proxyone.log`，超过 5MB 自动轮转为 `proxyone.log.1`；设置页提供「打开日志目录」「打开配置所在目录」快捷入口。
 - **降级后再升级**：如果降级到旧版期间改过 `config.toml`，升级回来时只提示、不自动合并，请用导入命令手动导入。
 - **配置库损坏**：打不开时会改名留存（`config.db.corrupt.<时间戳>`）并按上面的规则重建，界面会提示。
@@ -500,7 +493,7 @@ proxyone --import-config backup.toml     # 导入；导入前自动把配置库�
 3. **被动快速切换**：新连接拨号失败（拒连 / 握手失败）立即标记 DOWN，并在向客户端转发任何字节之前就地切换重试，同时触发一轮全量检查；经代理转发后才发现目标不可达（CONNECT 非 2xx、SOCKS5 错误码）不标记 DOWN，但同样切换。
 4. **路由与切回**：每次新连接选择状态为 UP 的最高优先级上游；高优先级恢复后新连接自动切回。全部 DOWN 时仍按优先级尽力拨号。
 5. **连接不迁移**：切换只影响新连接，已建立连接继续使用原上游直至结束。
-6. **转发规则**：新连接先按 `[[routes]]` first-match 分派——`direct` 直连、`proxy` 指定/优先级链、`cf` 拨优选 IP；未命中再走排除名单与上游链。`cf` 无可用候选或拨号失败时回退上游链（零上游回退直连），并对该 host 触发惰性验证。
+6. **转发规则**：新连接先按 `[[routes]]` first-match 分派——`direct` 直连、`proxy` 指定/优先级链、`cf` 拨优选 IP；未命中且有上游时走上游链。`cf` 无可用候选或拨号失败时回退上游链（零上游回退直连），并对该 host 触发惰性验证。
 7. **优选池维护**：独立后台任务按周刷新（优先源采集 → TCP 粗筛 → 优先源不足时补 range 抽样 → 按 host 校验证书与状态码 → 吞吐采样 → 原子持久化），期间共享并发闸门与 15MB 流量预算；健康周期只复验各 host 前 2 个候选。
 
 ## 项目结构
@@ -522,7 +515,7 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
   proxyone-nmh/          Chrome 原生消息宿主（Linux / Windows）：复用 proxyone-ipc::Session，按白名单转发状态 / 日志 / 动作；不依赖 core / client / GUI
   proxyone-core/         后台核心：配置持久化、代理引擎、自动更新与系统侧平台能力
     store.rs             配置库引导：定位 config.db、从旧版 config.toml 自动迁移、提示簿记、TOML 导入 / 导出
-    config.rs            配置清洗、规则规范化、旧排除名单迁移、备份文件名与即改即存字段
+    config.rs            配置清洗、规则规范化、备份文件名与即改即存字段
     update.rs            自动更新：GitHub Releases 检查、经网关优先下载、原子替换
     httpc.rs             最小 HTTPS 客户端（native-tls，支持经网关 CONNECT 隧道）
     util.rs              通用小工具（字节数人性化展示、监听地址校验等）
@@ -534,7 +527,7 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
       autostart_linux.rs    开机启动（Linux）：XDG autostart 桌面项
       sysproxy_windows.rs   系统代理（Windows）：WinINet 注册表 + 快照恢复/崩溃自愈/冲突保护
       sysproxy_linux.rs     系统代理（Linux）：environment.d 片段写入
-      instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\<name>-<用户SID>，另有旧版机器级锁 Global\proxyone 的迁移保护
+      instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\<name>-<用户SID>
       daemon_launch_*.rs    拉起后台 daemon：Linux systemctl --user start；Windows 无窗口 spawn proxyone.exe --daemon
       instance_linux.rs     单实例锁（Linux）：data_dir 锁文件 + flock
       tun_auth_linux.rs / tun_auth_stub.rs  TUN 权限（cap_net_admin）检测、按需授权与更新后重授
@@ -567,7 +560,7 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
       stream.rs        隧道流工具：PrefixedStream（前缀回放）、read_head、CountingStream（流量实时记账）
       url.rs           host:port / authority / 探测 URL 解析
   proxyone-daemon/       后台守护进程（lib.rs，Linux / Windows）：配置/引擎/系统代理/TUN/更新、本地控制通道服务（Unix socket / 命名管道）与动作 worker；不依赖 client / GUI
-  proxyone-client/       统一 Backend 接口：RemoteBackend（IPC 重连/事件缓存，Linux / Windows）与 LocalBackend（进程内引擎，Windows --local-backend 回退路径）
+  proxyone-client/       统一 Backend 接口：RemoteBackend（IPC 重连/事件缓存，Linux / Windows）与 LocalBackend（进程内引擎，非 Linux 平台使用）
     lib.rs              Backend 抽象、事件与结果类型
     local.rs            进程内后端：直接持有引擎与配置库
     config_cmd.rs       命令行导入 / 导出：后台在运行时交给后台执行，否则直接读写配置库

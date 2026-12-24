@@ -350,7 +350,6 @@ mod tests {
         let target = listener.local_addr().unwrap().to_string();
         let mut cfg = Config::default();
         cfg.upstreams.clear();
-        cfg.general.bypass_hosts = vec![target.clone()];
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
 

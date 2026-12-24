@@ -131,12 +131,6 @@ fn merge_config(draft: &mut config::Config, old: &config::Config, new: &config::
         &mut conflict,
     );
     merge_val(
-        &mut draft.general.bypass_hosts,
-        &old.general.bypass_hosts,
-        &new.general.bypass_hosts,
-        &mut conflict,
-    );
-    merge_val(
         &mut draft.general.close_hint_shown,
         &old.general.close_hint_shown,
         &new.general.close_hint_shown,
@@ -903,7 +897,6 @@ impl App {
         if old_revision != new_revision
             && (old.routes != new.routes
                 || old.upstreams != new.upstreams
-                || old.general.bypass_hosts != new.general.bypass_hosts
                 || old.split_routing != new.split_routing)
         {
             self.invalidate_lookup("配置已变化，请重新查询");
@@ -2121,7 +2114,8 @@ mod tests {
     #[test]
     fn merge_config_keeps_dirty_fields_and_applies_backend_changes() {
         use super::merge_config;
-        let old = Config::default();
+        let mut old = Config::default();
+        old.routes.clear();
         let mut draft = old.clone();
         draft.routes.push(RouteRule {
             host: "draft.example".into(),
@@ -2175,9 +2169,29 @@ mod tests {
         assert_eq!(draft.split_routing.update_interval_hours, 48);
     }
 
+    #[cfg(test)]
+    fn assert_all_tun_fields_merged(t: &proxyone_core::config::TunConfig) {
+        let proxyone_core::config::TunConfig {
+            enabled: _,
+            tun_name: _,
+            mtu: _,
+            fake_ip_pool: _,
+            ipv6_enabled: _,
+            udp_enabled: _,
+            udp_timeout: _,
+            fwmark: _,
+            route_table: _,
+            bypass_cidrs: _,
+            drain_secs: _,
+            max_sessions: _,
+            tcp_timeout_secs: _,
+        } = t;
+    }
+
     #[test]
     fn merge_config_tun_enabled_does_not_conflict_with_other_tun_draft_fields() {
         use super::merge_config;
+        assert_all_tun_fields_merged(&Config::default().tun);
         let old = Config::default();
         let mut draft = old.clone();
         draft.tun.udp_timeout = 75;
@@ -2248,7 +2262,8 @@ mod tests {
 
     #[test]
     fn incidental_snapshot_does_not_include_dirty_drafts() {
-        let persisted = Config::default();
+        let mut persisted = Config::default();
+        persisted.routes.clear();
         let mut dirty_cfg = persisted.clone();
         dirty_cfg.routes.push(RouteRule {
             host: "draft.example".into(),

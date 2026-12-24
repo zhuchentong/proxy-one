@@ -1102,8 +1102,8 @@ fn build_config(
     cfg.general.forward_log = args.forward_log;
     // 隔离 CF 通用池后台采集/粗筛流量，避免污染基准吞吐与 RSS。
     cfg.cf_pool.enabled = false;
-    // 基准必须走上游代理路径：默认排除名单含 127.*，会绕过本地 mock 上游。
-    cfg.general.bypass_hosts.clear();
+    // 基准必须走上游代理路径：默认直连规则含 127.*，会绕过本地 mock 上游。
+    cfg.routes.clear();
     let max_conn = force_max_connections.or(args.max_connections).or_else(|| {
         if args.scenario.is_limit_scenario() {
             Some(16)

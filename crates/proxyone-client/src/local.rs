@@ -1,8 +1,7 @@
 //! 进程内后端：Windows 与兼容单进程模式使用，直接持有 [`EngineHandle`]。
 //!
-//! 配置的唯一来源是配置库（[`proxyone_core::store::Store`]），由本进程独占读写：
+//! 配置的唯一来源是 SQLite 配置库（[`proxyone_core::store::Store`]），由本进程独占读写：
 //! 每次保存都是一个事务，带版本检查，落盘成功后才更新内存，再按需重启引擎。
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
@@ -189,19 +188,12 @@ impl LocalBackend {
             RoutePlan::Rule { index, action } => {
                 (Some(index), action, Some("manual".to_string()), None)
             }
-            RoutePlan::DirectWithoutRule => {
-                let source = if self.persisted_cfg.upstreams.is_empty() {
-                    "no_upstream"
-                } else {
-                    "bypass"
-                };
-                (
-                    None,
-                    config::RouteAction::Direct,
-                    Some(source.to_string()),
-                    None,
-                )
-            }
+            RoutePlan::DirectWithoutRule => (
+                None,
+                config::RouteAction::Direct,
+                Some("no_upstream".to_string()),
+                None,
+            ),
             RoutePlan::Chain => (
                 None,
                 config::RouteAction::Proxy,
@@ -507,12 +499,12 @@ mod tests {
         let dir = temp_dir("split-lookup");
         let db_path = dir.join("config.db");
         let mut cfg = Config::default();
+        cfg.routes.clear();
         cfg.routes.push(config::RouteRule {
             host: "example.com".into(),
             action: config::RouteAction::Direct,
             ..Default::default()
         });
-        cfg.general.bypass_hosts = vec!["bypass.test".into()];
         let backend = LocalBackend::with_store(
             EngineHandle::new(&cfg),
             None,
@@ -526,11 +518,6 @@ mod tests {
         assert_eq!(hit.action, config::RouteAction::Direct);
         assert_eq!(hit.source.as_deref(), Some("manual"));
         assert!(!hit.engine_running);
-
-        let bypass = backend.rule_lookup("bypass.test", Some(443)).unwrap();
-        assert_eq!(bypass.rule, None);
-        assert_eq!(bypass.action, config::RouteAction::Direct);
-        assert_eq!(bypass.source.as_deref(), Some("bypass"));
 
         let chain = backend.rule_lookup("other.example", Some(443)).unwrap();
         assert_eq!(chain.rule, None);

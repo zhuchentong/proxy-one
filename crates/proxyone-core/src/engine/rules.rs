@@ -2,8 +2,8 @@
 //!
 //! - [`RuleTable`]：规则与版本号放在同一把锁里，读端一次加锁就能拿到一致的
 //!   「规则 + 版本」快照；
-//! - [`Verdict`] / [`verdict_of`]：不建连接的选路结论。连接登记与「这个域名会走
-//!   哪条线路」的查询共用这一份判定，顺序与引擎实际选路一致；
+//! - [`Verdict`] / [`verdict_of_with_split`]：不建连接的选路结论。连接登记与
+//!   「这个域名会走哪条线路」的查询共用这一份判定，顺序与引擎实际选路一致；
 //! - [`ConnRegistry`]：登记进行中的连接及其选路结论。规则变化时只取消结论变了的
 //!   连接，其余连接不受影响。
 //!
@@ -61,7 +61,7 @@ pub enum Verdict {
         action: RouteAction,
         upstream: String,
     },
-    /// 没有命中规则：在排除名单里，或者没有配置上游。
+    /// 没有命中规则且没有配置上游。
     Direct,
     /// 没有命中规则：走上游优先级链。
     Chain,
@@ -69,7 +69,7 @@ pub enum Verdict {
 
 /// 按 `rules` 判定 `host:port` 的选路结论，不建连接。
 /// 顺序与引擎实际选路一致：动作未知的规则视同未命中。
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn verdict_of(rules: &[RouteRule], cfg: &Config, host: &str, port: u16) -> Verdict {
     verdict_of_with_split(rules, cfg, None, host, port)
 }
@@ -88,7 +88,7 @@ pub fn verdict_of_with_split(
             upstream: rule.upstream.clone(),
         };
     }
-    if super::router::is_bypassed(host, &cfg.general.bypass_hosts) || cfg.upstreams.is_empty() {
+    if cfg.upstreams.is_empty() {
         return Verdict::Direct;
     }
     if cfg.split_routing.enabled
@@ -136,7 +136,7 @@ impl ConnRegistry {
 
     /// 登记一条连接。`recorded_version` 是选路时看到的规则版本；登记时规则已经
     /// 换过的话就按当前规则重判，结论不同则这条连接一登记就被取消。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn register(
         self: &Arc<Self>,
         rules: &RuleTable,
@@ -149,7 +149,7 @@ impl ConnRegistry {
         self.register_with_split(rules, cfg, None, host, port, verdict, recorded_version)
     }
 
-    /// 与 [`Self::register`] 相同，但重判时使用给定的自动分流快照。
+    /// 与 `register` 相同，但重判时使用给定的自动分流快照。
     #[allow(clippy::too_many_arguments)]
     pub fn register_with_split(
         self: &Arc<Self>,
@@ -196,7 +196,7 @@ impl ConnRegistry {
 
     /// 规则变化后重新判定已登记的连接：版本已是当前的跳过；结论变了的取消，
     /// 没变的把记录更新到当前版本。返回取消的连接数。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn rescan(&self, rules: &RuleTable, cfg: &Config) -> usize {
         self.rescan_with_split(rules, cfg, None)
     }
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn verdict_follows_the_engine_routing_order() {
         let mut cfg = Config::default();
-        cfg.general.bypass_hosts.clear();
+        cfg.routes.clear();
         let rules = vec![
             rule_for("a.test", 1, RouteAction::Direct),
             rule_for("b.test", 1, RouteAction::Proxy),
@@ -397,11 +397,8 @@ mod tests {
             }
         }
 
-        // 没有命中规则：排除名单或零上游 → 直连，否则上游链
+        // 没有命中规则：零上游 → 直连，否则上游链
         assert_eq!(verdict_of(&rules, &cfg, "other.test", 1), Verdict::Chain);
-        cfg.general.bypass_hosts = vec!["other.test".into()];
-        assert_eq!(verdict_of(&rules, &cfg, "other.test", 1), Verdict::Direct);
-        cfg.general.bypass_hosts.clear();
         cfg.upstreams.clear();
         assert_eq!(verdict_of(&rules, &cfg, "other.test", 1), Verdict::Direct);
 
@@ -424,10 +421,10 @@ mod tests {
         assert_ne!(verdict_of(&[other], &cfg, "b.test", 1), before);
     }
 
-    /// 测试用上下文：规则匹配之外的判定（排除名单、上游）与 `cfg` 一致。
+    /// 测试用上下文：规则匹配之外的判定（上游）与 `cfg` 一致。
     fn chain_cfg() -> Config {
         let mut cfg = Config::default();
-        cfg.general.bypass_hosts.clear();
+        cfg.routes.clear();
         cfg
     }
 
@@ -530,7 +527,7 @@ mod tests {
     fn engine_config(upstream: Option<String>) -> Config {
         let mut cfg = Config::default();
         cfg.general.listen = "127.0.0.1:0".into();
-        cfg.general.bypass_hosts.clear();
+        cfg.routes.clear();
         cfg.general.forward_log = false;
         cfg.health.test_url = "http://127.0.0.1:9/".into();
         cfg.health.interval_secs = 3600;

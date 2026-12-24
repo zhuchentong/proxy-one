@@ -81,12 +81,6 @@ pub fn sanitize(cfg: &mut Config) -> Vec<String> {
         if r.strategy == Some(RouteStrategy::Unknown) {
             r.strategy = None;
         }
-        if r.legacy_use_pool.take().is_some() {
-            warnings.push(format!(
-                "规则 {}: use_pool 已废弃（手写候选优先、池始终兜底），已忽略",
-                r.host
-            ));
-        }
         if !r.test_path.starts_with('/') {
             r.test_path.insert(0, '/');
         }
@@ -378,7 +372,6 @@ pub fn normalize_rule(cfg: &Config, rule: &RouteRule) -> std::result::Result<Rou
     } else {
         return Err("测试路径必须以 / 开头".into());
     }
-    r.legacy_use_pool = None;
     Ok(r)
 }
 
@@ -393,43 +386,6 @@ pub fn only_rules_differ(old: &Config, new: &Config) -> bool {
     let mut rest = new.clone();
     rest.routes.clone_from(&old.routes);
     rest == *old
-}
-
-/// 把旧版 `general.bypass_hosts` 迁移为 `action = "direct"` 的规则。
-///
-/// 迁移项置于规则表**顶部**，保持「排除名单命中即直连」的旧语义；
-/// 已有同 host 规则时跳过（显式规则优先）。返回迁移条数并清空原名单。
-pub fn migrate_legacy_bypass(cfg: &mut Config) -> usize {
-    if cfg.general.bypass_hosts.is_empty() {
-        return 0;
-    }
-    let mut existing: std::collections::HashSet<String> =
-        cfg.routes.iter().map(|r| r.host.clone()).collect();
-    let mut migrated = Vec::new();
-    for raw in cfg.general.bypass_hosts.drain(..) {
-        let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-        if host.is_empty() || host.contains('/') {
-            continue;
-        }
-        let ip_literal = host.parse::<std::net::IpAddr>().is_ok();
-        if host.contains(':') && !ip_literal {
-            continue;
-        }
-        if !existing.insert(host.clone()) {
-            continue;
-        }
-        migrated.push(RouteRule {
-            host,
-            action: RouteAction::Direct,
-            ..RouteRule::default()
-        });
-    }
-    let count = migrated.len();
-    if count > 0 {
-        migrated.append(&mut cfg.routes);
-        cfg.routes = migrated;
-    }
-    count
 }
 
 /// 即改即存的配置字段：由界面映射为 daemon action，或经 LocalBackend 直接落盘。
@@ -461,53 +417,6 @@ pub struct ReloadInfo {
     pub config: Config,
     pub revision: u64,
     pub warnings: Vec<String>,
-}
-
-/// 曾用名数据目录 `%LOCALAPPDATA%\failgate`（仅迁移用）。
-#[cfg(windows)]
-fn legacy_data_dir() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .map(|d| d.join("failgate"))
-}
-
-/// 品牌更名的一次性迁移：目标目录不存在且旧目录存在时，把旧目录
-/// （config.toml、状态文件、日志）整体复制过来。复制而非移动——
-/// 旧日志文件可能被上一版本进程占用，移动会失败而复制总能成功。
-#[cfg(windows)]
-pub fn migrate_legacy_data_dir() {
-    let (Some(new_dir), Some(old_dir)) = (crate::platform::dirs::data_dir(), legacy_data_dir())
-    else {
-        return;
-    };
-    if new_dir.exists() || !old_dir.exists() {
-        return;
-    }
-    copy_tree(&old_dir, &new_dir);
-}
-
-#[cfg(not(windows))]
-pub fn migrate_legacy_data_dir() {}
-
-#[cfg(windows)]
-fn copy_tree(src: &Path, dst: &Path) {
-    if !src.is_dir() {
-        return;
-    }
-    let _ = std::fs::create_dir_all(dst);
-    let Ok(entries) = std::fs::read_dir(src) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let to = dst.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &to);
-        } else {
-            let _ = std::fs::copy(entry.path(), to);
-        }
-    }
 }
 
 /// 日志目录：`<数据目录>/logs`。
@@ -651,7 +560,7 @@ mod tests {
     #[test]
     fn normalize_rule_cleans_up_a_valid_rule() {
         let cfg = Config::default();
-        let mut raw = RouteRule {
+        let raw = RouteRule {
             host: " Example.COM. ".into(),
             port: Some(443),
             action: RouteAction::Cf,
@@ -660,14 +569,12 @@ mod tests {
             upstream: "  ".into(),
             ..RouteRule::default()
         };
-        raw.legacy_use_pool = Some(true);
         let r = normalize_rule(&cfg, &raw).unwrap();
         assert_eq!(r.host, "example.com");
         assert_eq!(r.port, Some(443));
         assert_eq!(r.candidates, vec!["1.1.1.1"]);
         assert_eq!(r.test_path, "/");
         assert_eq!(r.upstream, "");
-        assert_eq!(r.legacy_use_pool, None);
         assert_eq!(normalize_rule(&cfg, &r).unwrap(), r, "规范化是幂等的");
     }
 
@@ -758,6 +665,7 @@ mod tests {
     #[test]
     fn sanitize_lowercases_and_downgrades_unknown_action() {
         let mut cfg = Config::default();
+        cfg.routes.clear();
         cfg.routes.push(rule("OpenCode.AI.", RouteAction::Unknown));
         let warnings = sanitize(&mut cfg);
         assert_eq!(cfg.routes[0].host, "opencode.ai");
@@ -768,6 +676,7 @@ mod tests {
     #[test]
     fn sanitize_drops_invalid_rules_and_candidates() {
         let mut cfg = Config::default();
+        cfg.routes.clear();
         cfg.routes.push(rule("", RouteAction::Direct));
         cfg.routes.push(rule("a.com/path", RouteAction::Direct));
         let mut cf = rule("cf.example", RouteAction::Cf);
@@ -782,25 +691,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_use_pool_is_warned_and_dropped() {
-        let text = r#"
-[[routes]]
-host = "cf.example"
-action = "cf"
-use_pool = false
-"#;
-        let mut cfg: Config = toml::from_str(text).unwrap();
-        assert_eq!(cfg.routes[0].legacy_use_pool, Some(false));
-        let warnings = sanitize(&mut cfg);
-        assert_eq!(cfg.routes[0].action, RouteAction::Cf);
-        assert_eq!(cfg.routes[0].legacy_use_pool, None);
-        assert!(warnings.iter().any(|w| w.contains("use_pool")));
-        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("use_pool"));
-    }
-
-    #[test]
     fn sanitize_clears_unknown_upstream_and_warns_duplicates() {
         let mut cfg = Config::default();
+        cfg.routes.clear();
         let mut a = rule("dup.example", RouteAction::Proxy);
         a.upstream = "nope".into();
         cfg.routes.push(a);
@@ -842,56 +735,6 @@ use_pool = false
         assert_eq!(
             cfg.cf_pool.cleanip_url.as_deref(),
             Some("https://mirror.example/list.txt")
-        );
-    }
-
-    #[test]
-    fn migrate_bypass_converts_to_direct_rules_and_clears_list() {
-        let mut cfg = Config::default();
-        cfg.routes.push(rule("explicit.com", RouteAction::Proxy));
-        cfg.general.bypass_hosts = vec![
-            " Example.COM. ".into(),
-            "explicit.com".into(),
-            "".into(),
-            "bad/path".into(),
-            "::1".into(),
-            "127.*".into(),
-        ];
-        assert_eq!(migrate_legacy_bypass(&mut cfg), 3);
-        assert!(cfg.general.bypass_hosts.is_empty());
-        // 迁移项置顶，旧「名单命中即直连」语义优先
-        assert_eq!(cfg.routes[0].host, "example.com");
-        assert_eq!(cfg.routes[0].action, RouteAction::Direct);
-        assert!(
-            cfg.routes
-                .iter()
-                .any(|r| r.host == "::1" && r.action == RouteAction::Direct)
-        );
-        assert!(
-            cfg.routes
-                .iter()
-                .any(|r| r.host == "127.*" && r.action == RouteAction::Direct)
-        );
-        // 已有显式规则不被覆盖
-        assert!(
-            cfg.routes
-                .iter()
-                .any(|r| r.host == "explicit.com" && r.action == RouteAction::Proxy)
-        );
-    }
-
-    #[test]
-    fn migrate_bypass_is_idempotent_and_dedupes() {
-        let mut cfg = Config::default();
-        cfg.general.bypass_hosts = vec!["a.com".into(), "A.com".into()];
-        assert_eq!(migrate_legacy_bypass(&mut cfg), 1);
-        assert_eq!(migrate_legacy_bypass(&mut cfg), 0);
-        assert_eq!(
-            cfg.routes
-                .iter()
-                .filter(|r| r.host == "a.com" && r.action == RouteAction::Direct)
-                .count(),
-            1
         );
     }
 
