@@ -351,6 +351,8 @@ pub struct App {
     pub(crate) win_dirty_at: Option<std::time::Instant>,
     /// CF 池已完成任务的序号基线：跨页提示刷新结果
     pub(crate) pool_job_seen: u64,
+    /// CF 优选页展开的 host key 集合（默认折叠；仅界面内存态，切换页面保留）
+    pub(crate) cf_expanded_hosts: std::collections::HashSet<String>,
     /// 已落盘配置 revision（远程后端冲突检测基线）。
     pub(crate) config_revision: u64,
     /// 后台协议/版本不兼容时的只读提示。
@@ -458,6 +460,7 @@ impl App {
             win_state: window_state::load(),
             win_dirty_at: None,
             pool_job_seen: 0,
+            cf_expanded_hosts: std::collections::HashSet::new(),
             config_revision,
             version_error: None,
             config_conflict: None,

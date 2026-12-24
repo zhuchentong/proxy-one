@@ -15,6 +15,7 @@ use super::widgets::{
 use proxyone_core::config::{RouteAction, RouteRule, RouteStrategy};
 use proxyone_core::engine::{HostStatus, Snapshot};
 use proxyone_core::util::fmt_bytes;
+use proxyone_types::engine::state::RuleRuntime;
 
 /// CF 规则形态：无规则 / 只有通配规则 / 存在可验证规则。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,113 @@ fn timing_line(label: &str, last: &Option<String>, next: Option<u64>) -> String 
         (Some(t), None) => format!("{label}：上次 {t}"),
         _ => format!("{label}：尚未执行"),
     }
+}
+
+/// 折叠卡片「当前节点」的来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurrentNodeSource {
+    /// 规则运行态记录的实际最近成功拨号 IP（在池候选内）。
+    Runtime,
+    /// 实际最近使用来自规则手写候选（不在池候选内）。
+    Manual,
+    /// 实际最近使用不在池候选内且非手写候选（候选已失效等）。
+    RuntimeUnlisted,
+    /// 无运行态记录，回退到池排序第一的首选候选。
+    Preferred,
+}
+
+impl CurrentNodeSource {
+    fn label(self) -> &'static str {
+        match self {
+            CurrentNodeSource::Runtime => "当前使用",
+            CurrentNodeSource::Manual => "当前使用（手写候选）",
+            CurrentNodeSource::RuntimeUnlisted => "当前使用（池外）",
+            CurrentNodeSource::Preferred => "首选（按池排序）",
+        }
+    }
+
+    fn tone(self) -> Tone {
+        match self {
+            CurrentNodeSource::Runtime => Tone::Success,
+            CurrentNodeSource::Manual | CurrentNodeSource::RuntimeUnlisted => Tone::Warning,
+            CurrentNodeSource::Preferred => Tone::Info,
+        }
+    }
+}
+
+/// 折叠卡片展示的当前节点摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CurrentNode {
+    ip: String,
+    latency_ms: Option<u64>,
+    throughput_bps: Option<u64>,
+    checked: Option<String>,
+    source: CurrentNodeSource,
+}
+
+fn normalize_rule_path(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    }
+}
+
+/// host 匹配键：与池内 `HostKey::from_rule` 及规则页 `pool_host_status` 同口径。
+fn host_key(host: &str, port: u16, path: &str) -> String {
+    format!(
+        "{}:{}:{}",
+        host.trim().to_ascii_lowercase(),
+        port,
+        normalize_rule_path(path)
+    )
+}
+
+fn rule_host_key(rule: &RouteRule) -> String {
+    host_key(&rule.host, rule.port.unwrap_or(443), &rule.test_path)
+}
+
+fn host_status_key(h: &HostStatus) -> String {
+    host_key(&h.host, h.port, &h.path)
+}
+
+/// 计算 host 卡片的当前节点：优先规则运行态最近成功拨号 IP，否则回退池首选。
+fn resolve_current_node(
+    h: &HostStatus,
+    rules: &[RouteRule],
+    runtimes: &[RuleRuntime],
+) -> Option<CurrentNode> {
+    let key = host_status_key(h);
+    let matched = rules
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.enabled && r.action == RouteAction::Cf && rule_host_key(r) == key);
+    if let Some((idx, rule)) = matched
+        && let Some(ip) = runtimes.get(idx).and_then(|rt| rt.last_ip.as_deref())
+    {
+        let candidate = h.ranked.iter().find(|c| c.ip == ip);
+        let source = if candidate.is_some() {
+            CurrentNodeSource::Runtime
+        } else if rule.candidates.iter().any(|c| c.trim() == ip) {
+            CurrentNodeSource::Manual
+        } else {
+            CurrentNodeSource::RuntimeUnlisted
+        };
+        return Some(CurrentNode {
+            ip: ip.to_string(),
+            latency_ms: candidate.map(|c| c.latency_ms),
+            throughput_bps: candidate.and_then(|c| c.throughput_bps),
+            checked: candidate.and_then(|c| c.checked.clone()),
+            source,
+        });
+    }
+    h.ranked.first().map(|c| CurrentNode {
+        ip: c.ip.clone(),
+        latency_ms: Some(c.latency_ms),
+        throughput_bps: c.throughput_bps,
+        checked: c.checked.clone(),
+        source: CurrentNodeSource::Preferred,
+    })
 }
 
 impl App {
@@ -411,8 +519,8 @@ impl App {
         }
     }
 
-    /// 各 host 候选：每个 host 独立顶层卡片（卡头 + 候选表格）。
-    fn cf_hosts_section(&self, ui: &mut egui::Ui, snap: &Snapshot) {
+    /// 各 host 候选：每个 host 独立顶层卡片，默认折叠，展开后显示池候选表格。
+    fn cf_hosts_section(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let p = palette(self.dark);
         let pool = &snap.pool;
         if pool.hosts.is_empty() {
@@ -423,8 +531,20 @@ impl App {
             );
             return;
         }
+        let dark = self.dark;
+        let rules = &self.persisted_cfg.routes;
+        let runtimes = &snap.rules;
         for h in &pool.hosts {
-            host_candidate_card(ui, &p, self.dark, h);
+            let key = host_status_key(h);
+            let expanded = self.cf_expanded_hosts.contains(&key);
+            let current = resolve_current_node(h, rules, runtimes);
+            if host_candidate_card(ui, &p, dark, h, current.as_ref(), expanded) {
+                if expanded {
+                    self.cf_expanded_hosts.remove(&key);
+                } else {
+                    self.cf_expanded_hosts.insert(key);
+                }
+            }
             ui.add_space(SPACE_SM);
         }
     }
@@ -435,22 +555,40 @@ fn cell_text(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32, s
     ui.label(egui::RichText::new(text.into()).size(size).color(color));
 }
 
-/// 单个 host 的候选卡片：卡头统计 + 候选表格（纯展示，固定列宽保证整齐）。
-fn host_candidate_card(ui: &mut egui::Ui, p: &Palette, dark: bool, h: &HostStatus) {
+/// 单个 host 的候选卡片：折叠只展示当前节点摘要，展开显示池候选表格。
+fn host_candidate_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    dark: bool,
+    h: &HostStatus,
+    current: Option<&CurrentNode>,
+    expanded: bool,
+) -> bool {
+    let mut toggled = false;
+    let has_ranked = !h.ranked.is_empty();
     // 与外层卡同底色 + 自身边框分组；表格斑马纹用 surface_raised 形成行区分
     card(ui, p, CardVariant::Default, |ui| {
         ui.set_min_width(ui.available_width());
-        let best = h
-            .best_ms
-            .map(|ms| format!("{ms} ms"))
-            .unwrap_or_else(|| "—".into());
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{}:{}{}", h.host, h.port, h.path))
-                    .strong()
-                    .size(SZ_SMALL)
-                    .color(p.text),
-            );
+            if has_ranked {
+                let text = if expanded { "▾ 收起" } else { "▸ 展开" };
+                if styled_button_sm(ui, text, ButtonVariant::Tertiary, dark).clicked() {
+                    toggled = true;
+                }
+            }
+            let title = egui::RichText::new(format!("{}:{}{}", h.host, h.port, h.path))
+                .strong()
+                .size(SZ_SMALL)
+                .color(p.text);
+            let title_resp = if has_ranked {
+                ui.add(egui::Label::new(title).sense(egui::Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                ui.add(egui::Label::new(title))
+            };
+            if title_resp.clicked() {
+                toggled = true;
+            }
             if h.generic {
                 badge(ui, "通用", Tone::Info, dark);
             }
@@ -459,19 +597,44 @@ fn host_candidate_card(ui: &mut egui::Ui, p: &Palette, dark: bool, h: &HostStatu
                     .size(SZ_CAPTION)
                     .color(p.text_muted),
             );
-            let color = h
-                .best_ms
-                .map(|ms| latency_color(ms, dark))
-                .unwrap_or(p.text_muted);
-            ui.label(
-                egui::RichText::new(format!("最快 {best}"))
-                    .size(SZ_CAPTION)
-                    .color(color),
-            );
         });
-        ui.add_space(SPACE_XS);
 
-        if h.ranked.is_empty() {
+        if let Some(node) = current {
+            ui.add_space(SPACE_XS);
+            ui.horizontal_wrapped(|ui| {
+                badge(ui, node.source.label(), node.source.tone(), dark);
+                ui.label(
+                    egui::RichText::new(&node.ip)
+                        .monospace()
+                        .size(SZ_CAPTION)
+                        .color(p.text),
+                );
+                if let Some(ms) = node.latency_ms {
+                    ui.label(
+                        egui::RichText::new(format!("{ms} ms"))
+                            .size(SZ_SMALL)
+                            .color(latency_color(ms, dark)),
+                    );
+                }
+                if let Some(bps) = node.throughput_bps {
+                    ui.label(
+                        egui::RichText::new(format!("{}/s", fmt_bytes(bps)))
+                            .size(SZ_SMALL)
+                            .color(p.text_muted),
+                    );
+                }
+                if let Some(checked) = &node.checked {
+                    ui.label(
+                        egui::RichText::new(format!("验证 {checked}"))
+                            .size(SZ_CAPTION)
+                            .color(p.text_muted),
+                    );
+                }
+            });
+        }
+
+        if !has_ranked {
+            ui.add_space(SPACE_XS);
             ui.label(
                 egui::RichText::new("暂无存活候选，可点击「立即刷新」重试")
                     .size(SZ_CAPTION)
@@ -479,7 +642,17 @@ fn host_candidate_card(ui: &mut egui::Ui, p: &Palette, dark: bool, h: &HostStatu
             );
             return;
         }
+        if !expanded {
+            return;
+        }
 
+        ui.add_space(SPACE_XS);
+        ui.label(
+            egui::RichText::new(format!("池候选 · {}", h.ranked.len()))
+                .size(SZ_CAPTION)
+                .color(p.text_muted),
+        );
+        ui.add_space(SPACE_XS);
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + SPACE_XS * 2.0;
         // 窄窗（480 最小宽度）收窄固定列，保证 IP 列不被截断
         let table_w = ui.available_width();
@@ -515,17 +688,29 @@ fn host_candidate_card(ui: &mut egui::Ui, p: &Palette, dark: bool, h: &HostStatu
             })
             .body(|mut body| {
                 for (rank, c) in h.ranked.iter().enumerate() {
+                    let selected = current.is_some_and(|n| n.ip == c.ip);
                     body.row(row_h, |mut row| {
+                        row.set_selected(selected);
                         row.col(|ui| {
                             cell_text(ui, format!("#{}", rank + 1), p.text_muted, SZ_CAPTION);
                         });
                         row.col(|ui| {
-                            ui.label(
-                                egui::RichText::new(&c.ip)
-                                    .monospace()
-                                    .size(SZ_CAPTION)
-                                    .color(p.text),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&c.ip)
+                                        .monospace()
+                                        .size(SZ_CAPTION)
+                                        .color(p.text),
+                                );
+                                if let Some(node) = current.filter(|n| n.ip == c.ip) {
+                                    let tag = if node.source == CurrentNodeSource::Preferred {
+                                        "首选"
+                                    } else {
+                                        "当前"
+                                    };
+                                    badge(ui, tag, node.source.tone(), dark);
+                                }
+                            });
                         });
                         row.col(|ui| {
                             ui.with_layout(
@@ -566,6 +751,7 @@ fn host_candidate_card(ui: &mut egui::Ui, p: &Palette, dark: bool, h: &HostStatu
                 }
             });
     });
+    toggled
 }
 
 /// 刷新倒计时人类可读格式。
@@ -583,14 +769,48 @@ fn fmt_countdown(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CfRuleState, cf_rule_state, fmt_countdown, refresh_block_reason, timing_line};
+    use super::{
+        CfRuleState, CurrentNodeSource, cf_rule_state, fmt_countdown, host_status_key,
+        refresh_block_reason, resolve_current_node, rule_host_key, timing_line,
+    };
     use proxyone_core::config::{RouteAction, RouteRule};
+    use proxyone_types::engine::cf::{CandidateView, HostStatus};
+    use proxyone_types::engine::state::RuleRuntime;
 
     fn cf_rule(host: &str, enabled: bool) -> RouteRule {
         RouteRule {
             host: host.to_string(),
             action: RouteAction::Cf,
             enabled,
+            ..Default::default()
+        }
+    }
+
+    fn cand(ip: &str, latency_ms: u64, throughput_bps: Option<u64>) -> CandidateView {
+        CandidateView {
+            ip: ip.to_string(),
+            latency_ms,
+            throughput_bps,
+            checked: Some("12-24 09:00".into()),
+        }
+    }
+
+    fn host_status(host: &str, port: u16, path: &str, ranked: Vec<CandidateView>) -> HostStatus {
+        HostStatus {
+            host: host.to_string(),
+            port,
+            path: path.to_string(),
+            candidates: ranked.len(),
+            alive: ranked.len(),
+            best_ms: ranked.iter().map(|c| c.latency_ms).min(),
+            generic: false,
+            ranked,
+        }
+    }
+
+    fn runtime(last_ip: Option<&str>) -> RuleRuntime {
+        RuleRuntime {
+            last_ip: last_ip.map(str::to_string),
             ..Default::default()
         }
     }
@@ -648,5 +868,136 @@ mod tests {
             Some("配置已修改，请保存并重启引擎后再刷新")
         );
         assert_eq!(refresh_block_reason(true, true, true), None);
+    }
+
+    #[test]
+    fn host_key_matches_rule_normalization() {
+        let rule = RouteRule {
+            host: " API.Example.COM ".into(),
+            port: Some(8443),
+            action: RouteAction::Cf,
+            test_path: "health".into(),
+            ..Default::default()
+        };
+        assert_eq!(rule_host_key(&rule), "api.example.com:8443:/health");
+        let h = HostStatus {
+            host: "api.example.com".into(),
+            port: 8443,
+            path: "/health".into(),
+            ..Default::default()
+        };
+        assert_eq!(host_status_key(&h), "api.example.com:8443:/health");
+
+        let default_port = RouteRule {
+            host: "api.example.com".into(),
+            action: RouteAction::Cf,
+            test_path: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(rule_host_key(&default_port), "api.example.com:443:/");
+    }
+
+    #[test]
+    fn current_node_prefers_runtime_last_ip_and_maps_metrics() {
+        let h = host_status(
+            "api.example.com",
+            443,
+            "/",
+            vec![
+                cand("104.16.0.1", 42, Some(12_000_000)),
+                cand("104.16.0.2", 80, None),
+            ],
+        );
+        let rules = [cf_rule("api.example.com", true)];
+        let runtimes = [runtime(Some("104.16.0.2"))];
+        let node = resolve_current_node(&h, &rules, &runtimes).unwrap();
+        assert_eq!(node.source, CurrentNodeSource::Runtime);
+        assert_eq!(node.ip, "104.16.0.2");
+        assert_eq!(node.latency_ms, Some(80));
+        assert_eq!(node.throughput_bps, None);
+        assert_eq!(node.checked.as_deref(), Some("12-24 09:00"));
+    }
+
+    #[test]
+    fn current_node_falls_back_to_preferred_without_runtime_record() {
+        let h = host_status(
+            "api.example.com",
+            443,
+            "/",
+            vec![
+                cand("104.16.0.1", 42, Some(12_000_000)),
+                cand("104.16.0.2", 80, None),
+            ],
+        );
+        let node = resolve_current_node(&h, &[], &[]).unwrap();
+        assert_eq!(node.source, CurrentNodeSource::Preferred);
+        assert_eq!(node.ip, "104.16.0.1");
+        assert_eq!(node.latency_ms, Some(42));
+
+        let rules = [cf_rule("api.example.com", true)];
+        let node = resolve_current_node(&h, &rules, &[]).unwrap();
+        assert_eq!(node.source, CurrentNodeSource::Preferred);
+        assert_eq!(node.ip, "104.16.0.1");
+    }
+
+    #[test]
+    fn current_node_marks_manual_and_unlisted_runtime_ip() {
+        let h = host_status(
+            "api.example.com",
+            443,
+            "/",
+            vec![cand("104.16.0.1", 42, Some(12_000_000))],
+        );
+        let mut manual_rule = cf_rule("api.example.com", true);
+        manual_rule.candidates = vec!["1.2.3.4".into()];
+        let runtimes = [runtime(Some("1.2.3.4"))];
+        let node = resolve_current_node(&h, &[manual_rule.clone()], &runtimes).unwrap();
+        assert_eq!(node.source, CurrentNodeSource::Manual);
+        assert_eq!(node.ip, "1.2.3.4");
+        assert_eq!(node.latency_ms, None);
+        assert_eq!(node.throughput_bps, None);
+
+        let runtimes = [runtime(Some("5.6.7.8"))];
+        let node = resolve_current_node(&h, &[manual_rule], &runtimes).unwrap();
+        assert_eq!(node.source, CurrentNodeSource::RuntimeUnlisted);
+        assert_eq!(node.ip, "5.6.7.8");
+        assert_eq!(node.latency_ms, None);
+    }
+
+    #[test]
+    fn current_node_ignores_disabled_non_cf_rules_and_uses_first_match() {
+        let h = host_status(
+            "api.example.com",
+            443,
+            "/",
+            vec![
+                cand("104.16.0.1", 42, Some(12_000_000)),
+                cand("104.16.0.2", 80, Some(8_000_000)),
+            ],
+        );
+        let mut disabled = cf_rule("api.example.com", false);
+        disabled.candidates = vec!["9.9.9.9".into()];
+        let proxy = RouteRule {
+            host: "api.example.com".into(),
+            action: RouteAction::Proxy,
+            ..Default::default()
+        };
+        let rules = [disabled, proxy, cf_rule("api.example.com", true)];
+        let runtimes = [
+            runtime(Some("9.9.9.9")),
+            runtime(None),
+            runtime(Some("104.16.0.2")),
+        ];
+        let node = resolve_current_node(&h, &rules, &runtimes).unwrap();
+        assert_eq!(node.source, CurrentNodeSource::Runtime);
+        assert_eq!(node.ip, "104.16.0.2");
+
+        let duplicated = [
+            cf_rule("api.example.com", true),
+            cf_rule("api.example.com", true),
+        ];
+        let runtimes = [runtime(Some("104.16.0.1")), runtime(Some("104.16.0.2"))];
+        let node = resolve_current_node(&h, &duplicated, &runtimes).unwrap();
+        assert_eq!(node.ip, "104.16.0.1");
     }
 }
