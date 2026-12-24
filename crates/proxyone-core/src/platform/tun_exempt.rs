@@ -575,7 +575,18 @@ impl ExemptWatcherWindows {
         use crate::engine::egress;
         use crate::platform::tun_peers;
 
+        // 静态 bypass 可能被外部 VPN 客户端在默认路由变化后改写；即使没有
+        // 回环上游也必须在每个刷新周期重新主张自有静态路由。
+        let static_repaired =
+            crate::platform::tun_routes::reassert_static_bypass(&self.spec).await?;
+        if static_repaired > 0 {
+            (self.logger)(&format!(
+                "[TUN 豁免] 已重新主张 {static_repaired} 条被外部改写的静态 bypass 路由"
+            ));
+        }
+
         if self.loopback.is_empty() {
+            set_unprotected(Vec::new());
             return Ok(());
         }
         let ports: Vec<u16> = self.loopback.iter().map(|(_, p)| *p).collect();
@@ -670,7 +681,7 @@ impl ExemptWatcherWindows {
     /// E3/E4 实测：流量中节点 96% 采样可见、断开 <1ms 消失、新连 ~120ms 跟上，
     /// 2s 周期内必然采到变化。
     pub async fn run(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
-        if self.loopback.is_empty() {
+        if self.loopback.is_empty() && self.spec.bypass_hosts.is_empty() {
             return;
         }
         let mut last_err = String::new();

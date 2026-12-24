@@ -37,14 +37,15 @@ const ADAPTER_WAIT_MS: u64 = 150;
 
 /// 本轮进程安装的 bypass 路由身份。
 ///
-/// 只记录由 ProxyOne 新增的路由；原本就存在的 `/32` 复用但不入账，撤销时
-/// 因此不会误删用户或其他程序的路由。记录带原网关和物理接口，切换上游或
-/// 更换默认网关后仍能准确识别旧路由。
+/// 记录本轮需要守护的 `/32`。`adopted=false` 表示由 ProxyOne 新装、撤销时
+/// 删除；`adopted=true` 表示启用前原本就存在的正确路由，只守护、不删除。
+/// 记录带原网关和物理接口，切换上游或更换默认网关后仍能准确识别旧路由。
 #[derive(Clone, PartialEq, Eq)]
 struct OwnedBypass {
     host: Ipv4Addr,
     gateway: Ipv4Addr,
     dev: String,
+    adopted: bool,
 }
 
 /// 进程内路由归属账本。daemon 只有一个 TUN 会话；不用 `OnceLock`，静态空 Vec
@@ -173,6 +174,14 @@ pub fn dev_ifindex(dev: &str) -> std::io::Result<u32> {
 }
 
 /// 按当前路由表判断某个主机能否复用已有 bypass，或需要新增。
+fn row_is_equivalent_bypass(
+    row: &MIB_IPFORWARD_ROW2,
+    spec: &super::tun_routes_spec::TunRouteSpec,
+) -> bool {
+    luid_alias(&row.InterfaceLuid).as_deref() == Some(spec.dev.as_str())
+        && sock4_ip(&row.NextHop) == Some(spec.gateway)
+}
+
 fn host_route_status(
     rows: &[MIB_IPFORWARD_ROW2],
     host: Ipv4Addr,
@@ -183,9 +192,7 @@ fn host_route_status(
         if dst != host {
             return None;
         }
-        let equivalent = luid_alias(&r.InterfaceLuid).as_deref() == Some(spec.dev.as_str())
-            && sock4_ip(&r.NextHop) == Some(spec.gateway);
-        Some((plen, equivalent))
+        Some((plen, row_is_equivalent_bypass(r, spec)))
     });
     classify_host_routes(observed)
 }
@@ -203,7 +210,8 @@ fn should_remove_owned_bypass(
     dynamic_stale: &[Ipv4Addr],
     static_hosts: &[Ipv4Addr],
 ) -> bool {
-    dynamic_stale.contains(&host)
+    !entry.adopted
+        && dynamic_stale.contains(&host)
         && !static_hosts.contains(&host)
         && entry.host == host
         && entry.gateway == next_hop
@@ -212,19 +220,44 @@ fn should_remove_owned_bypass(
 
 /// 确保一批 bypass 主机路由存在。
 ///
-/// 已有正确路由直接复用且不入账；同目标存在其他路由时拒绝覆盖；只有原本
-/// 不存在的路由才由 ProxyOne 安装并记入进程内归属账本。
+/// 已有正确路由直接复用；静态启用路径可将其标记为 adopted 以纳入运行期守护，
+/// 但撤销时不会删除。同目标存在其他路由时拒绝覆盖；原本不存在的路由由
+/// ProxyOne 安装并记入账本。
+///
+/// 运行期静态守护以 `strict_conflict = false` 调用：若冲突目标原本不是本轮
+/// 安装的（例如用户自有路由），不覆盖也不报错；若账本明确拥有该目标，则说明
+/// 自有 bypass 被外部程序改写，删除冲突行并重新安装，返回修复数量。
 fn ensure_bypass_hosts(
     ips: &[Ipv4Addr],
     spec: &super::tun_routes_spec::TunRouteSpec,
-) -> std::io::Result<()> {
+    strict_conflict: bool,
+    adopt_reused: bool,
+) -> std::io::Result<usize> {
     let (dev_luid, _) = iface_by_alias(&spec.dev)?;
     let mut owned = OWNED_BYPASS.lock().unwrap_or_else(|e| e.into_inner());
     let rows = dump_table(AF_INET)?;
+    let mut changed = 0usize;
     for &ip in ips {
+        let guarded_entry = OwnedBypass {
+            host: ip,
+            gateway: spec.gateway,
+            dev: spec.dev.clone(),
+            adopted: false,
+        };
+        let is_guarded = owned
+            .iter()
+            .any(|e| e.host == ip && e.gateway == spec.gateway && e.dev == spec.dev);
         match host_route_status(&rows, ip, spec) {
-            HostRouteStatus::Reuse => continue,
-            HostRouteStatus::Conflict => {
+            HostRouteStatus::Reuse => {
+                if adopt_reused && !is_guarded {
+                    owned.push(OwnedBypass {
+                        adopted: true,
+                        ..guarded_entry
+                    });
+                }
+                continue;
+            }
+            HostRouteStatus::Conflict if !is_guarded && strict_conflict => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!(
@@ -232,20 +265,26 @@ fn ensure_bypass_hosts(
                     ),
                 ));
             }
+            HostRouteStatus::Conflict if !is_guarded => continue,
+            HostRouteStatus::Conflict => {
+                // 本轮安装过的 /32 被外部路由守护改写（如 VPN 客户端跟随默认
+                // 路由重写 endpoint）：只清掉同目标的冲突行，再恢复自有 bypass。
+                for r in &rows {
+                    if row_dest(r) == Some((ip, 32)) && !row_is_equivalent_bypass(r, spec) {
+                        del_row(r);
+                    }
+                }
+            }
             HostRouteStatus::Missing => {}
         }
         add_row(new_row(dev_luid, ip, 32, spec.gateway, SPLIT_METRIC))
             .map_err(|e| std::io::Error::new(e.kind(), format!("bypass {ip}: {e}")))?;
-        let entry = OwnedBypass {
-            host: ip,
-            gateway: spec.gateway,
-            dev: spec.dev.clone(),
-        };
-        if !owned.contains(&entry) {
-            owned.push(entry);
+        if !is_guarded {
+            owned.push(guarded_entry);
         }
+        changed += 1;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// 安装一批 bypass 主机路由（`ip/32 via 原网关`，上游豁免用）。
@@ -256,7 +295,15 @@ pub async fn install_bypass(
     ips: &[Ipv4Addr],
     spec: &super::tun_routes_spec::TunRouteSpec,
 ) -> std::io::Result<()> {
-    ensure_bypass_hosts(ips, spec)
+    ensure_bypass_hosts(ips, spec, true, false).map(|_| ())
+}
+
+/// 运行期静态 bypass 守护：修复被外部改写的自有路由；对原本不属于本轮安装
+/// 的冲突保持克制。返回本轮修复/补装的数量，供调用方限频记录日志。
+pub async fn reassert_static_bypass(
+    spec: &super::tun_routes_spec::TunRouteSpec,
+) -> std::io::Result<usize> {
+    ensure_bypass_hosts(&spec.bypass_hosts, spec, false, false)
 }
 
 /// 移除一批由 ProxyOne 安装的 bypass 主机路由（teardown 用；忽略单条失败）。
@@ -416,7 +463,7 @@ fn del_row(row: &MIB_IPFORWARD_ROW2) {
 /// pre 先于数据面执行：bypass 路由比拆分路由更具体，数据面一起、旁路立即生效，
 /// 与 Linux 版「fwmark 规则/旁路表先行」的空窗消除语义对应。
 pub async fn pre_apply(spec: &super::tun_routes_spec::TunRouteSpec) -> std::io::Result<()> {
-    ensure_bypass_hosts(&spec.bypass_hosts, spec)
+    ensure_bypass_hosts(&spec.bypass_hosts, spec, true, true).map(|_| ())
 }
 
 /// 设备就绪后的安装段：拆分默认路由（绑定 TUN 适配器 LUID）。
@@ -483,18 +530,21 @@ pub async fn post_apply(spec: &super::tun_routes_spec::TunRouteSpec) -> std::io:
     Ok(())
 }
 
-/// 逆序卸载：移除 TUN 适配器上的 `/1` 拆分路由，并按归属账本撤销 ProxyOne
-/// 自己安装的 `/32` bypass 路由。原本存在或被复用的路由不会进入账本，因而
-/// 不会被删除；适配器可能已随进程死亡销毁，单条删除失败全部忽略。
+/// 逆序卸载：移除 TUN 适配器上的 `/1` 拆分路由，并撤销 ProxyOne 自己安装的
+/// `/32` bypass。启用前原本就存在、仅被 adopted 纳入守护的路由不删除（即使
+/// 运行期曾被守护修复，也保留其物理绕行语义）；适配器可能已随进程死亡销毁，
+/// 单条删除失败全部忽略。
 pub async fn revert(spec: &super::tun_routes_spec::TunRouteSpec) -> std::io::Result<()> {
     let owned_now = std::mem::take(&mut *OWNED_BYPASS.lock().unwrap_or_else(|e| e.into_inner()));
-    let still_owned = delete_owned_bypasses(&owned_now).await;
+    let (to_delete, adopted): (Vec<_>, Vec<_>) = owned_now.into_iter().partition(|e| !e.adopted);
+    let still_owned = delete_owned_bypasses(&to_delete).await;
     let mut owned = OWNED_BYPASS.lock().unwrap_or_else(|e| e.into_inner());
     for e in still_owned {
         if !owned.contains(&e) {
             owned.push(e);
         }
     }
+    drop(adopted);
     drop(owned);
 
     let rows = dump_table(AF_INET)?;
@@ -714,6 +764,7 @@ mod tests {
             host: Ipv4Addr::new(39, 107, 90, 188),
             gateway: Ipv4Addr::new(192, 168, 1, 1),
             dev: "以太网".into(),
+            adopted: false,
         };
         let stale = [entry.host];
 
@@ -746,6 +797,21 @@ mod tests {
         assert!(
             !should_remove_owned_bypass(&entry, entry.host, entry.gateway, "WLAN", &stale, &[]),
             "接口已被外部改写时不能按旧账本删除"
+        );
+        let adopted = OwnedBypass {
+            adopted: true,
+            ..entry
+        };
+        assert!(
+            !should_remove_owned_bypass(
+                &adopted,
+                adopted.host,
+                adopted.gateway,
+                &adopted.dev,
+                &stale,
+                &[]
+            ),
+            "原本已存在的 adopted 路由只守护、不在撤销时删除"
         );
     }
 

@@ -84,6 +84,47 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 是否允许把该目标送入 UDP 会话表。本机发现协议（SSDP/WS-Discovery、
+/// LLMNR、mDNS）会周期性发往组播地址，不能为它们建立代理会话；链路本地、
+/// 环回、未指定和广播目标也不应进入代理上游。域名目标（fake-IP 场景）保留，
+/// 由后续解析/选路处理。
+fn is_forwardable_udp_destination(dst: &Address, source_ip: IpAddr) -> bool {
+    let host = dst.host();
+    let Ok(ip) = host.parse::<IpAddr>() else {
+        return true;
+    };
+    match ip {
+        IpAddr::V4(ip) => {
+            if let IpAddr::V4(local) = source_ip
+                && is_subnet_broadcast(ip, local)
+            {
+                return false;
+            }
+            let first = ip.octets()[0];
+            !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !ip.is_unspecified()
+                && !ip.is_link_local()
+                && first < 240
+        }
+        IpAddr::V6(ip) => {
+            let first_segment = ip.segments()[0];
+            !ip.is_multicast() && !ip.is_unspecified() && (first_segment & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+/// 与 tun2proxy 同口径：源地址所在 /8、/16、/24 网段的定向广播不可代理。
+fn is_subnet_broadcast(dst: Ipv4Addr, local: Ipv4Addr) -> bool {
+    let dst = u32::from(dst);
+    let local = u32::from(local);
+    [8u32, 16, 24].into_iter().any(|prefix| {
+        let mask = u32::MAX << (32 - prefix);
+        let host_mask = !mask;
+        dst & mask == local & mask && dst & host_mask == host_mask
+    })
+}
+
 static LOG_DROP: RateLimit = RateLimit::new();
 static LOG_LIMIT: RateLimit = RateLimit::new();
 static LOG_FAIL: RateLimit = RateLimit::new();
@@ -383,6 +424,9 @@ async fn inbound(
     src: SocketAddr,
     est_tx: &mpsc::Sender<Established>,
 ) {
+    if !is_forwardable_udp_destination(&dst, src.ip()) {
+        return;
+    }
     if frag != 0 {
         if LOG_DROP.allow() {
             ctx.log(
@@ -710,6 +754,48 @@ mod tests {
         assert!(RateLimit::should_log(None, t0, 10_000));
         assert!(!RateLimit::should_log(Some(t0), t0 + 9_999, 10_000));
         assert!(RateLimit::should_log(Some(t0), t0 + 10_000, 10_000));
+    }
+
+    #[test]
+    fn udp_destination_filter_drops_discovery_and_non_unicast_targets() {
+        let source: IpAddr = "10.0.0.33".parse().unwrap();
+        for text in [
+            "224.0.0.252:5355",
+            "239.255.255.250:1900",
+            "239.255.255.250:3702",
+            "224.0.0.251:5353",
+            "255.255.255.255:67",
+            "169.254.1.1:123",
+            "0.0.0.0:9000",
+            "[ff02::c]:3702",
+            "[fe80::1]:5355",
+        ] {
+            let target: SocketAddr = text.parse().unwrap();
+            assert!(
+                !is_forwardable_udp_destination(&Address::from(target), source),
+                "{text} 不应进入 UDP 代理会话"
+            );
+        }
+        assert!(!is_forwardable_udp_destination(
+            &Address::from("10.0.0.255:137".parse::<SocketAddr>().unwrap()),
+            source
+        ));
+        for text in [
+            "8.8.8.8:123",
+            "39.107.90.188:51820",
+            "192.168.1.1:9000",
+            "127.0.0.1:9000",
+        ] {
+            let target: SocketAddr = text.parse().unwrap();
+            assert!(
+                is_forwardable_udp_destination(&Address::from(target), source),
+                "{text} 是单播目标，应允许"
+            );
+        }
+        assert!(is_forwardable_udp_destination(
+            &Address::DomainAddress("example.com".into(), 443),
+            source
+        ));
     }
 
     #[test]

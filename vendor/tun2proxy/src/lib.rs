@@ -68,6 +68,46 @@ pub mod win_svc;
 
 const DNS_PORT: u16 = 53;
 
+/// 本机发现与广播流量不应进入代理会话表：SSDP/WS-Discovery、LLMNR、mDNS
+/// 会周期性向组播地址发包，每个客户端源端口都建一个会话会迅速耗尽 tun2proxy
+/// 的会话额度和 SOCKS UDP 中继端口。在 `SessionCountGuard` 之前丢弃。
+fn is_proxyable_unicast(addr: SocketAddr, local_ip: IpAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            if let IpAddr::V4(local) = local_ip
+                && is_subnet_broadcast(ip, local)
+            {
+                return false;
+            }
+            let first = ip.octets()[0];
+            !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && first < 240
+        }
+        IpAddr::V6(ip) => {
+            let first_segment = ip.segments()[0];
+            !ip.is_multicast()
+                && !ip.is_unspecified()
+                && !ip.is_loopback()
+                && (first_segment & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+/// `dst` 是否为相对 `local` 所在 /8、/16 或 /24 网段的定向广播地址。
+fn is_subnet_broadcast(dst: std::net::Ipv4Addr, local: std::net::Ipv4Addr) -> bool {
+    let dst = u32::from(dst);
+    let local = u32::from(local);
+    [8u32, 16, 24].into_iter().any(|prefix| {
+        let mask = u32::MAX << (32 - prefix);
+        let host_mask = !mask;
+        dst & mask == local & mask && dst & host_mask == host_mask
+    })
+}
+
 #[derive(Hash, Copy, Clone, Eq, PartialEq, Debug)]
 #[cfg_attr(
     all(target_os = "linux", feature = "unshare"),
@@ -454,6 +494,9 @@ where
                 });
             }
             IpStackStream::Udp(udp) => {
+                if !is_proxyable_unicast(udp.peer_addr(), udp.local_addr().ip()) {
+                    continue;
+                }
                 if task_count.load(Relaxed) >= max_sessions {
                     if args.exit_on_fatal_error {
                         log::info!("Too many sessions that over {max_sessions}, exiting...");
@@ -586,6 +629,47 @@ mod socket_queue_tests {
 
         assert!(queue.tcp_v6.is_none());
         assert!(queue.udp_v6.is_none());
+    }
+}
+
+#[cfg(test)]
+mod unicast_destination_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_and_non_unicast_udp_never_allocate_sessions() {
+        for text in [
+            "224.0.0.252:5355",
+            "239.255.255.250:1900",
+            "239.255.255.250:3702",
+            "224.0.0.251:5353",
+            "255.255.255.255:67",
+            "169.254.1.1:123",
+            "127.0.0.1:9000",
+            "0.0.0.0:9000",
+            "[ff02::c]:3702",
+            "[fe80::1]:5355",
+        ] {
+            assert!(
+                !is_proxyable_unicast(text.parse().unwrap(), "10.0.0.33".parse().unwrap()),
+                "{text} must not consume a TUN session"
+            );
+        }
+        for text in [
+            "8.8.8.8:123",
+            "39.107.90.188:51820",
+            "192.168.1.1:9000",
+            "[2001:db8::1]:443",
+        ] {
+            assert!(
+                is_proxyable_unicast(text.parse().unwrap(), "10.0.0.33".parse().unwrap()),
+                "{text}"
+            );
+        }
+        assert!(!is_proxyable_unicast(
+            "10.0.0.255:137".parse().unwrap(),
+            "10.0.0.33".parse().unwrap()
+        ));
     }
 }
 
