@@ -261,7 +261,7 @@ impl App {
         let rule_state = cf_rule_state(&self.cfg.routes);
         let best_ms = pool.hosts.iter().filter_map(|h| h.best_ms).min();
         let alive_pct = (pool.total_candidates > 0)
-            .then(|| pool.alive_candidates as f64 * 100.0 / pool.total_candidates as f64);
+            .then_some(pool.alive_candidates as f64 * 100.0 / pool.total_candidates as f64);
         let progress_text = pool.progress.summary();
 
         card(ui, &p, CardVariant::Default, |ui| {
