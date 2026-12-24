@@ -42,9 +42,14 @@ pub async fn run(
         if *stop.borrow() {
             break;
         }
-        let cooldown = min_gap;
-        if !cooldown.is_zero() {
-            let until = tokio::time::Instant::now() + cooldown;
+        round(&ctx, false).await;
+        if *stop.borrow() {
+            break;
+        }
+        // 一轮结束后的最小冷却间隔：期间到达的触发保留在队列中，
+        // 冷却结束后再合并触发下一轮，避免轮末立即引爆且不丢触发。
+        if !min_gap.is_zero() {
+            let until = tokio::time::Instant::now() + min_gap;
             loop {
                 if tokio::time::Instant::now() >= until {
                     break;
@@ -449,5 +454,51 @@ mod tests {
             failure_log_level(Transition::None, HealthStatus::Down, 2, 0),
             Some(LogLevel::Warn)
         );
+    }
+
+    #[tokio::test]
+    async fn trigger_runs_periodic_health_round() {
+        use crate::config::{Config, UpstreamConfig, UpstreamKind};
+        use crate::engine::state::StateStore;
+
+        let addr = upstream::mock::http_proxy("dTpw").await; // Basic u:p
+        let mut cfg = Config::default();
+        cfg.health.interval_secs = 3600;
+        cfg.health.timeout_secs = 1;
+        cfg.health.fail_threshold = 1;
+        cfg.health.success_threshold = 1;
+        cfg.health.test_url = "http://health.bench/health".into();
+        cfg.upstreams = vec![UpstreamConfig {
+            name: "mock".into(),
+            addr,
+            kind: UpstreamKind::Http,
+            priority: 1,
+            username: Some("u".into()),
+            password: Some("p".into()),
+        }];
+        let state = Arc::new(StateStore::new(&cfg));
+        let (health_tx, _health_rx) = mpsc::channel(1);
+        let ctx = EngineCtx::new(Arc::new(cfg), state.clone(), health_tx);
+        let (trigger_tx, trigger_rx) = mpsc::channel(1);
+        let (_manual_tx, manual_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run(ctx, trigger_rx, manual_rx, stop_rx));
+
+        trigger_tx.send(()).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = state.snapshot();
+            if snap.upstreams[0].checks_total > 0 {
+                assert_eq!(snap.upstreams[0].status, HealthStatus::Up);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "健康检查触发后未执行探测"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop_tx.send(true).ok();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }
