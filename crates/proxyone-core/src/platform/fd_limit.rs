@@ -10,7 +10,7 @@ pub fn soft_nofile_limit() -> Option<u64> {
             rlim_max: 0,
         };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
-            Some(lim.rlim_cur as u64)
+            Some(lim.rlim_cur)
         } else {
             None
         }

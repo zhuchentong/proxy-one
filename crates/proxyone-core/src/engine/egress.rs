@@ -462,9 +462,11 @@ mod imp {
         Ok(out)
     }
 
+    type NsCache = Option<(Instant, Vec<Ipv4Addr>)>;
+
     /// resolv.conf 短期缓存（30s），避免每次解析都读文件。
     fn nameservers() -> std::io::Result<Vec<Ipv4Addr>> {
-        static NS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Ipv4Addr>)>>> = OnceLock::new();
+        static NS_CACHE: OnceLock<Mutex<NsCache>> = OnceLock::new();
         let cache = NS_CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock()
             && let Some((at, list)) = guard.as_ref()

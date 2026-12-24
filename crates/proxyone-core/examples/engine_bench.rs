@@ -573,10 +573,10 @@ async fn wait_ready(engine: &EngineHandle) -> Result<SocketAddr, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let snap = engine.snapshot();
-        if snap.phase == Phase::Running {
-            if let Ok(addr) = snap.listen.parse::<SocketAddr>() {
-                return Ok(addr);
-            }
+        if snap.phase == Phase::Running
+            && let Ok(addr) = snap.listen.parse::<SocketAddr>()
+        {
+            return Ok(addr);
         }
         if snap.phase == Phase::BindFailed {
             return Err(format!("引擎监听失败: {}", snap.error.unwrap_or_default()));
@@ -1396,12 +1396,11 @@ async fn run_client(
                 if measured.len() >= args.iterations {
                     break;
                 }
-            } else if let Some(started) = measure_started {
-                if started.elapsed() >= Duration::from_secs(args.duration_secs)
-                    && !measured.is_empty()
-                {
-                    break;
-                }
+            } else if let Some(started) = measure_started
+                && started.elapsed() >= Duration::from_secs(args.duration_secs)
+                && !measured.is_empty()
+            {
+                break;
             }
         }
         if !warmup && measure_started.is_none() {
