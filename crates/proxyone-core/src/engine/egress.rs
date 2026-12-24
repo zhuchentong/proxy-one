@@ -14,8 +14,8 @@
 //! 0，[`connect_out`] 直通 tokio 原始路径。loopback 流量不受影响：Linux 的
 //! `local` 表（优先级 0）先于 fwmark 规则（5000）命中。
 
-use std::net::SocketAddr;
 use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -225,12 +225,18 @@ fn parse_a_answers(buf: &[u8]) -> Vec<Ipv4Addr> {
 
 /// 拆分 `host:port`（P1 仅 IPv4 语义；v6 字面量带括号时剥离括号）。
 pub(crate) fn split_host_port(addr: &str) -> std::io::Result<(&str, u16)> {
-    let (host, port) = addr
-        .rsplit_once(':')
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("地址缺少端口: {addr}")))?;
-    let port: u16 = port
-        .parse()
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("端口非法: {addr}")))?;
+    let (host, port) = addr.rsplit_once(':').ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("地址缺少端口: {addr}"),
+        )
+    })?;
+    let port: u16 = port.parse().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("端口非法: {addr}"),
+        )
+    })?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     Ok((host, port))
 }
@@ -243,7 +249,9 @@ mod imp {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::time::Duration;
 
-    use super::{build_query_a, egress_mark, parse_a_answers, DNS_PORT, DNS_TIMEOUT};
+    use super::{
+        DNS_PORT, DNS_TIMEOUT, build_query_a, egress_mark, parse_a_answers, split_host_port,
+    };
 
     const SO_MARK: libc::c_int = libc::SO_MARK;
 
@@ -409,9 +417,10 @@ mod imp {
         host: &str,
         bypass: bool,
     ) -> std::io::Result<Vec<Ipv4Addr>> {
+        let mark = bypass.then(egress_mark);
         let mut last: Option<std::io::Error> = None;
         for server in servers {
-            match dns_query_a(*server, host, bypass).await {
+            match dns_query_a(*server, host, mark).await {
                 Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
                 Ok(_) => {
                     last = Some(std::io::Error::new(
@@ -555,7 +564,7 @@ mod imp {
         #[test]
         fn udp_socket_unmarked_binds_random_port() {
             // mark=0：普通 socket 路径，应得到已绑定的非阻塞 UDP socket
-            let s = super::udp_socket_bound(SocketAddr::from(([127, 0, 0, 1], 53))).unwrap();
+            let s = super::super::udp_socket_bound(SocketAddr::from(([127, 0, 0, 1], 53))).unwrap();
             assert_ne!(s.local_addr().unwrap().port(), 0);
         }
     }
@@ -569,17 +578,19 @@ mod imp {
     use std::os::windows::io::FromRawSocket;
     use std::time::Duration;
 
-    use windows_sys::Win32::Networking::WinSock::{
-        closesocket, connect, socket, WSAGetLastError, WSAStartup, WSADATA, AF_INET, IN_ADDR,
-        IN_ADDR_0, IPPROTO_IP, SOCKADDR, SOCKADDR_IN, SOCKADDR_INET, SOCK_DGRAM, SOCK_STREAM,
-        SOCKET, SOCKET_ERROR,
-    };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-        GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, IN_ADDR, IN_ADDR_0, IPPROTO_IP, SOCK_DGRAM, SOCK_STREAM, SOCKADDR, SOCKADDR_IN,
+        SOCKADDR_INET, SOCKET, SOCKET_ERROR, WSADATA, WSAGetLastError, WSAStartup, closesocket,
+        connect, socket,
     };
 
-    use super::{build_query_a, egress_iface, parse_a_answers, split_host_port, DNS_PORT, DNS_TIMEOUT};
+    use super::{
+        DNS_PORT, DNS_TIMEOUT, build_query_a, egress_iface, parse_a_answers, split_host_port,
+    };
 
     /// 绑定物理出口：`IP_UNICAST_IF`（ifindex 需要 network byte order）。
     const IP_UNICAST_IF: i32 = 31;
@@ -608,7 +619,11 @@ mod imp {
     /// 新建 IPv4 socket；`bind_iface=true` 时绑定物理出口（IP_UNICAST_IF）。
     /// 回环目的地址跳过绑定：loopback 流量不过 TUN，强制绑定反而会破坏
     /// 到回环上游的连接。
-    fn new_bound_socket(kind: i32, bind_iface: bool, dst_loopback: bool) -> std::io::Result<SOCKET> {
+    fn new_bound_socket(
+        kind: i32,
+        bind_iface: bool,
+        dst_loopback: bool,
+    ) -> std::io::Result<SOCKET> {
         ensure_wsa_startup()?;
         let s = unsafe { socket(AF_INET as i32, kind, 0) };
         if s == SOCKET_ERROR as usize || s == 0 {
@@ -672,23 +687,23 @@ mod imp {
         let std_stream =
             tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
                 let s = new_bound_socket(SOCK_STREAM, true, loopback)?;
-            let rc = unsafe {
-                connect(
-                    s,
-                    &sa as *const SOCKADDR_IN as *const SOCKADDR,
-                    std::mem::size_of::<SOCKADDR_IN>() as i32,
-                )
-            };
-            if rc == SOCKET_ERROR {
-                let e = last_err();
-                unsafe { closesocket(s) };
-                return Err(e);
-            }
-            let stream = unsafe { std::net::TcpStream::from_raw_socket(s as u64) };
-            Ok(stream)
-        })
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))??;
+                let rc = unsafe {
+                    connect(
+                        s,
+                        &sa as *const SOCKADDR_IN as *const SOCKADDR,
+                        std::mem::size_of::<SOCKADDR_IN>() as i32,
+                    )
+                };
+                if rc == SOCKET_ERROR {
+                    let e = last_err();
+                    unsafe { closesocket(s) };
+                    return Err(e);
+                }
+                let stream = unsafe { std::net::TcpStream::from_raw_socket(s as u64) };
+                Ok(stream)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
         std_stream.set_nonblocking(true)?;
         tokio::net::TcpStream::from_std(std_stream)
     }
@@ -958,5 +973,4 @@ mod tests {
         assert!(split_host_port("no-port").is_err());
         assert!(split_host_port("h:bad").is_err());
     }
-
 }

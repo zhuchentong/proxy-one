@@ -9,15 +9,13 @@
 //! 运行（仓库根目录）：
 //! `cargo run --release -p proxyone-core --example udp_upstream_probe -- 127.0.0.1:7890
 //! time.cloudflare.com:123`
-#![cfg(target_os = "windows")]
-
 use std::time::Duration;
 
 use proxyone_core::config::{Config, UpstreamConfig};
 use proxyone_core::engine::EngineHandle;
 use proxyone_types::config::UpstreamKind;
-use socks5_impl::client::SocksDatagram;
 use socks5_impl::Address;
+use socks5_impl::client::SocksDatagram;
 use tokio::io::BufStream;
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -26,7 +24,9 @@ const LISTEN: &str = "127.0.0.1:18082";
 fn main() {
     let mut args = std::env::args().skip(1);
     let upstream = args.next().unwrap_or_else(|| "127.0.0.1:7890".into());
-    let target = args.next().unwrap_or_else(|| "time.cloudflare.com:123".into());
+    let target = args
+        .next()
+        .unwrap_or_else(|| "time.cloudflare.com:123".into());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -87,7 +87,10 @@ fn main() {
         let got = dg.recv_from(Duration::from_secs(6), &mut buf).await;
         let received = match got {
             Ok((n, from)) => {
-                println!("[3] 收到 UDP 应答 {n} 字节（from {from}），首字节 0x{:02x}", buf[0]);
+                println!(
+                    "[3] 收到 UDP 应答 {n} 字节（from {from}），首字节 0x{:02x}",
+                    buf[0]
+                );
                 n > 0
             }
             Err(e) => {
@@ -117,7 +120,11 @@ fn main() {
     std::thread::sleep(Duration::from_millis(300));
     println!(
         "\nUDP UPSTREAM PROBE: {}",
-        if ok { "PASSED（真实上游 UDP 往返成功）" } else { "未收到应答（见上方日志）" }
+        if ok {
+            "PASSED（真实上游 UDP 往返成功）"
+        } else {
+            "未收到应答（见上方日志）"
+        }
     );
     std::process::exit(if ok { 0 } else { 2 });
 }

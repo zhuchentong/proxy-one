@@ -69,6 +69,9 @@ mod tests {
         assert!(validate_listen("   ").is_err());
         assert!(validate_listen("127.0.0.1").is_err()); // 缺端口
         assert!(validate_listen("127.0.0.1:99999").is_err()); // 端口越界
-        assert!(validate_listen("no.such.host.invalid:8888").is_err());
+        assert!(validate_listen("127.0.0.1:notaport").is_err()); // 端口非数字
+        assert!(validate_listen("127.0.0.1:").is_err()); // 空端口
+        // 不测「无法解析的域名」：TUN/fake-IP 等环境会把任意域名合成解析成功，
+        // 这类断言依赖真实 DNS 行为，会随运行环境波动。
     }
 }
