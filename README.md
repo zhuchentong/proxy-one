@@ -78,7 +78,7 @@
 | 系统代理接管 | WinINet 注册表，快照/恢复/冲突保护 | 由 daemon 写 `~/.config/environment.d/proxyone.conf` 并即时刷新 systemd 用户环境，新启动的桌面/服务应用重启即生效，关闭即删除恢复 |
 | 开机启动 | HKCU Run 注册表 | XDG autostart `~/.config/autostart/proxyone.desktop`（sway 需会话内有 `dex -a`） |
 | 自动更新 | ✅ | ✅（Linux 侧为 rename 原子替换，更新后自动重授 TUN 文件能力） |
-| TUN 模式 | ✅（管理员运行后台服务；IPv4 TCP/DNS/UDP 透明代理，见下文） | ✅（IPv4 TCP/DNS/UDP 透明代理，需 `cap_net_admin`；见下文） |
+| TUN 模式 | ✅（管理员运行后台服务；IPv4 TCP/DNS/UDP 透明代理，见下文） | ✅（IPv4 TCP/DNS/UDP 透明代理，需 `cap_net_admin`，安装脚本同时授予 `cap_net_raw`；见下文） |
 | 后台常驻 | ✅ 每用户后台进程 `proxyone --daemon`（命名管道 IPC，GUI 启动时自动拉起，GUI 退出代理继续） | ✅ 拆分 `proxyone --daemon` + 桌面 GUI，由 `proxyone.service` 托管 |
 | 无界面模式 | ✅（`--daemon`，`--headless` 兼容别名） | ✅（`--daemon`，`--headless` 兼容别名） |
 | Chrome 插件（需安装脚本安装支持组件） | ✅（`install.ps1`） | ✅（`install.sh`，弹窗查看状态与开关操作） |
@@ -110,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 - 同时写入桌面项（`~/.local/share/applications/proxyone.desktop`），安装后即可在应用启动器（KRunner / rofi / wofi 等，如 Alt+Space 呼出）中搜索 `proxyone`；
 - 检测到可用的 systemd 用户实例时，安装脚本会生成并启用 `~/.config/systemd/user/proxyone.service`（`--no-service` 可跳过），让 `proxyone --daemon` 随用户管理器常驻（不依赖桌面登录）；启用 `Linger` 后未登录桌面也可代理，未启用时脚本会提示 `loginctl enable-linger`；检测到旧 `proxyone-headless.service` 时不会擅自停止，会打印迁移命令；
 - 默认同时安装 Chrome 插件支持组件 `proxyone-nmh` 并写入用户级 Chrome Host 清单（`--no-browser` 可跳过；支持 Beta / Dev 通道目录）；
-- 安装后自动尝试 `setcap cap_net_admin+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；更新后需重新授权（应用内「TUN 模式」页可一键授权并重启后台服务）；
+- 安装后自动尝试 `setcap cap_net_admin,cap_net_raw+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；更新后需重新授权（应用内「TUN 模式」页可一键授权并重启后台服务）；
 - 自动下载 GitHub Releases 最新版并校验 sha256；下载遵循 `https_proxy` 环境变量，网络受限时设置代理后重试即可；
 - 需较新发行版（glibc ≥ 2.35、OpenSSL 3），安装后自动检查缺失动态库并提示；
 - 卸载：`systemctl --user disable --now proxyone.service`，删除安装的可执行文件、桌面项与 `~/.config/systemd/user/proxyone.service`；若安装过 Chrome 插件支持组件，同时删除 `proxyone-nmh` 与对应的 Chrome Host 清单。
@@ -226,7 +226,7 @@ curl -x socks5h://127.0.0.1:8888 https://www.google.com
 | --- | --- |
 | 通用 | 监听地址（保存前校验 `host:port` 可解析性）、深色主题、转发日志、系统代理、开机启动、自动检查更新、打开日志目录、打开配置所在目录；「前往转发规则」跳转直连目标配置 |
 | 健康检查 | 检查间隔、单次超时、连续失败/成功阈值、测试 URL |
-| TUN 模式（独立页） | TUN 开关（与系统代理互斥）、权限状态与授权入口（Linux：`cap_net_admin` 授权按钮与手动命令提示；Windows：「以管理员启动后台服务（UAC）」）、会话/超时设置、绕过 TUN 地址列表（仅 IPv4 单地址 `/32`，保存自动规范化并去重） |
+| TUN 模式（独立页） | TUN 开关（与系统代理互斥）、权限状态与授权入口（Linux：`cap_net_admin,cap_net_raw` 授权按钮与手动命令提示；Windows：「以管理员启动后台服务（UAC）」）、会话/超时设置、绕过 TUN 地址列表（仅 IPv4 单地址 `/32`，保存自动规范化并去重） |
 | 关于与更新 | 当前版本、检查更新、下载进度、重启并完成更新 |
 
 ## Chrome 插件
@@ -293,7 +293,7 @@ TUN 模式通过虚拟网卡全局接管本机 IPv4 流量（TCP 与 DNS），�
 - **开关**：独立「TUN 模式」页或托盘右键菜单「TUN 模式」；切换后自动重启引擎生效。同一页面可调整会话上限、TCP/UDP 空闲超时，以及编辑「绕过 TUN 的地址」列表（仅 IPv4 单地址 `/32`，保存时自动规范化去重）。daemon 以持久化配置中的 `[tun].enabled` 为准。
 - **绕过地址**：`[tun].bypass_cidrs` 仅接受 IPv4 单地址并保存为 `IP/32`。原本已有经原网关、原物理接口的 `/32` 路由会直接复用并保留；同目标存在经其他接口或下一跳的冲突路由时拒绝覆盖；TUN 关闭时只撤销 ProxyOne 本轮新安装的路由。Windows 托盘与页面共享 daemon 已确认的开关状态，未提权点击托盘时会把窗口带回并显示失败原因。
 - **权限**：
-  - **Linux（`cap_net_admin`）**：创建 TUN 设备与写入路由/nft 规则需要该能力。二选一：`install.sh` 安装时自动执行 `setcap cap_net_admin+eip <可执行文件>`；或点击「TUN 模式」页「授权 TUN 权限」按钮在桌面 GUI 会话中调用 `grant_tun_cap_at()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin+eip <路径>`），成功后自动重启后台服务使新 filecap 生效。自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。
+  - **Linux（`cap_net_admin,cap_net_raw`）**：创建 TUN 设备与写入路由/nft 规则需要 `cap_net_admin`；`cap_net_raw` 用于 ICMP 直连转发的 raw socket 回退。二选一：`install.sh` 安装时自动执行 `setcap cap_net_admin,cap_net_raw+eip <可执行文件>`；或点击「TUN 模式」页「授权 TUN 权限」按钮在桌面 GUI 会话中调用 `grant_tun_cap_at()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin,cap_net_raw+eip <路径>`），成功后自动重启后台服务使新 filecap 生效。自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。
   - **Windows（管理员令牌）**：TUN 数据面运行在后台服务进程内（wintun），创建适配器与写入路由需要管理员权限。在桌面端「TUN 模式」页点击「以管理员启动后台服务（UAC）」后启用 TUN；未提权时 TUN 开关不可用并给出提示。
 - **环境要求与提示**：Linux 需要 `/dev/net/tun`（缺失时拒绝启用并提示 `modprobe tun`）；Windows 需要 `wintun.dll`（随发行包提供，与程序同目录或位于 `System32`）。启动时若检测到 systemd-resolved stub（`127.0.0.53`）或存在全局 IPv6 默认路由，会分别记录 WARN 提示。当前数据面仅接管 IPv4（IPv6 未接管）；TUN 内 UDP 仅支持未分片 IPv4 报文（`FRAG≠0` 丢弃；目标端口 53 由 virtual DNS 接管）。
 - **上游豁免（防环路）**：TUN 开启后本机回环上游的出站也必须绕过 TUN，否则会形成环路：
@@ -313,6 +313,7 @@ fake_ip_pool = "198.18.0.0/15"
 ipv6_enabled = false         # 预留；当前仅接管 IPv4
 udp_enabled = true           # TUN 内 UDP 转发（SOCKS5 UDP ASSOCIATE）；false 时回 0x07，QUIC 等回落 TCP
 udp_timeout = 10             # UDP NAT 会话空闲超时（秒，3–300）
+icmp_forward = false         # Linux：允许真实单播 IPv4 ICMP Echo Request 直连转发；默认仅本地合成应答
 max_sessions = 200           # tun2proxy TCP/UDP 共享会话上限（1–4096）
 tcp_timeout_secs = 600       # tun2proxy TCP 会话空闲超时（秒，30–86400）
 fwmark = 666
@@ -322,7 +323,7 @@ drain_secs = 10
 # bypass_cidrs = ["39.107.90.188/32"]
 ```
 
-**已知边界**：IPv6 数据面未接管（当前仅 IPv4）；不转发 ICMP（ping/traceroute 在 TUN 模式下不通，此类原始报文日志已在桥接层过滤），TUN 内 UDP 不支持分片报文（`FRAG≠0` 丢弃）与目标 53 端口，http 上游不参与 UDP 转发，CF 优选规则在 UDP 上按上游优先级链处理；Linux 链式本地代理（上游再把流量转给另一个本机进程，如 fmclient）时实际出站进程不在豁免中，自检失败会回滚并拒绝启用；同用户带 filecap/setuid 的上游进程无法通过 `/proc/<pid>/fd` 识别，拒绝启用；Windows 回环上游基于节点连接嗅探，UDP 类节点（hysteria/tuic 等）或上游空闲时可能暂不转发，有流量后自动补；上游短暂不可用时失败请求触发的健康检查已合并并带最小冷却间隔，避免短时高频探测风暴；无需/不提供 root 后台服务。
+**已知边界**：IPv6 数据面未接管（当前仅 IPv4）；ICMP 仅处理 IPv4 Echo Request（fake-IP/非单播目标本地合成 Echo Reply；Linux 开启 `tun.icmp_forward` 时真实单播 IPv4 可直连转发，失败降级合成；ICMP 不走代理/分流；合成应答延迟不代表真实 RTT；ICMPv6 未支持），TUN 内 UDP 不支持分片报文（`FRAG≠0` 丢弃）与目标 53 端口，http 上游不参与 UDP 转发，CF 优选规则在 UDP 上按上游优先级链处理；Linux 链式本地代理（上游再把流量转给另一个本机进程，如 fmclient）时实际出站进程不在豁免中，自检失败会回滚并拒绝启用；同用户带 filecap/setuid 的上游进程无法通过 `/proc/<pid>/fd` 识别，拒绝启用；Windows 回环上游基于节点连接嗅探，UDP 类节点（hysteria/tuic 等）或上游空闲时可能暂不转发，有流量后自动补；上游短暂不可用时失败请求触发的健康检查已合并并带最小冷却间隔，避免短时高频探测风暴；无需/不提供 root 后台服务。
 
 ## 自动分流（gfwlist + GeoData）
 
@@ -360,7 +361,7 @@ drain_secs = 10
 - **更新源**：GitHub Releases（仓库取自 `Cargo.toml` 的 `repository` 字段），仅使用 latest release，预发布版本不会推送给用户。
 - **下载通道**：引擎运行时优先经本网关自身转发下载，享受上游故障切换保护；失败自动回退直连。
 - **完整性校验**：Content-Length 长度、`sha256` 校验和、PE 文件头三重校验全部通过后才落盘。
-- **原子替换**：Windows 利用「允许改名运行中的 exe」完成 `当前 exe → .old`、`.new → 当前名` 的原子交换，Linux 为 rename 覆盖；Linux 替换前若旧可执行文件带 `cap_net_admin`，替换后自动重新 `setcap` 恢复 TUN 权限（失败不阻断更新，可在应用内重新授权）。Linux 后台 daemon 在替换后以约定非零退出码退出，由 `proxyone.service` 的 `Restart=on-failure` 拉起新二进制（手动模式保留 `--updated` 交接）；替换前先恢复系统代理、停止引擎/TUN，新实例按持久化意图自动重新接管。桌面 GUI 会检测后台版本/实例变化并提示一键重启界面，保留未保存草稿。
+- **原子替换**：Windows 利用「允许改名运行中的 exe」完成 `当前 exe → .old`、`.new → 当前名` 的原子交换，Linux 为 rename 覆盖；Linux 替换前若旧可执行文件带 `cap_net_admin`/`cap_net_raw`，替换后自动重新 `setcap` 恢复 TUN 权限（失败不阻断更新，可在应用内重新授权）。Linux 后台 daemon 在替换后以约定非零退出码退出，由 `proxyone.service` 的 `Restart=on-failure` 拉起新二进制（手动模式保留 `--updated` 交接）；替换前先恢复系统代理、停止引擎/TUN，新实例按持久化意图自动重新接管。桌面 GUI 会检测后台版本/实例变化并提示一键重启界面，保留未保存草稿。
 - **回滚**：`.old` 保留上一版本；exe 目录只读等异常时更新中止并给出提示，也可手动将 `.old` 改回。
 - **协议握手**：GUI 与 daemon 建立 IPC 时校验协议版本；不兼容时显示错误并禁止写入配置，提示重启界面。
 - 检查 / 下载失败仅轻提示或静默处理，不影响代理主功能。
@@ -530,7 +531,7 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
       instance_windows.rs   单实例锁（Windows）：命名互斥量 Global\<name>-<用户SID>
       daemon_launch_*.rs    拉起后台 daemon：Linux systemctl --user start；Windows 无窗口 spawn proxyone.exe --daemon
       instance_linux.rs     单实例锁（Linux）：data_dir 锁文件 + flock
-      tun_auth_linux.rs / tun_auth_stub.rs  TUN 权限（cap_net_admin）检测、按需授权与更新后重授
+      tun_auth_linux.rs / tun_auth_stub.rs  TUN 权限（cap_net_admin,cap_net_raw）检测、按需授权与更新后重授
       tun_embed.rs      tun2proxy 数据面嵌入（TUN 转发内核会话生命周期）
       tun_routes_linux.rs / tun_routes_spec.rs / tun_routes_stub.rs  TUN 拆分路由规格与 Linux rtnetlink 安装/回滚
       tun_exempt.rs / tun_exempt_linux.rs  回环上游出站豁免：进程/cgroup 识别、nft 规则与监听刷新
@@ -651,8 +652,8 @@ pnpm zip          # 输出 .output/proxyone-extension-<版本>-chrome.zip
 - Linux 托盘依赖会话内的 SNI 托盘宿主（waybar tray 模块、KDE 等）；无宿主时降级为无托盘
 - Linux 系统代理为 environment.d 片段，切换后新启动的桌面/服务应用即生效（终端内应用需重登），不支持已运行程序的即时接管
 - 默认 8s 间隔的健康检查对每个上游每天约 1 万次 204 探测，量级无害；如需调整可在 GUI 修改检查间隔
-- **TUN 模式**：Linux / Windows 均仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）。Linux 回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin` 权限，更新后自动重授失败时需手动重授；不提供 root 后台服务。Windows 回环上游豁免依赖已建立的 TCP 节点连接嗅探，UDP 类节点（hysteria/tuic 等）或空闲上游可能暂不转发，待其连接可被观察后自动补上；全隧道 WireGuard/VPN 适配器已接管默认路由时会被 TUN 冲突预检拒绝。外部 VPN 客户端（如 WireGuard Tunnel）可能在 ProxyOne 启用 TUN 后重写其 endpoint 的 `/32` 路由指向 TUN；静态 bypass 当前只在启用前安装、运行期不持续重新主张，因此该动态共存场景尚未保证。Windows 进程被强制终止后，ProxyOne 安装的 bypass `/32` 路由可能作为无害的直连主机路由残留，需手动移除或重启系统。
-- **单二进制 filecap 边界**：当前 Linux 首版 GUI 与 daemon 共用同一可执行文件，文件级 `cap_net_admin` 也会被 GUI 进程继承（受信任本地程序，不含远程内容）；后续可拆出无 GUI 的 daemon 专用二进制收敛边界
+- **TUN 模式**：Linux / Windows 均仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）。Linux 回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin`（ICMP raw socket 回退另需 `cap_net_raw`）权限，更新后自动重授失败时需手动重授；不提供 root 后台服务。Windows 回环上游豁免依赖已建立的 TCP 节点连接嗅探，UDP 类节点（hysteria/tuic 等）或空闲上游可能暂不转发，待其连接可被观察后自动补上；全隧道 WireGuard/VPN 适配器已接管默认路由时会被 TUN 冲突预检拒绝。外部 VPN 客户端（如 WireGuard Tunnel）可能在 ProxyOne 启用 TUN 后重写其 endpoint 的 `/32` 路由指向 TUN；静态 bypass 当前只在启用前安装、运行期不持续重新主张，因此该动态共存场景尚未保证。Windows 进程被强制终止后，ProxyOne 安装的 bypass `/32` 路由可能作为无害的直连主机路由残留，需手动移除或重启系统。
+- **单二进制 filecap 边界**：当前 Linux 首版 GUI 与 daemon 共用同一可执行文件，文件级 `cap_net_admin,cap_net_raw` 也会被 GUI 进程继承（受信任本地程序，不含远程内容）；`cap_net_raw` 用于 ICMP raw socket 回退，扩大权限边界；后续可拆出无 GUI 的 daemon 专用二进制收敛边界
 - **Windows 后台服务范围**：每用户后台进程（登录后由 GUI / 开机启动项拉起），不提供 Windows 服务（未登录时常驻）；TUN 数据面随后台 daemon 运行，需通过 UAC 以管理员身份启动该 daemon；`proxyone.service` 不会自动停止旧 `proxyone-headless.service`（需按提示手动迁移）
 - **Chrome 插件**：支持 Linux / Windows 桌面端 v0.4.0+ 与本机后台服务；插件支持组件（`proxyone-nmh`）和 Chrome Host 清单 / 注册表项不随应用内自动更新，桌面端升级后需重新运行安装脚本；自定义 Chrome 用户数据目录需手动放置清单
 

@@ -42,7 +42,9 @@ pub use {
     traffic_status::{TrafficStatus, tun2proxy_set_traffic_status_callback},
 };
 
-pub use general_api::general_run_async;
+pub use icmp::IcmpOptions;
+
+pub use general_api::{general_run_async, general_run_async_with_icmp};
 
 pub const FORCE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -54,6 +56,7 @@ mod dump_logger;
 mod error;
 mod general_api;
 mod http;
+mod icmp;
 mod no_proxy;
 mod proxy_handler;
 mod session_info;
@@ -363,6 +366,19 @@ pub async fn run<D>(device: D, mtu: u16, args: Args, shutdown_token: Cancellatio
 where
     D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    run_with_icmp(device, mtu, args, shutdown_token, IcmpOptions::default()).await
+}
+
+pub async fn run_with_icmp<D>(
+    device: D,
+    mtu: u16,
+    args: Args,
+    shutdown_token: CancellationToken,
+    icmp_options: IcmpOptions,
+) -> crate::Result<usize>
+where
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     log::info!("{} {} starting...", env!("CARGO_PKG_NAME"), version_info!());
 
     let server_addr = if let Some(addr) = args.proxy.addr.as_ref() {
@@ -379,6 +395,9 @@ where
     let dns_addr = args.dns_addr;
     let ipv6_enabled = args.ipv6_enabled;
     let virtual_dns_forwards = Arc::new(tokio::sync::Semaphore::new(VIRTUAL_DNS_MAX_FORWARDS));
+    let icmp_limiter = Arc::new(icmp::IcmpLimiter::new());
+    let icmp_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let virtual_dns_pool = args.virtual_dns_pool.clone();
     let virtual_dns = if args.dns == ArgDns::Virtual {
         Some(Arc::new(Mutex::new(VirtualDns::new(args.virtual_dns_pool))))
     } else {
@@ -601,8 +620,70 @@ where
                 }
             }
             IpStackStream::UnknownTransport(u) => {
-                let len = u.payload().len();
-                log::info!("#0 unhandled transport - Ip Protocol {:?}, length {}", u.ip_protocol(), len);
+                match icmp::classify(&u, &virtual_dns_pool, icmp_options) {
+                    None => {
+                        let len = u.payload().len();
+                        log::info!("#0 unhandled transport - Ip Protocol {:?}, length {}", u.ip_protocol(), len);
+                    }
+                    Some(icmp::IcmpAction::Synthetic(reply)) => {
+                        if !icmp_limiter.allow() {
+                            icmp::log_throttled("ICMP 速率限制：丢弃合成应答");
+                            continue;
+                        }
+                        if let Err(err) = u.send(reply) {
+                            log::debug!("send synthetic ICMP reply failed: {err}");
+                        }
+                    }
+                    Some(icmp::IcmpAction::Forward(payload)) => {
+                        if !icmp_limiter.allow() {
+                            icmp::log_throttled("ICMP 速率限制：丢弃直连转发");
+                            continue;
+                        }
+                        let dst = match u.dst_addr() {
+                            IpAddr::V4(ip) => ip,
+                            IpAddr::V6(_) => {
+                                icmp::log_throttled("ICMPv6 未支持，丢弃");
+                                continue;
+                            }
+                        };
+                        let Some(guard) = icmp::PendingGuard::try_acquire(
+                            &icmp_pending,
+                            icmp::MAX_ICMP_PENDING,
+                        ) else {
+                            icmp::log_throttled("ICMP pending 任务已达上限，丢弃");
+                            continue;
+                        };
+                        let mark = icmp_options.egress_mark;
+                        session_tasks.spawn(async move {
+                            let _guard = guard;
+                            let original = payload.clone();
+                            let reply = tokio::task::spawn_blocking(move || {
+                                icmp::forward_ipv4(&payload, dst, mark)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            match reply {
+                                Some(reply) => {
+                                    if let Err(err) = u.send(reply) {
+                                        log::debug!("send forwarded ICMP reply failed: {err}");
+                                    }
+                                }
+                                None => {
+                                    icmp::log_throttled(
+                                        "ICMP 直连转发失败，降级为合成应答",
+                                    );
+                                    if let Some(reply) = icmp::echo_reply(&original) {
+                                        let _ = u.send(reply);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Some(icmp::IcmpAction::Drop(reason)) => {
+                        icmp::log_throttled(reason);
+                    }
+                }
                 continue;
             }
             IpStackStream::UnknownNetwork(pkt) => {

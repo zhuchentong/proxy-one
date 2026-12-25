@@ -529,6 +529,10 @@ pub struct TunConfig {
         skip_serializing_if = "is_default_udp_timeout"
     )]
     pub udp_timeout: u64,
+    /// 是否允许真实单播 IPv4 ICMP Echo Request 直连转发（仅 Linux 生效；
+    /// 默认 false：fake-IP/非单播仍本地合成应答，真实单播丢弃）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub icmp_forward: bool,
     /// 本地进程旁路标记：出站 socket 打此 mark 后经 `route_table` 走原默认路由。
     #[serde(default = "d_tun_fwmark")]
     pub fwmark: u32,
@@ -566,6 +570,7 @@ impl Default for TunConfig {
             ipv6_enabled: false,
             udp_enabled: d_true(),
             udp_timeout: d_tun_udp_timeout(),
+            icmp_forward: false,
             fwmark: d_tun_fwmark(),
             route_table: d_tun_table(),
             bypass_cidrs: Vec::new(),

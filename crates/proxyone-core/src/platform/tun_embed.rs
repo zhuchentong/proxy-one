@@ -30,6 +30,10 @@ pub struct TunEmbedSpec {
     pub tcp_timeout_secs: u64,
     /// tun2proxy UDP 会话空闲超时（秒）。
     pub udp_timeout_secs: u64,
+    /// 是否允许真实单播 IPv4 ICMP 直连转发（仅 Linux 生效）。
+    pub icmp_forward: bool,
+    /// Linux 直连 ICMP socket 的 SO_MARK（0 表示不直连）。
+    pub icmp_mark: u32,
 }
 
 /// 进程是否具备创建 TUN 设备 / 改路由所需能力。
@@ -211,7 +215,21 @@ pub async fn start(
     let run_token = token.clone();
     let run_spec = spec.clone();
     let join = tokio::spawn(async move {
-        let n = tun2proxy::general_run_async(args, run_spec.mtu, false, run_token).await;
+        let n = tun2proxy::general_run_async_with_icmp(
+            args,
+            run_spec.mtu,
+            false,
+            run_token,
+            tun2proxy::IcmpOptions {
+                forward: run_spec.icmp_forward && cfg!(target_os = "linux"),
+                egress_mark: if cfg!(target_os = "linux") {
+                    run_spec.icmp_mark
+                } else {
+                    0
+                },
+            },
+        )
+        .await;
         if let Some(f) = LOGGER_TARGET.lock().unwrap().as_ref() {
             match &n {
                 Ok(sessions) => f(&format!("TUN 数据面已停止（共 {sessions} 个会话）")),
@@ -284,6 +302,8 @@ mod tests {
             max_sessions: 512,
             tcp_timeout_secs: 120,
             udp_timeout_secs: 45,
+            icmp_forward: false,
+            icmp_mark: 0,
         };
         let args = build_args(&spec).unwrap();
         assert_eq!(args.max_sessions, 512);

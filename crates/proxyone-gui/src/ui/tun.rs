@@ -82,9 +82,9 @@ impl App {
             } else if self.tun_cap_disk {
                 ui.label(
                     egui::RichText::new(if remote {
-                        "已授予 cap_net_admin，重启后台服务后生效"
+                        "已授予 TUN 权限，重启后台服务后生效"
                     } else {
-                        "已授予 cap_net_admin，重启 proxyone 后生效"
+                        "已授予 TUN 权限，重启 proxyone 后生效"
                     })
                     .size(SZ_SMALL)
                     .color(p.tone(Tone::Warning).fg),
@@ -162,7 +162,7 @@ impl App {
                                     proxyone_core::platform::tun_auth::file_has_tun_cap(&exe);
                                 if self.engine.is_remote() {
                                     self.notify((
-                                        "已授予 cap_net_admin，正在重启后台服务以生效…".into(),
+                                        "已授予 TUN 权限（cap_net_admin,cap_net_raw），正在重启后台服务以生效…".into(),
                                         p.tone(Tone::Success).fg,
                                     ));
                                     if let Err(e) = self.engine.restart_daemon() {
@@ -178,7 +178,7 @@ impl App {
                                     self.tun_cap =
                                         proxyone_core::platform::tun_embed::has_cap_net_admin();
                                     self.notify((
-                                        "已授予 cap_net_admin，重启 proxyone 后生效".into(),
+                                        "已授予 TUN 权限（cap_net_admin,cap_net_raw），重启 proxyone 后生效".into(),
                                         p.tone(Tone::Success).fg,
                                     ));
                                 }
@@ -203,7 +203,7 @@ impl App {
             #[cfg(not(windows))]
             ui.label(
                 egui::RichText::new(
-                    "TUN 需要可执行文件带 cap_net_admin；自动更新会替换可执行文件，更新后需重新授权（或在重启后回此页点击授权）",
+                    "TUN 需要可执行文件带 cap_net_admin,cap_net_raw；自动更新会替换可执行文件，更新后需重新授权（或在重启后回此页点击授权）",
                 )
                 .size(SZ_CAPTION)
                 .color(p.text_muted),
@@ -249,6 +249,26 @@ impl App {
                 .size(SZ_CAPTION)
                 .color(p.text_muted),
             );
+            ui.add_space(SPACE_SM);
+            if cfg!(target_os = "linux") {
+                let mut icmp_forward = self.cfg.tun.icmp_forward;
+                if switch_row(
+                    ui,
+                    self.dark,
+                    "ICMP 直连转发（Linux）",
+                    "允许真实单播 IPv4 ping 直连；fake-IP/非单播目标始终本地合成应答；ICMP 不走代理与分流",
+                    &mut icmp_forward,
+                ) {
+                    self.cfg.tun.icmp_forward = icmp_forward;
+                    self.dirty = true;
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new("当前平台仅支持合成 ICMP Echo Reply，不支持 ICMP 直连转发")
+                        .size(SZ_CAPTION)
+                        .color(p.text_muted),
+                );
+            }
         });
     }
 

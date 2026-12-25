@@ -1,18 +1,21 @@
-//! TUN 权限（`cap_net_admin`）检查与按需授权（Linux）。
+//! TUN 权限（`cap_net_admin,cap_net_raw`）检查与按需授权（Linux）。
 //!
 //! - 当前进程是否具备能力：由 [`super::tun_embed::has_cap_net_admin`] 实测；
 //! - 可执行文件是否带 filecap：直接读 `security.capability` xattr，供 UI 在
 //!   授权后提示「重启生效」；
-//! - 授权：对当前可执行文件执行 `setcap cap_net_admin+eip`（root 直接执行，
-//!   否则依次尝试免密 `sudo -n` 与图形化 `pkexec`）。
+//! - 授权：对当前可执行文件执行 `setcap cap_net_admin,cap_net_raw+eip`（root
+//!   直接执行，否则依次尝试免密 `sudo -n` 与图形化 `pkexec`）。`cap_net_raw`
+//!   用于非特权 ping socket 不可用时的 ICMP raw socket 回退；缺少它时 TUN 仍可
+//!   正常工作，但 ICMP 直连转发自动降级为合成应答。
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const CAP_SPEC: &str = "cap_net_admin+eip";
+const CAP_SPEC: &str = "cap_net_admin,cap_net_raw+eip";
 const CAP_NET_ADMIN_BIT: u32 = 12;
+const CAP_NET_RAW_BIT: u32 = 13;
 
 pub fn supported() -> bool {
     true
@@ -25,9 +28,16 @@ pub fn binary_has_tun_cap() -> bool {
 
 /// 指定路径的可执行文件是否带 `cap_net_admin` 的 filecap。
 pub fn file_has_tun_cap(path: &Path) -> bool {
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+    cap_xattr(path).is_some_and(|buf| xattr_has_cap(&buf, CAP_NET_ADMIN_BIT))
+}
+
+/// 指定路径的可执行文件是否带 `cap_net_raw` 的 filecap（ICMP raw 回退能力）。
+pub fn file_has_icmp_raw_cap(path: &Path) -> bool {
+    cap_xattr(path).is_some_and(|buf| xattr_has_cap(&buf, CAP_NET_RAW_BIT))
+}
+
+fn cap_xattr(path: &Path) -> Option<Vec<u8>> {
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut buf = [0u8; 64];
     let name = c"security.capability";
     let n = unsafe {
@@ -39,14 +49,14 @@ pub fn file_has_tun_cap(path: &Path) -> bool {
         )
     };
     if n < 0 {
-        return false;
+        return None;
     }
-    xattr_has_tun_cap(&buf[..n as usize])
+    Some(buf[..n as usize].to_vec())
 }
 
-/// 解析 `security.capability` xattr：要求有效位（effective）与
-/// CAP_NET_ADMIN 的 permitted 位同时置位。
-fn xattr_has_tun_cap(buf: &[u8]) -> bool {
+/// 解析 `security.capability` xattr：要求有效位（effective）与指定 capability 的
+/// permitted 位同时置位。
+fn xattr_has_cap(buf: &[u8], bit: u32) -> bool {
     if buf.len() < 20 {
         return false;
     }
@@ -57,7 +67,12 @@ fn xattr_has_tun_cap(buf: &[u8]) -> bool {
         return false;
     }
     let permitted = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
-    permitted & (1 << CAP_NET_ADMIN_BIT) != 0
+    permitted & (1 << bit) != 0
+}
+
+#[cfg(test)]
+fn xattr_has_tun_cap(buf: &[u8]) -> bool {
+    xattr_has_cap(buf, CAP_NET_ADMIN_BIT)
 }
 
 /// 用户可复制的授权命令。
@@ -123,11 +138,11 @@ fn clean_env(cmd: &mut Command) {
 }
 
 fn verify(exe: &Path) -> Result<(), String> {
-    if file_has_tun_cap(exe) {
+    if file_has_tun_cap(exe) && file_has_icmp_raw_cap(exe) {
         Ok(())
     } else {
         Err(format!(
-            "setcap 已执行但文件仍未带 {CAP_SPEC}（文件系统可能不支持扩展属性）"
+            "setcap 已执行但文件仍未带完整能力 {CAP_SPEC}（文件系统可能不支持扩展属性）"
         ))
     }
 }
@@ -135,7 +150,7 @@ fn verify(exe: &Path) -> Result<(), String> {
 /// 对指定安装路径授权（GUI 启动时缓存路径，避免二进制被替换后
 /// `current_exe()` 返回带 ` (deleted)` 的失效路径）。
 pub fn grant_tun_cap_at(exe: &Path) -> Result<(), String> {
-    if file_has_tun_cap(exe) {
+    if file_has_tun_cap(exe) && file_has_icmp_raw_cap(exe) {
         return Ok(());
     }
     let setcap = find_setcap().ok_or_else(|| {
@@ -183,7 +198,7 @@ pub fn grant_tun_cap_at(exe: &Path) -> Result<(), String> {
 /// 自动更新替换可执行文件后尝试非交互重新授权（只用 root 或免密 sudo，
 /// 不弹窗；失败时由新实例在设置页提示用户手动授权）。
 pub fn regrant_exe(exe: &Path) -> Result<(), String> {
-    if file_has_tun_cap(exe) {
+    if file_has_tun_cap(exe) && file_has_icmp_raw_cap(exe) {
         return Ok(());
     }
     let setcap = find_setcap().ok_or_else(|| "未找到 setcap 命令".to_string())?;
@@ -222,6 +237,14 @@ mod tests {
         // 没有 CAP_NET_ADMIN
         let other = cap_buf(0x0200_0001, 1 << 10);
         assert!(!xattr_has_tun_cap(&other));
+        // CAP_NET_ADMIN + CAP_NET_RAW
+        let both = cap_buf(
+            0x0200_0001,
+            (1 << CAP_NET_ADMIN_BIT) | (1 << CAP_NET_RAW_BIT),
+        );
+        assert!(xattr_has_cap(&both, CAP_NET_ADMIN_BIT));
+        assert!(xattr_has_cap(&both, CAP_NET_RAW_BIT));
+        assert!(!xattr_has_cap(&good, CAP_NET_RAW_BIT));
         // 旧版/未知 magic
         let bad = cap_buf(0x0100_0001, 1 << CAP_NET_ADMIN_BIT);
         assert!(!xattr_has_tun_cap(&bad));
@@ -249,6 +272,7 @@ mod tests {
         assert!(!file_has_tun_cap(&p));
         regrant_exe(&p).unwrap();
         assert!(file_has_tun_cap(&p));
+        assert!(file_has_icmp_raw_cap(&p));
         let _ = std::fs::remove_file(&p);
     }
 }

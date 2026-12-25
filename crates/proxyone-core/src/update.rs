@@ -425,13 +425,15 @@ mod tests {
         let new = dir.join("proxyone.new");
         std::fs::write(&cur, b"old").unwrap();
         std::fs::write(&new, b"new").unwrap();
-        // 旧版本文件带 cap_net_admin
+        // 旧版本文件带 cap_net_admin,cap_net_raw
         crate::platform::tun_auth::regrant_exe(&cur).unwrap();
         assert!(crate::platform::tun_auth::file_has_tun_cap(&cur));
+        assert!(crate::platform::tun_auth::file_has_icmp_raw_cap(&cur));
         // 模拟下载的新文件（无 cap）原子替换后自动恢复 filecap
         replace_exe(&cur, &new).unwrap();
         assert_eq!(std::fs::read(&cur).unwrap(), b"new");
         assert!(crate::platform::tun_auth::file_has_tun_cap(&cur));
+        assert!(crate::platform::tun_auth::file_has_icmp_raw_cap(&cur));
 
         // 旧文件本就没有 cap 时不额外授予
         let cur2 = dir.join("proxyone2");

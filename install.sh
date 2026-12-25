@@ -15,7 +15,7 @@
 #   - 安装后用 ldd 冒烟检查缺失动态库（本程序需 glibc >= 2.35 与 OpenSSL 3）；
 #   - 同时写入 XDG 桌面项（默认 ~/.local/share/applications/proxyone.desktop），
 #     应用启动器（KRunner / rofi / wofi 等，Alt+Space 呼出）即可搜索到 proxyone；
-#   - 自动尝试 setcap cap_net_admin+eip 授予 TUN 模式所需权限（失败会提示手动命令）；
+#   - 自动尝试 setcap cap_net_admin,cap_net_raw+eip 授予 TUN 模式所需权限（失败会提示手动命令）；
 #   - 检测到可用的 systemd 用户实例时生成并启用 proxyone.service（--daemon），
 #     --no-service 可跳过；检测到旧 proxyone-headless.service 时只提示迁移，不擅自停机；
 #   - 默认安装 Chrome 插件支持组件 proxyone-nmh 并写入用户级 Chrome Host 清单
@@ -38,7 +38,7 @@ usage() {
 选项:
   --prefix DIR   安装到 DIR/bin/proxyone（默认 ~/.local）
   --system       安装到 /usr/local/bin（需要 sudo/root 权限）
-  --no-setcap    跳过自动授予 TUN 权限（cap_net_admin）
+  --no-setcap    跳过自动授予 TUN 权限（cap_net_admin,cap_net_raw）
   --no-service   跳过 systemd 用户服务（proxyone.service）的生成与启用
   --no-browser   跳过 Chrome 插件支持组件（proxyone-nmh）与 Chrome Host 清单安装
   -h, --help     显示本帮助
@@ -265,21 +265,21 @@ install_to "${TMP_DL}/${ASSET}" "$INSTALL_DIR" 755 "proxyone"
 # 相对 --prefix 也要保证后续清单里的路径是绝对路径
 INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
 
-# ---------------------------------------------------------------- TUN 权限（cap_net_admin）
+# ---------------------------------------------------------------- TUN 权限（cap_net_admin,cap_net_raw）
 if [ "$SETCAP" -eq 1 ]; then
-  log "授予 TUN 权限（cap_net_admin）"
+  log "授予 TUN 权限（cap_net_admin,cap_net_raw）"
   CAP_OK=0
   CAP_ERR=""
   if ! command -v setcap >/dev/null 2>&1; then
     CAP_ERR="未找到 setcap 命令（请安装 libcap）"
   elif [ "$(id -u)" -eq 0 ]; then
-    if setcap cap_net_admin+eip "$INSTALL_DIR/proxyone" 2>/dev/null; then
+    if setcap cap_net_admin,cap_net_raw+eip "$INSTALL_DIR/proxyone" 2>/dev/null; then
       CAP_OK=1
     else
       CAP_ERR="setcap 执行失败（文件系统可能不支持扩展属性）"
     fi
   elif command -v sudo >/dev/null 2>&1; then
-    if sudo setcap cap_net_admin+eip "$INSTALL_DIR/proxyone"; then
+    if sudo setcap cap_net_admin,cap_net_raw+eip "$INSTALL_DIR/proxyone"; then
       CAP_OK=1
     else
       CAP_ERR="setcap 执行失败或已取消授权"
@@ -288,9 +288,9 @@ if [ "$SETCAP" -eq 1 ]; then
     CAP_ERR="需要 root 或 sudo 才能授予能力"
   fi
   if [ "$CAP_OK" -eq 1 ]; then
-    log "已授予 TUN 权限（cap_net_admin）"
+    log "已授予 TUN 权限（cap_net_admin,cap_net_raw）"
   else
-    printf '警告: 未能自动授予 TUN 权限（%s）；TUN 模式需要该能力，可手动执行:\n  sudo setcap cap_net_admin+eip %s\n' \
+    printf '警告: 未能自动授予 TUN 权限（%s）；TUN 模式需要该能力，可手动执行:\n  sudo setcap cap_net_admin,cap_net_raw+eip %s\n' \
       "$CAP_ERR" "$INSTALL_DIR/proxyone" >&2
   fi
 fi

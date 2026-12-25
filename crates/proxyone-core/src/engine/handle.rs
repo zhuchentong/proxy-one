@@ -470,6 +470,16 @@ async fn engine_main(
                                 cfg.tun.udp_timeout
                             ),
                         );
+                        let icmp_mode = if !cfg!(target_os = "linux") {
+                            "仅合成应答（当前平台不支持直连转发）"
+                        } else if !cfg.tun.icmp_forward {
+                            "仅合成应答（icmp_forward=false）"
+                        } else if cfg.tun.fwmark == 0 {
+                            "仅合成应答（fwmark=0，无法直连转发）"
+                        } else {
+                            "Linux 直连转发（真实单播）+ 合成应答（fake-IP/非单播）"
+                        };
+                        state.log(LogLevel::Info, format!("TUN ICMP 模式：{icmp_mode}"));
                         if cfg.general.max_connections != 0
                             && cfg.tun.max_sessions > cfg.general.max_connections
                         {
@@ -645,6 +655,12 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
         max_sessions: t.max_sessions,
         tcp_timeout_secs: t.tcp_timeout_secs,
         udp_timeout_secs: t.udp_timeout,
+        icmp_forward: t.icmp_forward,
+        icmp_mark: if cfg!(target_os = "linux") {
+            t.fwmark
+        } else {
+            0
+        },
     };
     let handle = match tun_embed::start(&embed_spec, logger).await {
         Ok(h) => h,

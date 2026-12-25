@@ -242,6 +242,12 @@ fn merge_config(draft: &mut config::Config, old: &config::Config, new: &config::
         &mut conflict,
     );
     merge_val(
+        &mut draft.tun.icmp_forward,
+        &old.tun.icmp_forward,
+        &new.tun.icmp_forward,
+        &mut conflict,
+    );
+    merge_val(
         &mut draft.tun.fwmark,
         &old.tun.fwmark,
         &new.tun.fwmark,
@@ -2179,6 +2185,7 @@ mod tests {
             ipv6_enabled: _,
             udp_enabled: _,
             udp_timeout: _,
+            icmp_forward: _,
             fwmark: _,
             route_table: _,
             bypass_cidrs: _,

@@ -154,7 +154,7 @@ chmod +x "$fakebin/setcap" "$fakebin/sudo"
 PATH="$fakebin:$PATH" FAKE_SETCAP_LOG="$log_setcap" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" > "$WORK/out1c" 2>&1
 rc=$?
 check "setcap 授权路径退出码 0" test "$rc" -eq 0
-check "安装后调用 setcap cap_net_admin+eip" grep -qF "setcap cap_net_admin+eip $dest/bin/proxyone" "$log_setcap"
+check "安装后调用 setcap cap_net_admin,cap_net_raw+eip" grep -qF "setcap cap_net_admin,cap_net_raw+eip $dest/bin/proxyone" "$log_setcap"
 check "成功输出包含已授予 TUN 权限" grep -q "已授予 TUN 权限" "$WORK/out1c"
 check "输出包含 --check-tun-cap 自检提示" grep -q -- "--check-tun-cap" "$WORK/out1c"
 

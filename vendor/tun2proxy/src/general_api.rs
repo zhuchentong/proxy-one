@@ -111,8 +111,26 @@ pub fn general_run_for_api(args: Args, tun_mtu: u16, packet_information: bool) -
 pub async fn general_run_async(
     args: Args,
     tun_mtu: u16,
+    packet_information: bool,
+    shutdown_token: tokio_util::sync::CancellationToken,
+) -> std::io::Result<usize> {
+    general_run_async_with_icmp(
+        args,
+        tun_mtu,
+        packet_information,
+        shutdown_token,
+        crate::IcmpOptions::default(),
+    )
+    .await
+}
+
+/// Run tun2proxy with explicit ICMP handling options.
+pub async fn general_run_async_with_icmp(
+    args: Args,
+    tun_mtu: u16,
     _packet_information: bool,
     shutdown_token: tokio_util::sync::CancellationToken,
+    icmp_options: crate::IcmpOptions,
 ) -> std::io::Result<usize> {
     let mut args = args;
     let _proxy_addr = if let Some(addr) = args.proxy.addr.as_ref()
@@ -222,7 +240,13 @@ pub async fn general_run_async(
         }
     }
 
-    let join_handle = tokio::spawn(crate::run(device, tun_mtu, args.clone(), shutdown_token.clone()));
+    let join_handle = tokio::spawn(crate::run_with_icmp(
+        device,
+        tun_mtu,
+        args.clone(),
+        shutdown_token.clone(),
+        icmp_options,
+    ));
 
     match join_handle.await? {
         Ok(sessions) => {
