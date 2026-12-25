@@ -6,7 +6,7 @@
   pwsh -File scripts/check-windows-imports.ps1 target/release/proxyone.exe target/release/proxyone-nmh.exe
 #>
 param(
-    [Parameter(Mandatory = $true, Position = 0)]
+    [Parameter(Mandatory = $true, Position = 0, ValueFromRemainingArguments = $true)]
     [string[]]$Paths
 )
 
