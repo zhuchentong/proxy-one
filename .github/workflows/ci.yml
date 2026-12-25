@@ -16,13 +16,25 @@ env:
   # （Swatinem/rust-cache 的建议）。release 构建只在 build / release-* job 做，
   # check 只保留 lint + test，避免同一份 release 产物在一个 run 里编译两次。
   CARGO_INCREMENTAL: '0'
+  # Rust 工具链在各 job 中通过 dtolnay/rust-toolchain@<版本> 锁定，版本与仓库根目录
+  # rust-toolchain.toml 保持一致；不要改回 @stable，避免 stable 自动升级引入的新
+  # Clippy lint 让 CI 在无代码改动时因 `-D warnings` 失败。
 
 jobs:
   check:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - name: 校验工具链版本一致
+        shell: bash
+        run: |
+          ci_ver="$(sed -n 's/.*dtolnay\/rust-toolchain@\([0-9][0-9.]*\).*/\1/p' .github/workflows/ci.yml | sort -u)"
+          file_ver="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          if [ "$ci_ver" != "$file_ver" ]; then
+            echo "CI 工具链版本 ($ci_ver) 与 rust-toolchain.toml ($file_ver) 不一致" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -62,7 +74,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -133,9 +145,11 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
-          components: clippy
+          # 显式安装 rustfmt：action 只安装 minimal profile + 所列组件，
+          # 不能依赖 runner 预装 stable 碰巧自带 rustfmt
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -184,7 +198,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -256,7 +270,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true

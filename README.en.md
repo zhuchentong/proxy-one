@@ -510,7 +510,9 @@ cargo build --release
 
 The artifact is a self-contained single file `target/release/proxyone` (`proxyone.exe` on Windows). Unit tests: `cargo test --workspace` (covering config parsing, version comparison, GitHub asset filtering, sha256 parsing, URL/authority parsing, HTTP rewrite semantics, router candidate ordering, health-check hysteresis, header reader, etc., plus platform-specific cases).
 
-> The workspace's default member is only the root package: without `--workspace`, `cargo test` / `cargo clippy` cover just the root crate (which has no tests of its own), so always pass `--workspace` in this repository. Crate layering gate: `bash tests/test_dep_boundaries.sh`.
+> The workspace's default member is only the root package: without `--workspace`, `cargo test` / `cargo clippy` cover just the root crate (which has no tests of its own), so always pass `--workspace` in this repository. Before submitting, run `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` (`--all-targets` covers examples / benches, matching the CI gate). Crate layering gate: `bash tests/test_dep_boundaries.sh`.
+
+> The Rust toolchain version is pinned by the repository-root `rust-toolchain.toml` (currently 1.101.0, matching CI); `rustup` will automatically install and switch to it when you enter the repo. When upgrading the toolchain, update both `rust-toolchain.toml` and `.github/workflows/ci.yml`.
 
 ### Linux build dependencies (Manjaro / Arch)
 

@@ -601,7 +601,9 @@ cargo build --release
 
 产物为自包含单文件 `target/release/proxyone`（Windows 为 `proxyone.exe`）。单元测试：`cargo test --workspace`（覆盖配置解析、版本号比较、GitHub 资产筛选、sha256 解析、URL/authority 解析、HTTP 改写语义、路由候选排序、健康检查滞后转移、头部读取器等，另含平台专属用例）。
 
-> workspace 的默认成员只有根 package：`cargo test` / `cargo clippy` 不带 `--workspace` 时只覆盖根 crate（它本身没有测试），在本仓库开发请始终带 `--workspace`。crate 分层门禁：`bash tests/test_dep_boundaries.sh`。
+> workspace 的默认成员只有根 package：`cargo test` / `cargo clippy` 不带 `--workspace` 时只覆盖根 crate（它本身没有测试），在本仓库开发请始终带 `--workspace`。提交前建议跑 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`（`--all-targets` 覆盖 examples / benches，与 CI 门禁一致）。crate 分层门禁：`bash tests/test_dep_boundaries.sh`。
+
+> Rust 工具链版本由根目录 `rust-toolchain.toml` 固定（当前 1.101.0，与 CI 一致），进入仓库后 `rustup` 会自动安装并切换到该版本；升级工具链时同步修改 `rust-toolchain.toml` 与 `.github/workflows/ci.yml`。
 
 ### Linux 构建依赖（Manjaro / Arch）
 
