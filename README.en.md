@@ -97,66 +97,33 @@ curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.
 - Requires a recent distro (glibc ≥ 2.35, OpenSSL 3); missing shared libraries are detected after install with a warning.
 - Uninstall: `rm ~/.local/bin/proxyone ~/.local/share/applications/proxyone.desktop` (if the Chrome extension support host was installed, also remove `proxyone-nmh` and the Chrome Host manifest).
 
-**Option 1 (Windows) — install script (PowerShell 7+ only, per-user, no administrator rights)**
+**Option 1 (Windows) — one-line install (PowerShell 7+ only, per-user, no administrator rights)**
 
-> Windows ships `powershell` (PowerShell 5.1), which this script rejects. Use PowerShell 7's `pwsh`.
-
-Prerequisite: install PowerShell 7 (any method; if `winget` is unavailable, use the Microsoft Store, or the official MSI / portable ZIP):
+If PowerShell 7 is not installed yet, run this once and reopen your terminal:
 
 ```powershell
 winget install --id Microsoft.PowerShell --source winget
-pwsh -v
 ```
 
-Default (direct GitHub):
+Direct GitHub:
 
 ```powershell
-$u = 'https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1'
-iwr $u -OutFile $env:TEMP\proxyone-install.ps1
-pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1
+iwr https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1 -OutFile "$env:TEMP\proxyone-install.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\proxyone-install.ps1"
 ```
 
-Alternatively, download `install.ps1` from [Releases](https://github.com/zhuchentong/proxy-one/releases) and run it from the download directory:
+For networks in mainland China, use a mirror (replace the example domain; prefer a local proxy or a trusted mirror):
 
 ```powershell
-cd $env:USERPROFILE\Downloads
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+iwr https://gh-proxy.com/https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1 -OutFile "$env:TEMP\proxyone-install.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\proxyone-install.ps1" -Mirror https://gh-proxy.com/
 ```
 
-For networks in mainland China (choose one):
+> Third-party mirrors can disappear or tamper with the install script and downloaded executables; sha256 cannot defend against a malicious mirror. For a local proxy, set `$env:HTTPS_PROXY='http://127.0.0.1:7890'` first and then run the direct command.
 
-- Local proxy (recommended):
-
-```powershell
-$env:HTTPS_PROXY = 'http://127.0.0.1:7890'
-pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1
-```
-
-- ghproxy-style mirror (replace the example domain as needed):
-
-```powershell
-$m = 'https://gh-proxy.com/'
-$m = $m.TrimEnd('/') + '/'
-$u = 'https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1'
-iwr ($m + $u) -OutFile $env:TEMP\proxyone-install.ps1
-pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1 -Mirror $m
-```
-
-> Third-party mirrors can disappear or tamper with `install.ps1` and the downloaded executables; the sha256 checks inside the script detect corruption but cannot defend against a malicious mirror. Prefer a local proxy, a self-hosted mirror (`-DownloadBase https://.../`), or a trusted mirror. By default the script does not automatically use any third-party mirror.
-
-- Installs to `%LOCALAPPDATA%\Programs\proxyone\` by default (`-InstallDir DIR` for a custom location).
-- Downloads `proxyone.exe`, `proxyone-nmh.exe` (`-NoBrowser` skips it) and `wintun.dll`, verifying each `.sha256`; writes the Chrome Host registry key (`HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone`) and creates a Start Menu shortcut.
-- `-Autostart` also writes the autostart entry (the same HKCU Run value the desktop "Start at login" setting uses); by default an existing entry pointing elsewhere is left untouched and reported.
-- Launches the GUI automatically after install (`-NoLaunch` skips it). Running proxyone processes from the install directory are stopped before replacing files (Windows cannot overwrite a running exe); the background service self-heals the system-proxy snapshot on its next start.
-- Mirror/proxy options: `-Mirror PREFIX` (explicit ghproxy-style mirror, falling back to direct GitHub on failure), `-PreferMirror` (explicitly enable the built-in public mirror list), `-NoMirror` (disallow third-party mirrors), `-Proxy URL`, `-DownloadBase URL`; environment variables `PROXYONE_GH_PROXY` and `PROXYONE_DOWNLOAD_BASE`.
-- Uninstall: `pwsh -File install.ps1 -Uninstall` (pass `-InstallDir` for a custom location, otherwise the recorded install directory is used; `-Purge` also removes the config database and logs under `%LOCALAPPDATA%\proxyone`). Before uninstalling, turn off "System proxy" in the tray menu to restore the original setting; the script force-stops leftover processes, so if the system proxy still points to `127.0.0.1:8888`, turn off the manual proxy in Windows Settings.
-- Upgrading from v0.3.x: just install; the config database location is unchanged. If the old GUI is still running, the new background service asks you to quit it first (so two engines never fight over the port).
+Installs to `%LOCALAPPDATA%\Programs\proxyone` and launches the GUI by default; see `pwsh -File install.ps1 -Help` for custom directories, mirrors/proxies, autostart and uninstall (`-Uninstall` / `-Purge`).
 
 **Option 2 — manual download**
 
-1. Grab `proxyone.exe` (or `proxyone-linux-x64` on Linux) from the [Releases](https://github.com/zhuchentong/proxy-one/releases) page. On Windows, TUN mode also needs `wintun.dll` next to `proxyone.exe`; the Chrome support host `proxyone-nmh.exe` and Host registration are best installed via the install script.
-2. Launch it — the GUI opens and proxying starts immediately. On first run a default config is generated in the user config directory (two example upstreams, edit as needed).
-3. Point your applications' proxy settings at `127.0.0.1:8888` (HTTP or SOCKS5, either works).
+Download `proxyone.exe` from [Releases](https://github.com/zhuchentong/proxy-one/releases) (Linux: `proxyone-linux-x64`; Windows TUN mode also needs `wintun.dll` next to it) and run it (double-click on Windows).
 
 **Option 3 — build from source**
 

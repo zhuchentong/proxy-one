@@ -102,66 +102,33 @@ curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.
 - 需较新发行版（glibc ≥ 2.35、OpenSSL 3），安装后自动检查缺失动态库并提示；
 - 卸载：`systemctl --user disable --now proxyone.service`，删除安装的可执行文件、桌面项与 `~/.config/systemd/user/proxyone.service`；若安装过 Chrome 插件支持组件，同时删除 `proxyone-nmh` 与对应的 Chrome Host 清单。
 
-**方式一（Windows）：安装脚本（仅支持 PowerShell 7+，用户级，无需管理员）**
+**方式一（Windows）：一行命令安装（仅支持 PowerShell 7+，用户级，无需管理员）**
 
-> Windows 自带的 `powershell` 是 PowerShell 5.1，脚本会拒绝运行；必须使用 PowerShell 7 的 `pwsh`。
-
-前置条件：安装 PowerShell 7（任选一种；winget 不可用时可用 Microsoft Store 搜索 PowerShell，或官方 MSI / ZIP 便携版）：
+若未安装 PowerShell 7，先执行一次并重新打开终端：
 
 ```powershell
 winget install --id Microsoft.PowerShell --source winget
-pwsh -v
 ```
 
-默认（直连 GitHub）：
+直连 GitHub：
 
 ```powershell
-$u = 'https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1'
-iwr $u -OutFile $env:TEMP\proxyone-install.ps1
-pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1
+iwr https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1 -OutFile "$env:TEMP\proxyone-install.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\proxyone-install.ps1"
 ```
 
-也可以从 [Releases](https://github.com/zhuchentong/proxy-one/releases) 下载 `install.ps1` 后，在下载目录运行：
+国内网络可用镜像（示例域名可替换；优先本机代理或可信镜像）：
 
 ```powershell
-cd $env:USERPROFILE\Downloads
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+iwr https://gh-proxy.com/https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1 -OutFile "$env:TEMP\proxyone-install.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\proxyone-install.ps1" -Mirror https://gh-proxy.com/
 ```
 
-国内网络（二选一）：
+> 第三方镜像可能失效或篡改安装脚本与程序，sha256 无法防恶意镜像；使用本机代理时先设置 `$env:HTTPS_PROXY='http://127.0.0.1:7890'` 再运行直连命令。
 
-- 本机代理（推荐）：
-
-```powershell
-$env:HTTPS_PROXY = 'http://127.0.0.1:7890'
-pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1
-```
-
-- ghproxy 类镜像（示例域名可替换）：
-
-```powershell
-$m = 'https://gh-proxy.com/'
-$m = $m.TrimEnd('/') + '/'
-$u = 'https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1'
-iwr ($m + $u) -OutFile $env:TEMP\proxyone-install.ps1
-pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1 -Mirror $m
-```
-
-> 第三方镜像可能失效，也可能篡改 `install.ps1` 与下载的 exe；脚本内的 sha256 只能校验下载完整性，不能防恶意镜像。优先使用本机代理、自建镜像（`-DownloadBase https://.../`）或可信镜像；脚本默认不自动使用任何第三方镜像。
-
-- 默认安装到 `%LOCALAPPDATA%\Programs\proxyone\`，`-InstallDir DIR` 自定义位置；
-- 同时下载 `proxyone.exe`、`proxyone-nmh.exe`（`-NoBrowser` 跳过）与 `wintun.dll` 并逐个校验 `.sha256`；写入 Chrome Host 注册表项（`HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone`），创建开始菜单快捷方式；
-- `-Autostart` 同时写入开机启动项（与桌面端「设置 → 开机启动」是同一个 HKCU Run 值）；默认不改动现有启动项，指向旧路径时会提示；
-- 安装完成后自动启动 GUI（`-NoLaunch` 跳过）；安装前会停止从安装目录运行的 proxyone 进程（Windows 不允许覆盖运行中的 exe）；后台服务下次启动会自愈恢复系统代理快照；
-- 镜像/代理选项：`-Mirror PREFIX`（显式指定 ghproxy 类镜像，失败后回退直连 GitHub）、`-PreferMirror`（显式启用内置公共镜像列表）、`-NoMirror`（禁止第三方镜像）、`-Proxy URL`、`-DownloadBase URL`；环境变量 `PROXYONE_GH_PROXY`、`PROXYONE_DOWNLOAD_BASE`；
-- 卸载：`pwsh -File install.ps1 -Uninstall`（自定义安装目录可传 `-InstallDir`，否则读取上次记录的安装目录；`-Purge` 同时删除 `%LOCALAPPDATA%\proxyone` 配置库与日志）。卸载前建议先在托盘菜单取消「系统代理」以恢复原设置；脚本会强制结束残留进程，若系统代理仍指向 `127.0.0.1:8888`，请在 Windows 设置中关闭手动代理；
-- 从 v0.3.x 升级：直接安装即可，配置库位置不变；若旧版 GUI 仍在运行，新版后台服务会提示先退出旧版（避免两个引擎抢端口）。
+默认安装到 `%LOCALAPPDATA%\Programs\proxyone` 并自动启动 GUI；自定义目录、镜像/代理、开机启动、卸载（`-Uninstall` / `-Purge`）等选项见 `pwsh -File install.ps1 -Help`。
 
 **方式二：手动下载**
 
-1. 从 [Releases](https://github.com/zhuchentong/proxy-one/releases) 下载 `proxyone.exe`（Linux 可改下载 `proxyone-linux-x64`）；Windows 如需 TUN 模式，同时下载 `wintun.dll` 放到 `proxyone.exe` 同目录；Chrome 插件宿主 `proxyone-nmh.exe` 与 Host 注册建议直接使用安装脚本；
-2. 双击运行——GUI 打开，代理自动开始；首次运行会在用户配置目录生成默认配置（含两个示例上游，可按需修改）；
-3. 把应用的代理设置指向 `127.0.0.1:8888`（HTTP 或 SOCKS5 均可）。
+从 [Releases](https://github.com/zhuchentong/proxy-one/releases) 下载 `proxyone.exe`（Linux 下载 `proxyone-linux-x64`；Windows TUN 模式同时下载 `wintun.dll` 放到同目录），运行即可（Windows 双击）。
 
 **方式三：从源码构建**
 
