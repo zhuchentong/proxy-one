@@ -72,6 +72,9 @@ jobs:
     # tag 推送时由 release-* job 产出二进制，这里跳过避免重复构建
     if: "!startsWith(github.ref, 'refs/tags/v')"
     runs-on: windows-latest
+    env:
+      # Windows 产物静态链接 CRT，避免干净系统缺少 VCRUNTIME140.dll
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.101.0
@@ -80,6 +83,9 @@ jobs:
           cache-on-failure: true
       # Windows 发布形态（release profile + windows_subsystem）：桌面端与插件支持组件都要能构建
       - run: cargo build --release -p proxyone -p proxyone-nmh
+      - name: 校验 Windows 产物不依赖 VCRUNTIME140
+        shell: pwsh
+        run: ./scripts/check-windows-imports.ps1 target/release/proxyone.exe target/release/proxyone-nmh.exe
       # 配置导入 / 导出命令在 Windows 上只能靠退出码判断成败（发布版是 GUI 子系统），
       # 这里实跑一遍并断言退出码与产物
       - name: 配置导入导出命令冒烟
@@ -139,6 +145,7 @@ jobs:
           path: |
             target/release/proxyone.exe
             target/release/proxyone-nmh.exe
+            target/release/wintun.dll
 
   build-linux:
     if: "!startsWith(github.ref, 'refs/tags/v')"
@@ -196,6 +203,9 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+    env:
+      # Windows 产物静态链接 CRT，避免干净系统缺少 VCRUNTIME140.dll
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.101.0
@@ -218,9 +228,23 @@ jobs:
           manifest-path: crates/proxyone-nmh/Cargo.toml
           target: x86_64-pc-windows-msvc
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: 校验 Windows 产物不依赖 VCRUNTIME140
+        shell: pwsh
+        run: ./scripts/check-windows-imports.ps1 target/x86_64-pc-windows-msvc/release/proxyone.exe target/x86_64-pc-windows-msvc/release/proxyone-nmh.exe
+      - name: 重新打包 Windows zip（含 wintun.dll）
+        shell: pwsh
+        run: |
+          $dir = 'target/x86_64-pc-windows-msvc/release'
+          $stage = Join-Path $env:RUNNER_TEMP 'proxyone-win-pack'
+          Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item "$dir/proxyone.exe", "$dir/wintun.dll", 'install.ps1', 'README.md' $stage
+          $zip = 'proxyone-x86_64-pc-windows-msvc.zip'
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
       # 自动更新器下载的裸 exe + 校验和（crates/proxyone-core/src/update.rs 按固定文件名筛选）；
-      # proxyone-nmh.exe 由 install.ps1 下载（自动更新不负责更新插件支持组件，与 Linux 一致）
-      - name: Upload raw exes, sha256 and install.ps1
+      # proxyone-nmh.exe 与 wintun.dll 由 install.ps1 下载（自动更新不负责更新它们，与 Linux 一致）
+      - name: Upload raw exes, wintun, sha256, zip and install.ps1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -228,7 +252,8 @@ jobs:
           cd target/x86_64-pc-windows-msvc/release
           sha256sum proxyone.exe > proxyone.exe.sha256
           sha256sum proxyone-nmh.exe > proxyone-nmh.exe.sha256
-          gh release upload "$GITHUB_REF_NAME" proxyone.exe proxyone.exe.sha256 proxyone-nmh.exe proxyone-nmh.exe.sha256 "$GITHUB_WORKSPACE/install.ps1" --clobber -R "$GITHUB_REPOSITORY"
+          sha256sum wintun.dll > wintun.dll.sha256
+          gh release upload "$GITHUB_REF_NAME" proxyone.exe proxyone.exe.sha256 proxyone-nmh.exe proxyone-nmh.exe.sha256 wintun.dll wintun.dll.sha256 "$GITHUB_WORKSPACE/proxyone-x86_64-pc-windows-msvc.zip" "$GITHUB_WORKSPACE/install.ps1" --clobber -R "$GITHUB_REPOSITORY"
 
   release-extension:
     if: startsWith(github.ref, 'refs/tags/v')

@@ -88,19 +88,6 @@
 curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.sh | bash
 ```
 
-**Windows: install script (PowerShell 5.1 / 7, per-user, no administrator rights)**
-
-```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
-```
-
-- Download `install.ps1` from [Releases](https://github.com/zhuchentong/proxy-one/releases) and run it; installs to `%LOCALAPPDATA%\Programs\proxyone\` by default (`-InstallDir DIR` for a custom location).
-- Also installs the Chrome extension support host `proxyone-nmh.exe` and writes the Chrome Host registry key `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone` (`-NoBrowser` skips it), plus a Start Menu shortcut.
-- `-Autostart` also writes the autostart entry (the same HKCU Run value the desktop "Start at login" setting uses); by default an existing entry pointing elsewhere is left untouched and reported.
-- Running proxyone processes from the install directory are stopped before replacing files (Windows cannot overwrite a running exe); the background service self-heals the system-proxy snapshot on its next start.
-- Uninstall: `install.ps1 -Uninstall` (`-Purge` also removes the config database and logs under `%LOCALAPPDATA%\proxyone`).
-- Upgrading from v0.3.x: just install; the config database location is unchanged. If the old GUI is still running, the new background service asks you to quit it first (so two engines never fight over the port).
-
 - Installs to `~/.local/bin/proxyone` by default; `--system` targets `/usr/local/bin` (sudo), `--prefix DIR` for a custom location.
 - Also writes a desktop entry (`~/.local/share/applications/proxyone.desktop`), so `proxyone` is searchable in app launchers (KRunner / rofi / wofi, e.g. via Alt+Space) right after install.
 - When a systemd user instance is available, the installer generates and enables `~/.config/systemd/user/proxyone.service` (`--no-service` skips it), so `proxyone --daemon` runs at boot under the user manager without a desktop session; if `Linger` is off the script prints `loginctl enable-linger`. If a legacy `proxyone-headless.service` is detected it prints migration steps instead of stopping it.
@@ -110,9 +97,64 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 - Requires a recent distro (glibc ≥ 2.35, OpenSSL 3); missing shared libraries are detected after install with a warning.
 - Uninstall: `rm ~/.local/bin/proxyone ~/.local/share/applications/proxyone.desktop` (if the Chrome extension support host was installed, also remove `proxyone-nmh` and the Chrome Host manifest).
 
+**Option 1 (Windows) — install script (PowerShell 7+ only, per-user, no administrator rights)**
+
+> Windows ships `powershell` (PowerShell 5.1), which this script rejects. Use PowerShell 7's `pwsh`.
+
+Prerequisite: install PowerShell 7 (any method; if `winget` is unavailable, use the Microsoft Store, or the official MSI / portable ZIP):
+
+```powershell
+winget install --id Microsoft.PowerShell --source winget
+pwsh -v
+```
+
+Default (direct GitHub):
+
+```powershell
+$u = 'https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1'
+iwr $u -OutFile $env:TEMP\proxyone-install.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1
+```
+
+Alternatively, download `install.ps1` from [Releases](https://github.com/zhuchentong/proxy-one/releases) and run it from the download directory:
+
+```powershell
+cd $env:USERPROFILE\Downloads
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+For networks in mainland China (choose one):
+
+- Local proxy (recommended):
+
+```powershell
+$env:HTTPS_PROXY = 'http://127.0.0.1:7890'
+pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1
+```
+
+- ghproxy-style mirror (replace the example domain as needed):
+
+```powershell
+$m = 'https://gh-proxy.com/'
+$m = $m.TrimEnd('/') + '/'
+$u = 'https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1'
+iwr ($m + $u) -OutFile $env:TEMP\proxyone-install.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1 -Mirror $m
+```
+
+> Third-party mirrors can disappear or tamper with `install.ps1` and the downloaded executables; the sha256 checks inside the script detect corruption but cannot defend against a malicious mirror. Prefer a local proxy, a self-hosted mirror (`-DownloadBase https://.../`), or a trusted mirror. By default the script does not automatically use any third-party mirror.
+
+- Installs to `%LOCALAPPDATA%\Programs\proxyone\` by default (`-InstallDir DIR` for a custom location).
+- Downloads `proxyone.exe`, `proxyone-nmh.exe` (`-NoBrowser` skips it) and `wintun.dll`, verifying each `.sha256`; writes the Chrome Host registry key (`HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone`) and creates a Start Menu shortcut.
+- `-Autostart` also writes the autostart entry (the same HKCU Run value the desktop "Start at login" setting uses); by default an existing entry pointing elsewhere is left untouched and reported.
+- Launches the GUI automatically after install (`-NoLaunch` skips it). Running proxyone processes from the install directory are stopped before replacing files (Windows cannot overwrite a running exe); the background service self-heals the system-proxy snapshot on its next start.
+- Mirror/proxy options: `-Mirror PREFIX` (explicit ghproxy-style mirror, falling back to direct GitHub on failure), `-PreferMirror` (explicitly enable the built-in public mirror list), `-NoMirror` (disallow third-party mirrors), `-Proxy URL`, `-DownloadBase URL`; environment variables `PROXYONE_GH_PROXY` and `PROXYONE_DOWNLOAD_BASE`.
+- Uninstall: `pwsh -File install.ps1 -Uninstall` (pass `-InstallDir` for a custom location, otherwise the recorded install directory is used; `-Purge` also removes the config database and logs under `%LOCALAPPDATA%\proxyone`). Before uninstalling, turn off "System proxy" in the tray menu to restore the original setting; the script force-stops leftover processes, so if the system proxy still points to `127.0.0.1:8888`, turn off the manual proxy in Windows Settings.
+- Upgrading from v0.3.x: just install; the config database location is unchanged. If the old GUI is still running, the new background service asks you to quit it first (so two engines never fight over the port).
+
 **Option 2 — manual download**
 
-1. Grab `proxyone.exe` (or `proxyone-linux-x64` on Linux) from the [Releases](https://github.com/zhuchentong/proxy-one/releases) page.
+1. Grab `proxyone.exe` (or `proxyone-linux-x64` on Linux) from the [Releases](https://github.com/zhuchentong/proxy-one/releases) page. On Windows, TUN mode also needs `wintun.dll` next to `proxyone.exe`; the Chrome support host `proxyone-nmh.exe` and Host registration are best installed via the install script.
 2. Launch it — the GUI opens and proxying starts immediately. On first run a default config is generated in the user config directory (two example upstreams, edit as needed).
 3. Point your applications' proxy settings at `127.0.0.1:8888` (HTTP or SOCKS5, either works).
 
@@ -121,6 +163,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```bash
 cargo build --release
 ```
+
+> Building from source on Windows requires MSVC Build Tools and static CRT settings; see "Building & development → Windows build dependencies" below.
 
 ### Command-line arguments
 
@@ -135,7 +179,9 @@ cargo build --release
 | `--export-config <file>` | Exports the current configuration as TOML text (read-only, the database is untouched); exit code 1 if there is no database yet |
 | `--import-config <file>` | Imports configuration from TOML text (the database is backed up first); exit code 1 and nothing changes if the file is invalid |
 | `--no-service` | `install.sh` option: skip systemd user service installation/enablement |
-| `--no-browser` | `install.sh` option: skip the Chrome extension support host (`proxyone-nmh`) and Chrome Host manifest |
+| `--no-browser` / `-NoBrowser` | `install.ps1` option: skip the Chrome extension support host (`proxyone-nmh`) and Chrome Host registration |
+| `-Mirror PREFIX` / `-DownloadBase URL` / `-Proxy URL` | `install.ps1` options: explicit ghproxy-style mirror / full asset base URL / proxy; direct GitHub by default, no third-party mirror |
+| `-PreferMirror` / `-NoMirror` / `-NoLaunch` | `install.ps1` options: explicitly enable the built-in public mirror list / disallow third-party mirrors / do not launch the GUI after install |
 
 ### Linux daemon / desktop GUI split
 
@@ -145,7 +191,7 @@ cargo build --release
 - **Tray semantics**: tray "Quit" exits only the GUI; the daemon keeps running. Use "Stop proxy service" to gracefully stop the daemon (restores system proxy/TUN routes and exits 0, so `Restart=on-failure` does not restart it).
 - **Config & logs**: configuration lives in a SQLite database (`config.db`, see “Where the config lives”) and the daemon is its only writer; GUI saves carry `base_revision`, and a stale save surfaces a reload prompt. Logs sync by `log_epoch`; epoch resets on engine restart, log clear and daemon restart.
 - **Windows**: the same split, with a different host and transport —
-  - `proxyone.exe --daemon` runs as a **per-user** background process (no window, no administrator rights), started by the desktop GUI on launch (or by the install script / a scheduled task). No Windows service: the system proxy, autostart entry and config database are all per-user (HKCU / `%LOCALAPPDATA%`), which a LocalSystem service cannot manage.
+  - `proxyone.exe --daemon` runs as a **per-user** background process (no window, no administrator rights), started by the desktop GUI on launch (the install script launches the GUI by default after installation; `-Autostart` writes the login entry; the daemon itself is not hosted by a scheduled task or service). No Windows service: the system proxy, autostart entry and config database are all per-user (HKCU / `%LOCALAPPDATA%`), which a LocalSystem service cannot manage.
   - Control channel: named pipe `\\.\pipe\proxyone-<user SID>` with a DACL granting only the current user and remote clients rejected; overlapped I/O allows concurrent read/write and write timeouts.
   - The single-instance lock is per user (`Global\proxyone-<SID>`).
   - GUI activation channel `\\.\pipe\proxyone-gui-<SID>`: a second launch only raises the existing window; tray "Quit" closes just the GUI.
@@ -268,7 +314,7 @@ TUN mode transparently captures all local IPv4 traffic (TCP and DNS) through a v
 - **Permission**:
   - **Linux (`cap_net_admin,cap_net_raw`)**: `cap_net_admin` is required to create the TUN device and install routes/nftables rules; `cap_net_raw` enables the raw-socket fallback for direct ICMP forwarding. Either `install.sh` runs `setcap cap_net_admin,cap_net_raw+eip <binary>` automatically, or the TUN mode page's "Grant TUN permission" button in the desktop GUI calls `grant_tun_cap_at()` (tries cached passwordless `sudo -n`, graphical `pkexec`, then prints the manual command) and restarts the daemon so the new file capability takes effect. `proxyone --check-tun-cap` checks the current process/file (exit 0 if usable; exit 1 with a hint otherwise); the live daemon capability is reported in the GUI. If the file has the capability but the running process does not, `systemctl --user restart proxyone.service` is required. Auto-update re-grants the file capability on Linux when the old binary had it (failure does not block the update and surfaces a GUI hint).
   - **Windows (administrator token)**: the TUN data plane runs inside the background daemon (wintun); creating the adapter and installing routes require administrator rights. Use "Start background service as administrator (UAC)" in the TUN mode page, then enable TUN. Without elevation, the page shows a permission hint and the tray switch brings the window forward with the failure reason.
-- **Environment**: Linux requires `/dev/net/tun` (otherwise enabling fails with a `modprobe tun` hint); Windows requires `wintun.dll` (shipped with the release, next to the executable or in `System32`). Warnings are logged when systemd-resolved stub (`127.0.0.53`) or a global IPv6 default route is detected. Only IPv4 is captured (no IPv6 data plane yet); UDP inside TUN supports unfragmented IPv4 datagrams only (`FRAG≠0` dropped; destination port 53 is handled by the virtual DNS).
+- **Environment**: Linux requires `/dev/net/tun` (otherwise enabling fails with a `modprobe tun` hint); Windows requires `wintun.dll` (`install.ps1` downloads it from the release next to the executable; you can also place it next to the executable or in `System32`). Warnings are logged when systemd-resolved stub (`127.0.0.53`) or a global IPv6 default route is detected. Only IPv4 is captured (no IPv6 data plane yet); UDP inside TUN supports unfragmented IPv4 datagrams only (`FRAG≠0` dropped; destination port 53 is handled by the virtual DNS).
 - **Loopback upstream exemption**: the local upstream's own outbound must bypass TUN, otherwise traffic loops:
   - **Linux**: the engine identifies the process listening on each loopback upstream address and installs nftables rules in table `inet proxyone_tun` (chain `output`): root upstreams are exempted by `meta skuid 0`; same-user upstreams by exact cgroup v2 path (`socket cgroupv2 level N`); unrecognized/other-user upstreams (and same-user upstreams with filecap/setuid) are rejected at enable time. Upstreams not yet listening are not forwarded to until exempted (added automatically within ~2s once listening); rules refresh automatically when the upstream restarts.
   - **Windows**: `GetExtendedTcpTable` sniffs the upstream process's established node connections (listening port → owning PID → ESTABLISHED remote IP) and installs `/32` bypass routes via the original gateway for node IPs and system DNS; refreshed periodically, replaced when the set changes (node switch removes old routes); unrecognized upstreams (not running, idle, or UDP-based nodes) are not forwarded to until recognized.
@@ -508,11 +554,20 @@ tests/
 cargo build --release
 ```
 
-The artifact is a self-contained single file `target/release/proxyone` (`proxyone.exe` on Windows). Unit tests: `cargo test --workspace` (covering config parsing, version comparison, GitHub asset filtering, sha256 parsing, URL/authority parsing, HTTP rewrite semantics, router candidate ordering, health-check hysteresis, header reader, etc., plus platform-specific cases).
+The artifact is a self-contained single file `target/release/proxyone` (`proxyone.exe` on Windows; TUN mode additionally needs `wintun.dll` next to the executable or in `System32`, provided by the release and `install.ps1`). Unit tests: `cargo test --workspace` (covering config parsing, version comparison, GitHub asset filtering, sha256 parsing, URL/authority parsing, HTTP rewrite semantics, router candidate ordering, health-check hysteresis, header reader, etc., plus platform-specific cases).
 
 > The workspace's default member is only the root package: without `--workspace`, `cargo test` / `cargo clippy` cover just the root crate (which has no tests of its own), so always pass `--workspace` in this repository. Before submitting, run `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` (`--all-targets` covers examples / benches, matching the CI gate). Crate layering gate: `bash tests/test_dep_boundaries.sh`.
 
 > The Rust toolchain version is pinned by the repository-root `rust-toolchain.toml` (currently 1.101.0, matching CI); `rustup` will automatically install and switch to it when you enter the repo. When upgrading the toolchain, update both `rust-toolchain.toml` and `.github/workflows/ci.yml`.
+
+### Windows build dependencies
+
+Install the Rust toolchain (`rustup` switches to 1.101.0 automatically via `rust-toolchain.toml`) and Visual Studio Build Tools with the "Desktop development with C++" workload (provides the MSVC linker and a C compiler; `rusqlite`'s bundled SQLite needs a C compiler). Release builds use the static CRT and do not depend on `VCRUNTIME140.dll`; to reproduce locally:
+
+```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release
+```
 
 ### Linux build dependencies (Manjaro / Arch)
 
@@ -540,8 +595,8 @@ pnpm zip          # outputs .output/proxyone-extension-<version>-chrome.zip
 ### Development notes
 
 - The GUI renders with **wgpu** (DX12/Vulkan, remote-desktop friendly); the glow (OpenGL) backend was verified to produce blank windows — not only in remote sessions but also locally on NVIDIA drivers (re-confirmed and reverted in 2026-09); do not switch back.
-- This repository is built with the GNU toolchain on Windows (a directory-level `rustup override`); to use MSVC instead, install the "Desktop development with C++" workload in Visual Studio Installer, then run `rustup override unset`.
-- crates mirror: under a TUN virtual adapter, TLS handshakes from cargo to some mirror hosts get intercepted; this repository pins the Aliyun mirror via a project-level `.cargo/config.toml` (affects this repo only).
+- Windows release builds use the MSVC toolchain (`x86_64-pc-windows-msvc`) with the static CRT (CI sets `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static`), so releases do not depend on `VCRUNTIME140.dll`; this repository has no directory-level `rustup override`.
+- The repository does not contain a `.cargo/config.toml` (`/.cargo/` is ignored by `.gitignore`); personal settings such as crates mirrors must be created locally and do not affect the default repository build.
 
 ## Known limitations
 

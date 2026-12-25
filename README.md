@@ -93,19 +93,6 @@
 curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.sh | bash
 ```
 
-**方式一（Windows）：安装脚本（PowerShell 5.1 / 7，用户级，无需管理员）**
-
-```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
-```
-
-- 从 [Releases](https://github.com/zhuchentong/proxy-one/releases) 下载 `install.ps1` 后运行；默认安装到 `%LOCALAPPDATA%\Programs\proxyone\`，`-InstallDir DIR` 自定义位置；
-- 同时安装 Chrome 插件支持组件 `proxyone-nmh.exe` 并写入 Chrome Host 注册表项（`HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone`，`-NoBrowser` 可跳过），创建开始菜单快捷方式；
-- `-Autostart` 同时写入开机启动项（与桌面端「设置 → 开机启动」是同一个 HKCU Run 值）；默认不改动现有启动项，指向旧路径时会提示；
-- 安装前会停止从安装目录运行的 proxyone 进程（Windows 不允许覆盖运行中的 exe）；后台服务下次启动会自愈恢复系统代理快照；
-- 卸载：`install.ps1 -Uninstall`（`-Purge` 同时删除 `%LOCALAPPDATA%\proxyone` 配置库与日志）；
-- 从 v0.3.x 升级：直接安装即可，配置库位置不变；若旧版 GUI 仍在运行，新版后台服务会提示先退出旧版（避免两个引擎抢端口）。
-
 - 默认安装到 `~/.local/bin/proxyone`；`--system` 安装到 `/usr/local/bin`（需 sudo），`--prefix DIR` 自定义位置；
 - 同时写入桌面项（`~/.local/share/applications/proxyone.desktop`），安装后即可在应用启动器（KRunner / rofi / wofi 等，如 Alt+Space 呼出）中搜索 `proxyone`；
 - 检测到可用的 systemd 用户实例时，安装脚本会生成并启用 `~/.config/systemd/user/proxyone.service`（`--no-service` 可跳过），让 `proxyone --daemon` 随用户管理器常驻（不依赖桌面登录）；启用 `Linger` 后未登录桌面也可代理，未启用时脚本会提示 `loginctl enable-linger`；检测到旧 `proxyone-headless.service` 时不会擅自停止，会打印迁移命令；
@@ -115,9 +102,64 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 - 需较新发行版（glibc ≥ 2.35、OpenSSL 3），安装后自动检查缺失动态库并提示；
 - 卸载：`systemctl --user disable --now proxyone.service`，删除安装的可执行文件、桌面项与 `~/.config/systemd/user/proxyone.service`；若安装过 Chrome 插件支持组件，同时删除 `proxyone-nmh` 与对应的 Chrome Host 清单。
 
+**方式一（Windows）：安装脚本（仅支持 PowerShell 7+，用户级，无需管理员）**
+
+> Windows 自带的 `powershell` 是 PowerShell 5.1，脚本会拒绝运行；必须使用 PowerShell 7 的 `pwsh`。
+
+前置条件：安装 PowerShell 7（任选一种；winget 不可用时可用 Microsoft Store 搜索 PowerShell，或官方 MSI / ZIP 便携版）：
+
+```powershell
+winget install --id Microsoft.PowerShell --source winget
+pwsh -v
+```
+
+默认（直连 GitHub）：
+
+```powershell
+$u = 'https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1'
+iwr $u -OutFile $env:TEMP\proxyone-install.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1
+```
+
+也可以从 [Releases](https://github.com/zhuchentong/proxy-one/releases) 下载 `install.ps1` 后，在下载目录运行：
+
+```powershell
+cd $env:USERPROFILE\Downloads
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+国内网络（二选一）：
+
+- 本机代理（推荐）：
+
+```powershell
+$env:HTTPS_PROXY = 'http://127.0.0.1:7890'
+pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1
+```
+
+- ghproxy 类镜像（示例域名可替换）：
+
+```powershell
+$m = 'https://gh-proxy.com/'
+$m = $m.TrimEnd('/') + '/'
+$u = 'https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1'
+iwr ($m + $u) -OutFile $env:TEMP\proxyone-install.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\proxyone-install.ps1 -Mirror $m
+```
+
+> 第三方镜像可能失效，也可能篡改 `install.ps1` 与下载的 exe；脚本内的 sha256 只能校验下载完整性，不能防恶意镜像。优先使用本机代理、自建镜像（`-DownloadBase https://.../`）或可信镜像；脚本默认不自动使用任何第三方镜像。
+
+- 默认安装到 `%LOCALAPPDATA%\Programs\proxyone\`，`-InstallDir DIR` 自定义位置；
+- 同时下载 `proxyone.exe`、`proxyone-nmh.exe`（`-NoBrowser` 跳过）与 `wintun.dll` 并逐个校验 `.sha256`；写入 Chrome Host 注册表项（`HKCU\Software\Google\Chrome\NativeMessagingHosts\com.zhuchentong.proxyone`），创建开始菜单快捷方式；
+- `-Autostart` 同时写入开机启动项（与桌面端「设置 → 开机启动」是同一个 HKCU Run 值）；默认不改动现有启动项，指向旧路径时会提示；
+- 安装完成后自动启动 GUI（`-NoLaunch` 跳过）；安装前会停止从安装目录运行的 proxyone 进程（Windows 不允许覆盖运行中的 exe）；后台服务下次启动会自愈恢复系统代理快照；
+- 镜像/代理选项：`-Mirror PREFIX`（显式指定 ghproxy 类镜像，失败后回退直连 GitHub）、`-PreferMirror`（显式启用内置公共镜像列表）、`-NoMirror`（禁止第三方镜像）、`-Proxy URL`、`-DownloadBase URL`；环境变量 `PROXYONE_GH_PROXY`、`PROXYONE_DOWNLOAD_BASE`；
+- 卸载：`pwsh -File install.ps1 -Uninstall`（自定义安装目录可传 `-InstallDir`，否则读取上次记录的安装目录；`-Purge` 同时删除 `%LOCALAPPDATA%\proxyone` 配置库与日志）。卸载前建议先在托盘菜单取消「系统代理」以恢复原设置；脚本会强制结束残留进程，若系统代理仍指向 `127.0.0.1:8888`，请在 Windows 设置中关闭手动代理；
+- 从 v0.3.x 升级：直接安装即可，配置库位置不变；若旧版 GUI 仍在运行，新版后台服务会提示先退出旧版（避免两个引擎抢端口）。
+
 **方式二：手动下载**
 
-1. 从 [Releases](https://github.com/zhuchentong/proxy-one/releases) 下载 `proxyone.exe`（Linux 可改下载 `proxyone-linux-x64`）；
+1. 从 [Releases](https://github.com/zhuchentong/proxy-one/releases) 下载 `proxyone.exe`（Linux 可改下载 `proxyone-linux-x64`）；Windows 如需 TUN 模式，同时下载 `wintun.dll` 放到 `proxyone.exe` 同目录；Chrome 插件宿主 `proxyone-nmh.exe` 与 Host 注册建议直接使用安装脚本；
 2. 双击运行——GUI 打开，代理自动开始；首次运行会在用户配置目录生成默认配置（含两个示例上游，可按需修改）；
 3. 把应用的代理设置指向 `127.0.0.1:8888`（HTTP 或 SOCKS5 均可）。
 
@@ -126,6 +168,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```bat
 cargo build --release
 ```
+
+> Windows 从源码构建需要 MSVC Build Tools 与静态 CRT 设置，见下文「构建与开发 → Windows 构建依赖」。
 
 ### 命令行参数
 
@@ -141,6 +185,8 @@ cargo build --release
 | `--import-config <文件>` | 从 TOML 文本导入配置（导入前自动备份配置库）；文件有误时退出码 1 且不改动任何内容 |
 | `--no-service` | `install.sh` 选项：跳过 systemd 用户服务安装与启用 |
 | `--no-browser` / `-NoBrowser` | 安装脚本选项：跳过 Chrome 插件支持组件（`proxyone-nmh`）与 Chrome Host 注册 |
+| `-Mirror PREFIX` / `-DownloadBase URL` / `-Proxy URL` | `install.ps1` 选项：显式指定 ghproxy 类镜像 / 完整资产基地址 / 代理；默认直连 GitHub，不使用第三方镜像 |
+| `-PreferMirror` / `-NoMirror` / `-NoLaunch` | `install.ps1` 选项：显式启用内置公共镜像列表 / 禁止第三方镜像 / 安装后不启动 GUI |
 
 ### 后台服务与桌面界面拆分（Linux / Windows）
 
@@ -150,7 +196,7 @@ cargo build --release
 - **托盘退出语义**：托盘「退出」仅关闭 GUI，守护进程继续运行；需要停止代理时使用托盘「停止代理服务」（daemon 优雅停止引擎、恢复系统代理/TUN 路由后退出 0，`Restart=on-failure` 不会拉起）。
 - **配置与日志**：配置保存在 SQLite 配置库 `config.db` 中（位置与迁移见「配置存放位置」），daemon 是唯一写入者；GUI 保存带 `base_revision`，版本过期时提示重新加载。日志按 `log_epoch` 增量同步，引擎重启/清空日志/daemon 重启后自动重置。
 - **Windows**：同样的拆分，差异在承载方式与传输层——
-  - 后台进程 `proxyone.exe --daemon` 作为**每用户**后台进程运行（无窗口、无需管理员），由桌面 GUI 启动时自动拉起并等待就绪（也可由安装脚本/计划任务拉起）；不需要 Windows 服务（系统代理、开机启动、配置库都是用户级 HKCU / `%LOCALAPPDATA%`，LocalSystem 服务不适用）；
+  - 后台进程 `proxyone.exe --daemon` 作为**每用户**后台进程运行（无窗口、无需管理员），由桌面 GUI 启动时自动拉起并等待就绪（安装脚本默认在安装完成后启动 GUI；可用 `-Autostart` 写入登录启动项；后台进程本身不由计划任务或服务托管）；不需要 Windows 服务（系统代理、开机启动、配置库都是用户级 HKCU / `%LOCALAPPDATA%`，LocalSystem 服务不适用）；
   - 控制通道为命名管道 `\\.\pipe\proxyone-<用户 SID>`，DACL 仅授予当前用户，拒绝远程客户端；overlapped I/O 支持读写并发与写超时；
   - 单实例锁按用户隔离（`Global\proxyone-<SID>`）；
   - GUI 激活通道 `\\.\pipe\proxyone-gui-<SID>`，再次启动只唤起已有窗口；托盘「退出」仅关闭 GUI；
@@ -294,7 +340,7 @@ TUN 模式通过虚拟网卡全局接管本机 IPv4 流量（TCP 与 DNS），�
 - **权限**：
   - **Linux（`cap_net_admin,cap_net_raw`）**：创建 TUN 设备与写入路由/nft 规则需要 `cap_net_admin`；`cap_net_raw` 用于 ICMP 直连转发的 raw socket 回退。二选一：`install.sh` 安装时自动执行 `setcap cap_net_admin,cap_net_raw+eip <可执行文件>`；或点击「TUN 模式」页「授权 TUN 权限」按钮在桌面 GUI 会话中调用 `grant_tun_cap_at()`（依次尝试已缓存的免密 `sudo -n`、图形 `pkexec`，最后回退到提示手动执行 `sudo setcap cap_net_admin,cap_net_raw+eip <路径>`），成功后自动重启后台服务使新 filecap 生效。自检：`proxyone --check-tun-cap`（检查当前进程/文件，可用退出码 0；未授权退出码 1 并打印命令）。**文件带 cap 但当前进程未生效时需重启后台服务**（`systemctl --user restart proxyone.service`）。自动更新替换可执行文件后会自动重新授予文件能力（非交互环境失败时向 GUI 提示，可手动重授）。
   - **Windows（管理员令牌）**：TUN 数据面运行在后台服务进程内（wintun），创建适配器与写入路由需要管理员权限。在桌面端「TUN 模式」页点击「以管理员启动后台服务（UAC）」后启用 TUN；未提权时 TUN 开关不可用并给出提示。
-- **环境要求与提示**：Linux 需要 `/dev/net/tun`（缺失时拒绝启用并提示 `modprobe tun`）；Windows 需要 `wintun.dll`（随发行包提供，与程序同目录或位于 `System32`）。启动时若检测到 systemd-resolved stub（`127.0.0.53`）或存在全局 IPv6 默认路由，会分别记录 WARN 提示。当前数据面仅接管 IPv4（IPv6 未接管）；TUN 内 UDP 仅支持未分片 IPv4 报文（`FRAG≠0` 丢弃；目标端口 53 由 virtual DNS 接管）。
+- **环境要求与提示**：Linux 需要 `/dev/net/tun`（缺失时拒绝启用并提示 `modprobe tun`）；Windows 需要 `wintun.dll`（`install.ps1` 会从发行包下载并放到程序同目录；也可手动放置于程序同目录或 `System32`）。启动时若检测到 systemd-resolved stub（`127.0.0.53`）或存在全局 IPv6 默认路由，会分别记录 WARN 提示。当前数据面仅接管 IPv4（IPv6 未接管）；TUN 内 UDP 仅支持未分片 IPv4 报文（`FRAG≠0` 丢弃；目标端口 53 由 virtual DNS 接管）。
 - **上游豁免（防环路）**：TUN 开启后本机回环上游的出站也必须绕过 TUN，否则会形成环路：
   - **Linux**：引擎自动识别上游监听端口对应进程并写入 nft 表 `inet proxyone_tun`（chain `output`，标记后走旁路表）：root 上游按 `meta skuid 0` 豁免；同用户上游按 `/proc/<pid>/fd` 找到监听进程并定位其 cgroup v2 路径，写入 `socket cgroupv2 level N` 精确豁免；其它用户/无法识别或同用户带 filecap/setuid 的上游拒绝启用。上游监听尚未就绪时暂不转发并记录「尚未建立出站豁免」，等待监听后 2 秒内自动补豁免；上游重启后 cgroup id 变化会自动刷新规则。
   - **Windows**：通过 `GetExtendedTcpTable` 嗅探上游进程的节点连接（监听端口 → 属主 PID → ESTABLISHED 远端 IP），对节点 IP 与系统 DNS 安装 `/32` bypass 路由经原网关；周期刷新，集合变化（节点切换）时重装并撤下旧路由；识别不到（未运行、空闲或 UDP 类节点）的上游暂禁转发以防环路。
@@ -599,11 +645,20 @@ tests/
 cargo build --release
 ```
 
-产物为自包含单文件 `target/release/proxyone`（Windows 为 `proxyone.exe`）。单元测试：`cargo test --workspace`（覆盖配置解析、版本号比较、GitHub 资产筛选、sha256 解析、URL/authority 解析、HTTP 改写语义、路由候选排序、健康检查滞后转移、头部读取器等，另含平台专属用例）。
+产物为自包含单文件 `target/release/proxyone`（Windows 为 `proxyone.exe`；TUN 模式另需同目录或 `System32` 的 `wintun.dll`，release 与 `install.ps1` 会提供）。单元测试：`cargo test --workspace`（覆盖配置解析、版本号比较、GitHub 资产筛选、sha256 解析、URL/authority 解析、HTTP 改写语义、路由候选排序、健康检查滞后转移、头部读取器等，另含平台专属用例）。
 
 > workspace 的默认成员只有根 package：`cargo test` / `cargo clippy` 不带 `--workspace` 时只覆盖根 crate（它本身没有测试），在本仓库开发请始终带 `--workspace`。提交前建议跑 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`（`--all-targets` 覆盖 examples / benches，与 CI 门禁一致）。crate 分层门禁：`bash tests/test_dep_boundaries.sh`。
 
 > Rust 工具链版本由根目录 `rust-toolchain.toml` 固定（当前 1.101.0，与 CI 一致），进入仓库后 `rustup` 会自动安装并切换到该版本；升级工具链时同步修改 `rust-toolchain.toml` 与 `.github/workflows/ci.yml`。
+
+### Windows 构建依赖
+
+安装 Rust 工具链（`rustup` 会按 `rust-toolchain.toml` 自动切换到 1.101.0）以及 Visual Studio Build Tools，勾选「使用 C++ 的桌面开发」工作负载（提供 MSVC 链接器与 C 编译器；`rusqlite` 的 bundled SQLite 需要 C 编译器）。发布构建使用静态 CRT，不依赖 `VCRUNTIME140.dll`；本地复现时设置：
+
+```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release
+```
 
 ### Linux 构建依赖（Manjaro / Arch）
 
@@ -631,8 +686,8 @@ pnpm zip          # 输出 .output/proxyone-extension-<版本>-chrome.zip
 ### 开发环境说明
 
 - GUI 渲染使用 **wgpu**（DX12/Vulkan，兼容远程桌面）；glow（OpenGL）实测存在窗口白屏问题——不仅限远程会话，本地 NVIDIA 驱动同样复现（2026-09 二次验证后回退），勿再切回。
-- 本仓库使用 GNU 工具链构建（目录级 `rustup override`）；如需切回 MSVC，请在 VS Installer 中为 Visual Studio 安装「使用 C++ 的桌面开发」工作负载，然后执行 `rustup override unset`。
-- crates 镜像：TUN 虚拟网卡环境下 cargo 到部分镜像源的 TLS 握手会被拦截，项目级 `.cargo/config.toml` 已改用阿里云镜像（仅影响本仓库）。
+- Windows 发布构建使用 MSVC 工具链（`x86_64-pc-windows-msvc`）并启用静态 CRT（CI 设置 `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static`），release 不依赖 `VCRUNTIME140.dll`；本仓库没有目录级 `rustup override`。
+- 仓库不包含 `.cargo/config.toml`（`/.cargo/` 被 `.gitignore` 忽略）；crates 镜像等个人配置需自行创建，不影响仓库默认构建。
 
 ## 已知限制
 
