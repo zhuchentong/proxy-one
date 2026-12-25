@@ -217,6 +217,24 @@ jobs:
       # 缺 wintun.dll」的残缺 release（install.ps1 会因下载不到 wintun 而安装失败）。
       - name: 构建 Windows 产物（静态 CRT）
         run: cargo build --release --target x86_64-pc-windows-msvc -p proxyone -p proxyone-nmh
+      # vendored tun/tun2proxy 的 build.rs 负责把 wintun.dll 复制到 target 目录，但新版 cargo 下
+      # 其 build script 内调用的 `cargo metadata` 会失败，复制被静默跳过（v0.5.8 首次在 CI 实证）。
+      # 本轮编译必然已下载 wintun-bindings 源码，直接从 registry 兜底复制，保证发布资产确定性存在。
+      - name: 确保 wintun.dll 在产物目录（build.rs 跳过时的兜底）
+        shell: bash
+        run: |
+          cd target/x86_64-pc-windows-msvc/release
+          if [ ! -f wintun.dll ]; then
+            dll=$(find "$HOME/.cargo/registry/src" -path '*wintun-bindings-*/wintun/bin/amd64/wintun.dll' 2>/dev/null | head -1)
+            if [ -z "$dll" ]; then
+              echo "::error::target 目录与 cargo registry 中均未找到 wintun.dll"
+              exit 1
+            fi
+            cp -f "$dll" wintun.dll
+            echo "wintun.dll 从 registry 兜底复制: $dll"
+          else
+            echo "wintun.dll 已由 build.rs 复制"
+          fi
       - name: 校验 Windows 产物不依赖 VCRUNTIME140
         shell: pwsh
         run: ./scripts/check-windows-imports.ps1 target/x86_64-pc-windows-msvc/release/proxyone.exe target/x86_64-pc-windows-msvc/release/proxyone-nmh.exe
