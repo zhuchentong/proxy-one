@@ -7,10 +7,11 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 use super::App;
-use super::theme::{Palette, SPACE_SM, SPACE_XS, SZ_CAPTION, SZ_SECTION, SZ_SMALL, Tone, palette};
+use super::icons;
+use super::theme::{Palette, SPACE_SM, SPACE_XS, SZ_SECTION, SZ_SMALL, Tone, palette};
 use super::widgets::{
-    ButtonVariant, CardVariant, badge, card, latency_color, page_header, page_scroll, select_input,
-    styled_button_sm, toggle_switch,
+    ButtonSize, ButtonVariant, CardVariant, badge, button_with_icon, card, latency_color, meta_row,
+    page_header, page_scroll, select_input, styled_button_sm, toggle_switch,
 };
 use proxyone_core::config::{RouteAction, RouteRule, RouteStrategy};
 use proxyone_core::engine::{HostStatus, Snapshot};
@@ -234,19 +235,27 @@ impl App {
                             ""
                         }
                     ))
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
                 );
             }
             if pending {
                 ui.label(
                     egui::RichText::new("保存后生效")
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.tone(Tone::Warning).fg),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if styled_button_sm(ui, "管理 →", ButtonVariant::Tertiary, self.dark).clicked()
+                if button_with_icon(
+                    ui,
+                    icons::chevron_right(),
+                    "管理",
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    self.dark,
+                )
+                .clicked()
                 {
                     self.page = super::Page::CfPool;
                 }
@@ -308,7 +317,14 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let clicked = ui
                         .add_enabled_ui(block.is_none(), |ui| {
-                            styled_button_sm(ui, "立即刷新", ButtonVariant::Tertiary, self.dark)
+                            button_with_icon(
+                                ui,
+                                icons::refresh(),
+                                "立即刷新",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Sm,
+                                self.dark,
+                            )
                         })
                         .inner
                         .clicked();
@@ -321,43 +337,48 @@ impl App {
             if pool.busy && !progress_text.is_empty() {
                 ui.label(
                     egui::RichText::new(&progress_text)
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
             }
             ui.add_space(SPACE_XS);
 
-            let mut line = format!(
-                "host {} · 候选 {} · 存活 {}",
-                pool.hosts.len(),
-                pool.total_candidates,
-                pool.alive_candidates
-            );
-            if let Some(pct) = alive_pct {
-                line.push_str(&format!("（{pct:.0}%）"));
-            }
-            if let Some(ms) = best_ms {
-                line.push_str(&format!(" · 最快 {ms} ms"));
-            } else {
-                line.push_str(" · 最快 —");
-            }
+            let mut items: Vec<(&str, String)> = vec![
+                ("host", pool.hosts.len().to_string()),
+                ("候选", pool.total_candidates.to_string()),
+                (
+                    "存活",
+                    match alive_pct {
+                        Some(pct) => format!("{}（{pct:.0}%）", pool.alive_candidates),
+                        None => pool.alive_candidates.to_string(),
+                    },
+                ),
+                (
+                    "最快",
+                    best_ms
+                        .map(|ms| format!("{ms} ms"))
+                        .unwrap_or_else(|| "—".into()),
+                ),
+            ];
             match rule_state {
-                CfRuleState::NoRules if !cfg_enabled => line.push_str(" · 已停用"),
-                CfRuleState::NoRules => line.push_str(" · 通用池（内置 cloudflare.com）"),
-                CfRuleState::WildcardOnly => line.push_str(" · 通配规则不参与池验证"),
-                CfRuleState::Ready if !cfg_enabled => line.push_str(" · 已停用"),
+                CfRuleState::NoRules if !cfg_enabled => items.push(("状态", "已停用".into())),
+                CfRuleState::NoRules => {
+                    items.push(("模式", "通用池（内置 cloudflare.com）".into()))
+                }
+                CfRuleState::WildcardOnly => items.push(("提示", "通配规则不参与池验证".into())),
+                CfRuleState::Ready if !cfg_enabled => items.push(("状态", "已停用".into())),
                 CfRuleState::Ready => {}
             }
-            ui.label(egui::RichText::new(line).size(SZ_SMALL).color(p.text_muted));
+            meta_row(ui, self.dark, &items);
             if let Some(err) = pool.last_error() {
-                ui.label(egui::RichText::new(err).size(SZ_CAPTION).color(p.danger));
+                ui.label(egui::RichText::new(err).size(SZ_SMALL).color(p.danger));
             }
             if let Some(reason) =
                 refresh_block_reason(self.engine.is_running(), cfg_enabled, pool.enabled)
             {
                 ui.label(
                     egui::RichText::new(reason)
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.tone(Tone::Warning).fg),
                 );
             }
@@ -370,14 +391,14 @@ impl App {
                     .join(" · ");
                 ui.label(
                     egui::RichText::new(format!("失败原因：{detail}"))
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.tone(Tone::Warning).fg),
                 );
                 ui.label(
                     egui::RichText::new(
                         "请确认 cf 规则域名托管在 Cloudflare 且开启橙云代理（用于 SNI 证书校验）",
                     )
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
                 );
             }
@@ -446,11 +467,7 @@ impl App {
                 timing_line("复验", &pool.last_revalidate, pool.next_revalidate_in_secs),
                 timing_line("健康检查", &pool.last_health, pool.next_health_in_secs),
             ] {
-                ui.label(
-                    egui::RichText::new(text)
-                        .size(SZ_CAPTION)
-                        .color(p.text_muted),
-                );
+                ui.label(egui::RichText::new(text).size(SZ_SMALL).color(p.text_muted));
             }
 
             let stats = &pool.refresh;
@@ -480,7 +497,7 @@ impl App {
             ));
             ui.label(
                 egui::RichText::new(volume)
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
             ui.add_space(SPACE_XS);
@@ -499,13 +516,13 @@ impl App {
                 });
                 ui.label(
                     egui::RichText::new("规则未单独指定时生效")
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
             });
             ui.label(
                 egui::RichText::new("修改后需保存并重启引擎")
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
             if strategy != self.cfg.cf_pool.strategy {
@@ -526,7 +543,7 @@ impl App {
         if pool.hosts.is_empty() {
             ui.label(
                 egui::RichText::new("暂无 host 候选数据")
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
             return;
@@ -571,8 +588,21 @@ fn host_candidate_card(
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             if has_ranked {
-                let text = if expanded { "▾ 收起" } else { "▸ 展开" };
-                if styled_button_sm(ui, text, ButtonVariant::Tertiary, dark).clicked() {
+                let (icon, text) = if expanded {
+                    (icons::chevron_down(), "收起")
+                } else {
+                    (icons::chevron_right(), "展开")
+                };
+                if button_with_icon(
+                    ui,
+                    icon,
+                    text,
+                    ButtonVariant::Tertiary,
+                    ButtonSize::Sm,
+                    dark,
+                )
+                .clicked()
+                {
                     toggled = true;
                 }
             }
@@ -594,7 +624,7 @@ fn host_candidate_card(
             }
             ui.label(
                 egui::RichText::new(format!("存活 {}/{}", h.alive, h.candidates))
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
         });
@@ -606,7 +636,7 @@ fn host_candidate_card(
                 ui.label(
                     egui::RichText::new(&node.ip)
                         .monospace()
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.text),
                 );
                 if let Some(ms) = node.latency_ms {
@@ -626,7 +656,7 @@ fn host_candidate_card(
                 if let Some(checked) = &node.checked {
                     ui.label(
                         egui::RichText::new(format!("验证 {checked}"))
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                     );
                 }
@@ -637,7 +667,7 @@ fn host_candidate_card(
             ui.add_space(SPACE_XS);
             ui.label(
                 egui::RichText::new("暂无存活候选，可点击「立即刷新」重试")
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
             return;
@@ -649,7 +679,7 @@ fn host_candidate_card(
         ui.add_space(SPACE_XS);
         ui.label(
             egui::RichText::new(format!("池候选 · {}", h.ranked.len()))
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(p.text_muted),
         );
         ui.add_space(SPACE_XS);
@@ -673,15 +703,15 @@ fn host_candidate_card(
             .column(Column::exact(checked_w))
             .header(row_h, |mut header| {
                 header.col(|ui| {
-                    cell_text(ui, "#", p.text_muted, SZ_CAPTION);
+                    cell_text(ui, "#", p.text_muted, SZ_SMALL);
                 });
                 header.col(|ui| {
-                    cell_text(ui, "IP", p.text_muted, SZ_CAPTION);
+                    cell_text(ui, "IP", p.text_muted, SZ_SMALL);
                 });
                 for name in ["延迟", "吞吐", "验证"] {
                     header.col(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            cell_text(ui, name, p.text_muted, SZ_CAPTION)
+                            cell_text(ui, name, p.text_muted, SZ_SMALL)
                         });
                     });
                 }
@@ -692,14 +722,14 @@ fn host_candidate_card(
                     body.row(row_h, |mut row| {
                         row.set_selected(selected);
                         row.col(|ui| {
-                            cell_text(ui, format!("#{}", rank + 1), p.text_muted, SZ_CAPTION);
+                            cell_text(ui, format!("#{}", rank + 1), p.text_muted, SZ_SMALL);
                         });
                         row.col(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(&c.ip)
                                         .monospace()
-                                        .size(SZ_CAPTION)
+                                        .size(SZ_SMALL)
                                         .color(p.text),
                                 );
                                 if let Some(node) = current.filter(|n| n.ip == c.ip) {
@@ -743,7 +773,7 @@ fn host_candidate_card(
                         row.col(|ui| {
                             ui.label(
                                 egui::RichText::new(c.checked.as_deref().unwrap_or("—"))
-                                    .size(SZ_CAPTION)
+                                    .size(SZ_SMALL)
                                     .color(p.text_muted),
                             );
                         });

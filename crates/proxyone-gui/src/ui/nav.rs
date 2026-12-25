@@ -6,8 +6,8 @@
 
 use eframe::egui;
 
-use super::theme::{RADIUS_SM, SPACE_LG, palette};
-use super::{App, Page};
+use super::theme::{FOCUS_RING_W, ICON_MD, RADIUS_SM, SPACE_LG, palette};
+use super::{App, Page, icons};
 
 /// 52px 窄条侧栏：品牌点 + 导航 + 底部主题切换。
 pub(crate) fn side_panel(app: &mut App, ui: &mut egui::Ui) {
@@ -19,10 +19,14 @@ pub(crate) fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                 ui.add_space(SPACE_LG);
-                // 品牌圆点（logo）
+                // 品牌标记（SVG 标记，tint 品牌色）
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(36.0, 22.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 5.0, p.accent);
+                let brand = egui::Image::new(icons::brand()).tint(p.accent);
+                brand.paint_at(
+                    ui,
+                    egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0)),
+                );
                 ui.add_space(SPACE_LG);
                 for (page, tip) in Page::NAV {
                     if nav_button(ui, app.page == page, tip, app.dark, page_icon(page)) {
@@ -78,14 +82,20 @@ fn nav_button(
     let corner = egui::CornerRadius::same(RADIUS_SM);
     if selected {
         ui.painter().rect_filled(rect, corner, p.accent_soft);
+        // 左侧选中指示条
+        let bar = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(0.0, 8.0),
+            egui::vec2(3.0, rect.height() - 16.0),
+        );
+        ui.painter().rect_filled(bar, 1.5, p.accent);
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, corner, p.hover);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(
-            rect.expand(2.0),
+            rect.expand(FOCUS_RING_W),
             corner,
-            egui::Stroke::new(2.0, p.info),
+            egui::Stroke::new(FOCUS_RING_W, p.accent),
             egui::StrokeKind::Outside,
         );
     }
@@ -96,10 +106,11 @@ fn nav_button(
     } else {
         p.text_muted
     };
-    let image = egui::Image::new(icon)
-        .tint(color)
-        .fit_to_exact_size(egui::vec2(18.0, 18.0));
-    ui.put(rect, image);
+    let image = egui::Image::new(icon).tint(color);
+    image.paint_at(
+        ui,
+        egui::Rect::from_center_size(rect.center(), egui::vec2(ICON_MD, ICON_MD)),
+    );
     let key = resp.has_focus()
         && ui.input_mut(|i| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)

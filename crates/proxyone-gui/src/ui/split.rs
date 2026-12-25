@@ -3,10 +3,11 @@
 use eframe::egui;
 
 use super::App;
-use super::theme::{SPACE_MD, SPACE_SM, SPACE_XS, SZ_CAPTION, SZ_SMALL, Tone, palette};
+use super::icons;
+use super::theme::{SPACE_MD, SPACE_SM, SPACE_XS, SZ_SMALL, Tone, palette};
 use super::widgets::{
-    ButtonVariant, CardVariant, badge, banner, card, form_row, number_input, page_header,
-    page_scroll, section_header, styled_button_sm, switch_row, text_input,
+    ButtonSize, ButtonVariant, CardVariant, badge, banner, button_with_icon, card, disclosure,
+    form_row, number_input, page_header, page_scroll, section_header, switch_row, text_input,
 };
 use proxyone_protocol::SplitStatusWire;
 
@@ -67,7 +68,7 @@ impl App {
                 egui::RichText::new(
                     "判定顺序：转发规则 → 自动分流（启用时）→ 上游优先级链；修改后需通过底部保存按钮应用。",
                 )
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(p.text_muted),
             );
         });
@@ -149,13 +150,16 @@ impl App {
                     }
                 });
                 ui.add_space(SPACE_XS);
-                egui::CollapsingHeader::new("自定义数据源")
-                    .id_salt("split-mirrors")
-                    .default_open(false)
-                    .show(ui, |ui| {
+                disclosure(
+                    ui,
+                    self.dark,
+                    "split-mirrors",
+                    "自定义数据源",
+                    false,
+                    |ui| {
                         ui.label(
                             egui::RichText::new("留空使用内置源；仅接受 https:// 地址")
-                                .size(SZ_CAPTION)
+                                .size(SZ_SMALL)
                                 .color(p.text_muted),
                         );
                         ui.add_space(SPACE_XS);
@@ -219,7 +223,8 @@ impl App {
                             self.split_error = None;
                             self.dirty = true;
                         }
-                    });
+                    },
+                );
             });
             ui.add_space(SPACE_MD);
             let loaded_count = [
@@ -276,7 +281,7 @@ impl App {
                     Some(ts) => format!("最近更新：{}", format_unix_local(ts)),
                     None => "最近更新：尚未更新".into(),
                 })
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(p.text_muted),
             );
             if let Some(err) = &status.last_error {
@@ -286,7 +291,7 @@ impl App {
             if pending {
                 ui.label(
                     egui::RichText::new("以上为当前已保存配置的数据状态")
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
             }
@@ -296,14 +301,16 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let clicked = ui
                     .add_enabled_ui(can_update, |ui| {
-                        styled_button_sm(
+                        button_with_icon(
                             ui,
+                            icons::refresh(),
                             if updating {
                                 "更新中…"
                             } else {
                                 "立即更新数据"
                             },
                             ButtonVariant::Secondary,
+                            ButtonSize::Sm,
                             self.dark,
                         )
                         .clicked()
@@ -314,7 +321,7 @@ impl App {
                 }
                 ui.label(
                     egui::RichText::new("立即更新使用已保存的配置与数据源")
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
             });

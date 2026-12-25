@@ -7,13 +7,15 @@
 use eframe::egui;
 
 use super::App;
+use super::icons;
 use super::theme::{
-    NARROW_BREAKPOINT, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_SECTION, SZ_SMALL,
-    Tone, palette,
+    COMPACT_BREAKPOINT, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_SECTION, SZ_SMALL, Tone,
+    palette,
 };
 use super::widgets::{
-    ButtonVariant, CardVariant, badge, banner, card, empty_state, icon_button, page_header,
-    page_scroll, section_header, select_input, styled_button_sm, text_input, toggle_switch,
+    ButtonSize, ButtonVariant, CardVariant, badge, banner, button_with_icon, card, checkbox,
+    disclosure, empty_state, icon_button_svg, meta_row, page_header, page_scroll, section_header,
+    select_input, styled_button_sm, text_input, toggle_switch,
 };
 use proxyone_core::config::{self, RouteAction, RouteRule, RouteStrategy};
 use proxyone_core::engine::{Phase, Snapshot};
@@ -154,7 +156,7 @@ fn source_tone(source: Option<&str>) -> Tone {
         source,
         Some("gfwlist" | "gfwlist_whitelist" | "geosite" | "geoip" | "geodata")
     )
-    .then_some(Tone::Accent)
+    .then_some(Tone::Info)
     .unwrap_or(Tone::Neutral)
 }
 
@@ -180,8 +182,15 @@ impl App {
                 &title,
                 Some("自上而下 first-match，命中即停；新规则默认置顶"),
                 |ui| {
-                    if styled_button_sm(ui, "＋ 添加规则", ButtonVariant::Tertiary, self.dark)
-                        .clicked()
+                    if button_with_icon(
+                        ui,
+                        icons::plus(),
+                        "添加规则",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        self.dark,
+                    )
+                    .clicked()
                     {
                         self.show_add_rule = !self.show_add_rule;
                         if self.show_add_rule {
@@ -234,7 +243,7 @@ impl App {
                 |_| {},
             );
             ui.add_space(SPACE_SM);
-            let narrow = ui.available_width() < NARROW_BREAKPOINT;
+            let narrow = ui.available_width() < COMPACT_BREAKPOINT;
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("域名")
@@ -365,7 +374,7 @@ impl App {
         if let Some(detail) = &wire.detail {
             ui.label(
                 egui::RichText::new(format!("命中详情：{detail}"))
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
         }
@@ -379,14 +388,14 @@ impl App {
         if lookup_dirty {
             ui.label(
                 egui::RichText::new("查询基于已保存配置，不包含未保存修改")
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.tone(Tone::Warning).fg),
             );
         }
         if !self.engine.is_remote() {
             ui.label(
                 egui::RichText::new("本地回退模式，基于当前加载数据")
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
         }
@@ -400,7 +409,7 @@ impl App {
         {
             ui.label(
                 egui::RichText::new("自动分流当前未启用")
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
         }
@@ -488,41 +497,63 @@ impl App {
                 if let Some(port) = rule.port {
                     host.push_str(&format!(":{port}"));
                 }
-                let mut shown = host.clone();
-                if !rule.enabled {
-                    shown.push_str("（已停用）");
-                }
                 let color = if rule.enabled { p.text } else { p.text_muted };
-                let text = egui::RichText::new(shown)
+                let text = egui::RichText::new(host.clone())
                     .strong()
                     .size(SZ_SECTION)
                     .color(color);
                 ui.add(egui::Label::new(text).truncate())
                     .on_hover_text(&host);
+                if !rule.enabled {
+                    badge(ui, "已停用", Tone::Neutral, self.dark);
+                }
                 if pending {
                     badge(ui, "待保存", Tone::Warning, self.dark);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, "×", "删除（保存后生效）", Tone::Danger, self.dark).clicked()
+                    let mut on = rule.enabled;
+                    if toggle_switch(ui, &mut on, self.dark).changed() {
+                        toggled = true;
+                    }
+                });
+            });
+
+            ui.add_space(SPACE_XS);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button_svg(
+                        ui,
+                        icons::trash(),
+                        "删除（保存后生效）",
+                        Tone::Danger,
+                        self.dark,
+                    )
+                    .clicked()
                     {
                         delete = true;
                     }
-                    if icon_button(ui, "↓", "下移", Tone::Neutral, self.dark).clicked() {
+                    if icon_button_svg(ui, icons::arrow_down(), "下移", Tone::Neutral, self.dark)
+                        .clicked()
+                    {
                         move_down = true;
                     }
-                    if icon_button(ui, "↑", "上移", Tone::Neutral, self.dark).clicked() {
+                    if icon_button_svg(ui, icons::arrow_up(), "上移", Tone::Neutral, self.dark)
+                        .clicked()
+                    {
                         move_up = true;
                     }
-                    if icon_button(ui, "改", "编辑规则", Tone::Neutral, self.dark).clicked() {
+                    if icon_button_svg(ui, icons::pencil(), "编辑规则", Tone::Neutral, self.dark)
+                        .clicked()
+                    {
                         begin = true;
                     }
                     // 单条测试仅在引擎运行时可用：按该规则的实际出站路径建连
                     let (can_test, dark) = (self.engine.is_running(), self.dark);
                     ui.add_enabled_ui(can_test, |ui| {
-                        if icon_button(
+                        if icon_button_svg(
                             ui,
-                            "测",
+                            icons::refresh(),
                             "测试连通性：按规则出站路径建连，结果写日志并回显本卡片",
                             Tone::Neutral,
                             dark,
@@ -532,47 +563,38 @@ impl App {
                             test = true;
                         }
                     });
-                    let mut on = rule.enabled;
-                    if toggle_switch(ui, &mut on, self.dark).changed() {
-                        toggled = true;
-                    }
                 });
             });
 
             ui.add_space(SPACE_XXS);
-            let mut detail = rule_detail(&rule, self.cfg.cf_pool.strategy);
+            let mut items: Vec<(&str, String)> =
+                vec![("详情", rule_detail(&rule, self.cfg.cf_pool.strategy))];
             if rule.action == RouteAction::Cf
                 && let Some(h) = pool_host_status(snap, &rule)
             {
-                detail.push_str(&format!(
-                    " · 存活 {}/{} · 最快 {}",
-                    h.alive,
-                    h.candidates,
+                items.push(("存活", format!("{}/{}", h.alive, h.candidates)));
+                items.push((
+                    "最快",
                     h.best_ms
                         .map(|ms| format!("{ms} ms"))
-                        .unwrap_or_else(|| "—".into())
+                        .unwrap_or_else(|| "—".into()),
                 ));
             }
             if !pending && let Some(rt) = snap.rules.get(i) {
                 if rt.hits > 0 {
-                    detail.push_str(&format!(" · 命中 {}", rt.hits));
+                    items.push(("命中", rt.hits.to_string()));
                 }
                 if let Some(ip) = &rt.last_ip {
-                    detail.push_str(&format!(" · 最近 IP {ip}"));
+                    items.push(("最近 IP", ip.clone()));
                 }
                 if let Some(used) = &rt.last_used {
-                    detail.push_str(&format!(" · 最近 {used}"));
+                    items.push(("最近", used.clone()));
                 }
                 if let Some(t) = &rt.last_test {
-                    detail.push_str(&format!(" · 测试 {t}"));
+                    items.push(("测试", t.clone()));
                 }
             }
-            ui.label(
-                egui::RichText::new(detail.clone())
-                    .size(SZ_SMALL)
-                    .color(p.text_muted),
-            )
-            .on_hover_text(detail);
+            meta_row(ui, self.dark, &items);
         });
 
         if begin {
@@ -794,47 +816,48 @@ fn rule_form(
 ) -> FormResult {
     let p = palette(dark);
     let mut result = FormResult::Idle;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(
-            egui::RichText::new("host")
+            egui::RichText::new("域名")
                 .size(SZ_SMALL)
                 .color(p.text_muted),
         );
-        text_input(ui, &mut edit.host, 150.0, "", true);
+        let host_w = if ui.available_width() < COMPACT_BREAKPOINT {
+            ui.available_width().max(120.0)
+        } else {
+            160.0
+        };
+        text_input(ui, &mut edit.host, host_w, "example.com", true);
         ui.label(
             egui::RichText::new("端口")
                 .size(SZ_SMALL)
                 .color(p.text_muted),
         );
-        text_input(ui, &mut edit.port, 44.0, "任意", true);
+        text_input(ui, &mut edit.port, 56.0, "任意", true);
         select_input(
             ui,
             format!("rule-action-{:?}", edit.idx),
             edit.action.label(),
-            80.0,
+            84.0,
             |ui| {
                 for a in [RouteAction::Proxy, RouteAction::Direct, RouteAction::Cf] {
                     ui.selectable_value(&mut edit.action, a, a.label());
                 }
             },
         );
-        let mut enabled = edit.enabled;
-        if ui.checkbox(&mut enabled, "启用").changed() {
-            edit.enabled = enabled;
-        }
+        checkbox(ui, &mut edit.enabled, "启用", dark);
     });
     ui.add_space(SPACE_XS);
     if matches!(edit.action, RouteAction::Proxy | RouteAction::Cf) {
-        egui::CollapsingHeader::new("更多选项")
-            .id_salt(format!("rule-advanced-{:?}", edit.idx))
-            .open(if edit.error.is_some() {
-                Some(true)
-            } else {
-                None
-            })
-            .show(ui, |ui| match edit.action {
+        disclosure(
+            ui,
+            dark,
+            format!("rule-advanced-{:?}-{}", edit.idx, edit.error.is_some()),
+            "更多选项",
+            edit.error.is_some(),
+            |ui| match edit.action {
                 RouteAction::Proxy => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("上游")
                                 .size(SZ_SMALL)
@@ -863,13 +886,13 @@ fn rule_form(
                         );
                         ui.label(
                             egui::RichText::new("指定上游不可用时按优先级链回退")
-                                .size(SZ_CAPTION)
+                                .size(SZ_SMALL)
                                 .color(p.text_muted),
                         );
                     });
                 }
                 RouteAction::Cf => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("策略")
                                 .size(SZ_SMALL)
@@ -898,7 +921,7 @@ fn rule_form(
                         );
                         text_input(ui, &mut edit.test_path, 120.0, "", true);
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("候选")
                                 .size(SZ_SMALL)
@@ -915,7 +938,7 @@ fn rule_form(
                     });
                     ui.label(
                         egui::RichText::new("留空即自动优选；路径用于校验目标站点真实可达")
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                     );
                     ui.label(
@@ -923,16 +946,17 @@ fn rule_form(
                             "域名需托管在 Cloudflare 且开启橙云代理（用于 SNI 证书校验），\
                              否则池内验证会全部失败",
                         )
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.tone(Tone::Warning).fg),
                     );
                 }
                 RouteAction::Direct | RouteAction::Unknown => {}
-            });
+            },
+        );
     } else {
         ui.label(
             egui::RichText::new("系统 DNS 直连（不依赖上游与优选池）")
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(p.text_muted),
         );
     }
@@ -953,8 +977,8 @@ fn rule_form(
 
 fn action_color(action: RouteAction) -> Tone {
     match action {
-        RouteAction::Proxy => Tone::Accent,
-        RouteAction::Direct => Tone::Neutral,
+        RouteAction::Proxy => Tone::Info,
+        RouteAction::Direct => Tone::Success,
         RouteAction::Cf => Tone::Warning,
         RouteAction::Unknown => Tone::Neutral,
     }

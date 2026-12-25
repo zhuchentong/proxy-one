@@ -5,11 +5,13 @@
 use eframe::egui;
 
 use super::App;
-use super::theme::{SPACE_MD, SPACE_SM, SPACE_XS, SZ_CAPTION, SZ_SMALL, Tone, palette};
+use super::icons;
+use super::theme::{SPACE_MD, SPACE_SM, SPACE_XS, SZ_SMALL, Tone, palette};
 use super::update_flow::UpdateUi;
 use super::widgets::{
-    ButtonVariant, CardVariant, card, form_row, number_input, page_header, page_scroll,
-    section_header, styled_button, styled_button_sm, switch_row, text_input,
+    ButtonSize, ButtonVariant, CardVariant, button_with_icon, card, form_row, number_input,
+    page_header, page_scroll, section_header, styled_button, styled_button_sm, switch_row,
+    text_input,
 };
 use proxyone_core::util::fmt_bytes;
 
@@ -32,7 +34,7 @@ impl App {
             ui.add_space(SPACE_MD);
             ui.label(
                 egui::RichText::new("修改后需通过底部保存按钮应用。")
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
         });
@@ -53,7 +55,7 @@ impl App {
                     }
                     ui.label(
                         egui::RichText::new("格式 host:port；无效地址会在保存时被拦下")
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                     );
                 });
@@ -152,8 +154,15 @@ impl App {
             }
             ui.add_space(SPACE_SM);
             ui.horizontal_wrapped(|ui| {
-                if styled_button_sm(ui, "打开日志目录", ButtonVariant::Secondary, self.dark)
-                    .clicked()
+                if button_with_icon(
+                    ui,
+                    icons::folder(),
+                    "打开日志目录",
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    self.dark,
+                )
+                .clicked()
                 {
                     match proxyone_core::config::logs_dir() {
                         Some(d) => {
@@ -165,8 +174,15 @@ impl App {
                         }
                     }
                 }
-                if styled_button_sm(ui, "打开配置所在目录", ButtonVariant::Secondary, self.dark)
-                    .clicked()
+                if button_with_icon(
+                    ui,
+                    icons::folder(),
+                    "打开配置所在目录",
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    self.dark,
+                )
+                .clicked()
                 {
                     if self.cfg_path.parent().is_some() {
                         let _ = proxyone_core::platform::desktop::reveal_path(&self.cfg_path);
@@ -188,9 +204,16 @@ impl App {
                                 .wrap()
                                 .selectable(true),
                             );
-                            if styled_button_sm(ui, "复制", ButtonVariant::Secondary, self.dark)
-                                .on_hover_text("复制控制通道地址")
-                                .clicked()
+                            if button_with_icon(
+                                ui,
+                                icons::copy(),
+                                "复制",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Sm,
+                                self.dark,
+                            )
+                            .on_hover_text("复制控制通道地址")
+                            .clicked()
                             {
                                 ui.ctx().copy_text(path_text.clone());
                                 self.notify((
@@ -201,7 +224,7 @@ impl App {
                         });
                         ui.label(
                             egui::RichText::new("Chrome 插件「连接设置（高级）」可填写此地址")
-                                .size(SZ_CAPTION)
+                                .size(SZ_SMALL)
                                 .color(p.text_muted),
                         );
                     });
@@ -266,10 +289,12 @@ impl App {
                             {
                                 self.start_download();
                             }
-                        } else if styled_button_sm(
+                        } else if button_with_icon(
                             ui,
+                            icons::refresh(),
                             "检查更新",
                             ButtonVariant::Secondary,
+                            ButtonSize::Sm,
                             self.dark,
                         )
                         .clicked()
@@ -327,7 +352,7 @@ impl App {
                                 fmt_bytes(dl),
                                 fmt_bytes(total)
                             ))
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                         );
                     } else {

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// 默认窗口尺寸与 main.rs 启动参数保持一致。
-const DEFAULT_W: f32 = 520.0;
-const DEFAULT_H: f32 = 700.0;
+const DEFAULT_W: f32 = 600.0;
+const DEFAULT_H: f32 = 780.0;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct WindowState {

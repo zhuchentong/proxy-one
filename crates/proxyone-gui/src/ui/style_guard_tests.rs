@@ -33,9 +33,10 @@ fn has_numeric_call(line: &str, needle: &str) -> bool {
 
 #[test]
 fn ui_pages_use_theme_tokens_only() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    collect_rs(&root, &mut files);
+    collect_rs(&root.join("ui"), &mut files);
+    files.push(root.join("ui.rs"));
     files.sort();
     let mut violations = Vec::new();
     for path in files {
@@ -57,6 +58,14 @@ fn ui_pages_use_theme_tokens_only() {
                     has_numeric_call(line, "CornerRadius::same("),
                 ),
                 ("add_space(<number>)", has_numeric_call(line, "add_space(")),
+                (
+                    "Margin::same(<number>)",
+                    has_numeric_call(line, "Margin::same("),
+                ),
+                (
+                    "Margin::symmetric(<number>)",
+                    has_numeric_call(line, "Margin::symmetric("),
+                ),
             ];
             for (rule, hit) in checks {
                 if hit {

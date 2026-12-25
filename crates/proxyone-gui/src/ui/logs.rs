@@ -1,18 +1,19 @@
 //! 独立日志页：整页日志浏览，支持关键字与级别筛选。
 //!
-//! 自 cards.rs 的日志卡延伸——排查问题时需要更大的阅读面与过滤能力；
-//! 由日志卡 ↗ 进入，「← 返回」或 Esc 回到主界面。数据仍是引擎的内存
-//! 环形缓冲（完整历史在日志文件里），筛选只作用于显示与复制。
+//! 由侧栏进入，`Esc` 回到主界面。数据仍是引擎的内存环形缓冲
+//! （完整历史在日志文件里），筛选只作用于显示与复制。
 
 use eframe::egui;
 
 use super::App;
+use super::icons;
 use super::theme::{
-    CTRL_SM, NARROW_BREAKPOINT, RADIUS_XS, SPACE_SM, SPACE_XS, SZ_CAPTION, Tone, palette,
+    COMPACT_BREAKPOINT, CTRL_SM, RADIUS_MD, RADIUS_XS, SPACE_MD, SPACE_SM, SPACE_XS, SZ_SMALL,
+    Tone, palette,
 };
 use super::widgets::{
-    ButtonVariant, CardVariant, card, empty_state, log_line, page_header, styled_button_sm,
-    text_input,
+    ButtonSize, ButtonVariant, CardVariant, button_with_icon, card, checkbox, empty_state,
+    log_line, page_header, styled_button_sm, text_input,
 };
 use proxyone_core::engine::{LogLevel, Snapshot};
 
@@ -77,15 +78,29 @@ impl App {
 
         let subtitle = format!("内存保留最近 {} 条 · 完整历史见日志文件", snap.logs.len());
         page_header(ui, self.dark, "日志", Some(&subtitle), |ui| {
-            if styled_button_sm(ui, "清空", ButtonVariant::Secondary, self.dark)
-                .on_hover_text("清空内存中的全部日志")
-                .clicked()
+            if button_with_icon(
+                ui,
+                icons::trash(),
+                "清空",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                self.dark,
+            )
+            .on_hover_text("清空内存中的全部日志")
+            .clicked()
             {
                 self.confirm_action = Some(super::ConfirmAction::ClearLogs);
             }
-            if styled_button_sm(ui, "复制", ButtonVariant::Secondary, self.dark)
-                .on_hover_text("复制当前筛选结果")
-                .clicked()
+            if button_with_icon(
+                ui,
+                icons::copy(),
+                "复制",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                self.dark,
+            )
+            .on_hover_text("复制当前筛选结果")
+            .clicked()
             {
                 let text = shown
                     .iter()
@@ -109,7 +124,7 @@ impl App {
                 text_input(ui, &mut self.log_search, w, "按关键字过滤消息内容…", true);
             });
             ui.add_space(SPACE_XS);
-            let narrow = ui.available_width() < NARROW_BREAKPOINT;
+            let narrow = ui.available_width() < COMPACT_BREAKPOINT;
             ui.horizontal_wrapped(|ui| {
                 level_toggle(
                     ui,
@@ -145,7 +160,7 @@ impl App {
                 );
                 ui.add_space(SPACE_SM);
                 let mut follow = self.log_follow;
-                if ui.checkbox(&mut follow, "跟随最新").changed() {
+                if checkbox(ui, &mut follow, "跟随最新", self.dark).changed() {
                     self.log_follow = follow;
                 }
                 if !self.log_follow
@@ -170,7 +185,7 @@ impl App {
                                 shown.len(),
                                 snap.logs.len()
                             ))
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                         );
                     });
@@ -185,7 +200,7 @@ impl App {
                                 shown.len(),
                                 snap.logs.len()
                             ))
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                         );
                     });
@@ -194,27 +209,36 @@ impl App {
         });
         ui.add_space(SPACE_SM);
 
-        // 日志体：填满页脚之上的全部余量（预算规则与设置页一致）
-        let body_h = ui.available_height().max(60.0);
-        egui::ScrollArea::vertical()
-            .id_salt("logs-page")
-            .stick_to_bottom(self.log_follow)
-            .auto_shrink([false, false])
-            .max_height(body_h)
+        // 日志体：控制台外框 + 填满页脚之上的全部余量（高度扣除 Frame 内边距与描边）
+        let console_margin = SPACE_MD;
+        let body_h = (ui.available_height() - 2.0 * console_margin - 2.0).max(60.0);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+            .inner_margin(egui::Margin::same(console_margin as i8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                if shown.is_empty() {
-                    empty_state(
-                        ui,
-                        self.dark,
-                        "没有匹配的日志",
-                        Some("试试调整关键字或点亮更多级别"),
-                        |_| {},
-                    );
-                }
-                for e in &shown {
-                    log_line(ui, e, self.dark);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("logs-page")
+                    .stick_to_bottom(self.log_follow)
+                    .auto_shrink([false, false])
+                    .max_height(body_h)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if shown.is_empty() {
+                            empty_state(
+                                ui,
+                                self.dark,
+                                "没有匹配的日志",
+                                Some("试试调整关键字或点亮更多级别"),
+                                |_| {},
+                            );
+                        }
+                        for e in &shown {
+                            log_line(ui, e, self.dark);
+                        }
+                    });
             });
     }
 }
@@ -253,7 +277,7 @@ fn level_toggle(
     let resp = ui.add(
         egui::Button::new(
             egui::RichText::new(format!("{label} {count}"))
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(text),
         )
         .fill(fill)

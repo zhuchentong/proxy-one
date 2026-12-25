@@ -5,11 +5,12 @@
 
 use eframe::egui;
 
+use super::icons;
 use super::theme::{
-    DIALOG_MD, DIALOG_SM, MODAL_PADDING, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SZ_SMALL, Tone,
-    palette,
+    DIALOG_MD, DIALOG_SM, ICON_SM, MODAL_PADDING, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SZ_SMALL,
+    Tone, palette,
 };
-use super::widgets::{ButtonVariant, modal_frame, styled_button, styled_button_sm};
+use super::widgets::{ButtonVariant, checkbox, modal_frame, styled_button, styled_button_sm};
 use super::{App, ClosePrompt, ConfirmAction, renumber_priorities};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,10 +132,34 @@ impl App {
                     .inner_margin(egui::Margin::same(SPACE_MD as i8 + 2))
                     .show(ui, |ui| {
                         ui.set_max_width(420.0);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(msg).size(SZ_SMALL).color(*color))
+                        let tone = [
+                            Tone::Success,
+                            Tone::Warning,
+                            Tone::Danger,
+                            Tone::Info,
+                            Tone::Accent,
+                        ]
+                        .into_iter()
+                        .find(|t| p.tone(*t).fg == *color)
+                        .unwrap_or(Tone::Info);
+                        let icon = match tone {
+                            Tone::Success => icons::check(),
+                            Tone::Warning | Tone::Danger => icons::alert(),
+                            _ => icons::info(),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Image::new(icon)
+                                    .tint(*color)
+                                    .fit_to_exact_size(egui::vec2(ICON_SM, ICON_SM)),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg).size(SZ_SMALL).color(*color),
+                                )
                                 .wrap(),
-                        );
+                            );
+                        });
                     });
             });
     }
@@ -613,7 +638,7 @@ impl App {
                         .color(p.text_muted),
                 );
                 ui.add_space(SPACE_MD);
-                ui.checkbox(&mut self.close_hint_dont_show, "不再提示");
+                checkbox(ui, &mut self.close_hint_dont_show, "不再提示", dark);
                 ui.add_space(SPACE_MD);
                 ui.horizontal(|ui| {
                     if styled_button(ui, "取消", ButtonVariant::Secondary, dark).clicked() {

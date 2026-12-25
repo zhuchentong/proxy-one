@@ -8,12 +8,12 @@ use eframe::egui;
 
 use super::App;
 use super::theme::{
-    NARROW_BREAKPOINT, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_NUM, SZ_SECTION,
-    SZ_SMALL, Tone, palette,
+    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, STAT_4COL_MIN, SZ_NUM, SZ_SECTION, SZ_SMALL, Tone,
+    palette,
 };
 use super::widgets::{
     ButtonVariant, CardVariant, badge, card, latency_color, page_header, page_scroll,
-    phase_indicator, rate_bar, status_dot, status_glyph, styled_button_sm,
+    phase_indicator, rate_bar, status_indicator, status_tone, styled_button_sm,
 };
 use proxyone_core::engine::{HealthStatus, Snapshot};
 use proxyone_core::util::fmt_bytes;
@@ -215,8 +215,7 @@ impl App {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (tone, label) = phase_indicator(snap.phase);
-                status_dot(ui, tone, self.dark);
-                ui.label(egui::RichText::new(label).strong().size(SZ_SECTION));
+                status_indicator(ui, tone, label, self.dark, SZ_SECTION);
                 ui.label(
                     egui::RichText::new("当前上游")
                         .size(SZ_SMALL)
@@ -252,7 +251,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new("最近 15 分钟 · 每格 1 秒")
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                     );
                 });
@@ -263,44 +262,32 @@ impl App {
             let scale = crate::ui::theme::heat_scale(self.dark);
             let peak = self.rate_history.iter().map(|s| s.rate).max().unwrap_or(0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("低")
-                        .size(SZ_CAPTION)
-                        .color(p.text_muted),
-                );
+                ui.label(egui::RichText::new("低").size(SZ_SMALL).color(p.text_muted));
                 for color in scale {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 2.0, color);
                 }
-                ui.label(
-                    egui::RichText::new("高")
-                        .size(SZ_CAPTION)
-                        .color(p.text_muted),
-                );
+                ui.label(egui::RichText::new("高").size(SZ_SMALL).color(p.text_muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let text = if peak > 0 {
                         format!("峰值 {}/s", fmt_bytes(peak))
                     } else {
                         "峰值 —".to_string()
                     };
-                    ui.label(
-                        egui::RichText::new(text)
-                            .size(SZ_CAPTION)
-                            .color(p.text_muted),
-                    );
+                    ui.label(egui::RichText::new(text).size(SZ_SMALL).color(p.text_muted));
                 });
             });
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("15 分钟前")
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new("现在")
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                     );
                 });
@@ -439,17 +426,13 @@ impl App {
                             );
                         }
                     }
-                    let (d, tone) =
-                        status_glyph(st.map(|u| u.status).unwrap_or(HealthStatus::Unknown));
-                    ui.label(
-                        egui::RichText::new(d)
-                            .color(p.tone(tone).fg)
-                            .size(SZ_SECTION),
-                    );
-                    ui.label(
-                        egui::RichText::new(st.map(|u| u.status.label()).unwrap_or("未知"))
-                            .size(SZ_SMALL)
-                            .color(p.text_muted),
+                    let status = st.map(|u| u.status).unwrap_or(HealthStatus::Unknown);
+                    status_indicator(
+                        ui,
+                        status_tone(status),
+                        st.map(|u| u.status.label()).unwrap_or("未知"),
+                        self.dark,
+                        SZ_SMALL,
                     );
                 });
             });
@@ -492,7 +475,7 @@ impl App {
                         fmt_bytes(u.peak_up),
                         fmt_bytes(u.peak_down),
                     ))
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
                 );
                 ui.add_space(SPACE_XXS);
@@ -506,7 +489,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new("最近 20 分钟 · 每格 10 秒")
-                                .size(SZ_CAPTION)
+                                .size(SZ_SMALL)
                                 .color(p.text_muted),
                         );
                     });
@@ -545,7 +528,7 @@ impl App {
 /// 行内 `item_spacing` 归零、列宽按「可用宽 − 分隔线」精确计算：
 /// egui 默认元素间距（8px/项）与分隔线固有宽度不占公式，否则整行溢出卡片。
 fn big_stat_row(ui: &mut egui::Ui, p: &super::theme::Palette, cols: &[(&str, &str)]) {
-    if ui.available_width() < NARROW_BREAKPOINT && cols.len() > 2 {
+    if ui.available_width() < STAT_4COL_MIN && cols.len() > 2 {
         for chunk in cols.chunks(2) {
             big_stat_line(ui, p, chunk);
             ui.add_space(SPACE_XS);
@@ -590,7 +573,7 @@ fn big_stat_col(
             ui.label(egui::RichText::new(value).strong().size(SZ_NUM));
             ui.label(
                 egui::RichText::new(label)
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
         },

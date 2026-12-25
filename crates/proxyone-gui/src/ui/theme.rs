@@ -27,13 +27,16 @@ pub(crate) struct ToneColors {
 }
 
 /// 字号刻度：全 UI 只使用这几档，保证节奏一致。
-pub(crate) const SZ_CAPTION: f32 = 11.5;
 pub(crate) const SZ_SMALL: f32 = 12.0;
 pub(crate) const SZ_BODY: f32 = 13.0;
 pub(crate) const SZ_SECTION: f32 = 13.5;
 pub(crate) const SZ_TITLE: f32 = 16.0;
 /// 统计页大数字专用档。
 pub(crate) const SZ_NUM: f32 = 20.0;
+/// 连接失败页等空状态大标题。
+pub(crate) const SZ_HERO: f32 = 22.0;
+/// 按钮/控件文字专用档。
+pub(crate) const SZ_CONTROL: f32 = 12.5;
 
 /// 间距刻度（px）。
 pub(crate) const SPACE_XXS: f32 = 2.0;
@@ -56,6 +59,8 @@ pub(crate) const CTRL_MD: f32 = 28.0;
 
 /// 卡片内边距（px）。
 pub(crate) const CARD_PADDING: i8 = 10;
+/// 页面内容区外边距（px）。
+pub(crate) const PAGE_PADDING: i8 = 10;
 /// 弹层内边距（px）。
 pub(crate) const MODAL_PADDING: i8 = 16;
 /// 内容区最大宽度（px）。
@@ -66,7 +71,20 @@ pub(crate) const FOOTER_H: f32 = 38.0;
 pub(crate) const DIALOG_SM: f32 = 440.0;
 pub(crate) const DIALOG_MD: f32 = 520.0;
 /// 响应式断点：低于此宽度表单改为纵向、头部动作换行。
-pub(crate) const NARROW_BREAKPOINT: f32 = 600.0;
+pub(crate) const COMPACT_BREAKPOINT: f32 = 460.0;
+/// 统计指标 4 列阈值：低于此宽度时 2×2 排列。
+pub(crate) const STAT_4COL_MIN: f32 = 560.0;
+
+/// 图标尺寸（px）。
+pub(crate) const ICON_SM: f32 = 14.0;
+pub(crate) const ICON_MD: f32 = 18.0;
+/// 表单标签列宽（px）。
+pub(crate) const FORM_LABEL_W: f32 = 96.0;
+/// 拨动开关尺寸（px）。
+pub(crate) const SWITCH_W: f32 = 36.0;
+pub(crate) const SWITCH_H: f32 = 20.0;
+/// 键盘焦点环宽度（px）。
+pub(crate) const FOCUS_RING_W: f32 = 2.0;
 
 /// 明暗两套语义色板。
 pub(crate) struct Palette {
@@ -240,9 +258,10 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
         style
             .text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(SZ_BODY));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(SZ_CONTROL),
+        );
         style
             .text_styles
             .insert(egui::TextStyle::Small, egui::FontId::proportional(SZ_SMALL));
@@ -250,9 +269,10 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
             egui::TextStyle::Heading,
             egui::FontId::proportional(SZ_TITLE),
         );
-        style
-            .text_styles
-            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::monospace(SZ_CONTROL),
+        );
         style.spacing.item_spacing = egui::vec2(SPACE_MD, SPACE_SM);
         style.spacing.button_padding = egui::vec2(SPACE_LG, SPACE_SM);
         style.spacing.scroll.bar_width = 6.0;
@@ -330,6 +350,13 @@ mod tests {
                 "theme dark={dark} primary button contrast {}",
                 contrast(p.accent, p.accent_fg)
             );
+            for bg in [p.bg, p.surface] {
+                assert!(
+                    contrast(p.accent, bg) >= 3.0,
+                    "theme dark={dark} focus ring contrast {}",
+                    contrast(p.accent, bg)
+                );
+            }
             for tone in [
                 Tone::Neutral,
                 Tone::Accent,

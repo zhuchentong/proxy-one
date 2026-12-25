@@ -6,10 +6,12 @@ use std::hash::Hash;
 
 use eframe::egui;
 
+use super::icons;
 use super::theme::{
-    CARD_PADDING, CTRL_MD, CTRL_SM, MODAL_PADDING, NARROW_BREAKPOINT, RADIUS_LG, RADIUS_MD,
-    RADIUS_SM, RADIUS_XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, SPACE_XXS, SZ_BODY,
-    SZ_CAPTION, SZ_SECTION, SZ_SMALL, SZ_TITLE, Tone, palette,
+    CARD_PADDING, COMPACT_BREAKPOINT, CTRL_MD, CTRL_SM, FOCUS_RING_W, FORM_LABEL_W, ICON_MD,
+    ICON_SM, MODAL_PADDING, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XS, SPACE_XXL, SPACE_XXS, SWITCH_H, SWITCH_W, SZ_BODY, SZ_CONTROL, SZ_SECTION,
+    SZ_SMALL, SZ_TITLE, Tone, palette,
 };
 use proxyone_core::engine::{HealthStatus, LogEntry, LogLevel, Phase};
 
@@ -55,7 +57,7 @@ pub(crate) fn badge(ui: &mut egui::Ui, text: &str, tone: Tone, dark: bool) -> eg
         .corner_radius(egui::CornerRadius::same(RADIUS_XS))
         .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XXS as i8))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(SZ_CAPTION).color(t.fg));
+            ui.label(egui::RichText::new(text).size(SZ_SMALL).color(t.fg));
         })
         .response
 }
@@ -80,6 +82,43 @@ pub(crate) fn status_dot(ui: &mut egui::Ui, tone: Tone, dark: bool) -> egui::Res
     ui.painter()
         .circle_filled(rect.center(), 4.5, palette(dark).tone(tone).fg);
     resp
+}
+
+/// 「圆点 + 文案」状态指示：全站唯一状态点表达，替代 RichText 字形圆点。
+pub(crate) fn status_indicator(
+    ui: &mut egui::Ui,
+    tone: Tone,
+    label: &str,
+    dark: bool,
+    size: f32,
+) -> egui::Response {
+    let p = palette(dark);
+    ui.horizontal(|ui| {
+        status_dot(ui, tone, dark);
+        ui.label(egui::RichText::new(label).size(size).color(p.tone(tone).fg));
+    })
+    .response
+}
+
+/// 结构化元数据行：键值项可换行排列，替代 ` · ` 长串拼接。
+pub(crate) fn meta_row(ui: &mut egui::Ui, dark: bool, items: &[(&str, String)]) {
+    let p = palette(dark);
+    ui.horizontal_wrapped(|ui| {
+        for (idx, (label, value)) in items.iter().enumerate() {
+            if value.is_empty() {
+                continue;
+            }
+            if idx > 0 {
+                ui.add_space(SPACE_SM);
+            }
+            ui.label(
+                egui::RichText::new(*label)
+                    .size(SZ_SMALL)
+                    .color(p.text_muted),
+            );
+            ui.label(egui::RichText::new(value).size(SZ_SMALL).color(p.text));
+        }
+    });
 }
 
 /// 按钮语义分级：Primary=主操作、Secondary=次操作（有边框）、
@@ -139,10 +178,33 @@ pub(crate) fn button(
     size: ButtonSize,
     dark: bool,
 ) -> ButtonResponse {
+    button_impl(ui, text, None, variant, size, dark)
+}
+
+/// 带前置 SVG 图标的按钮：用于「添加」「测试全部」等需要强化识别的次操作。
+pub(crate) fn button_with_icon(
+    ui: &mut egui::Ui,
+    icon: egui::ImageSource<'static>,
+    text: &str,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    dark: bool,
+) -> ButtonResponse {
+    button_impl(ui, text, Some(icon), variant, size, dark)
+}
+
+fn button_impl(
+    ui: &mut egui::Ui,
+    text: &str,
+    icon: Option<egui::ImageSource<'static>>,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    dark: bool,
+) -> ButtonResponse {
     let p = palette(dark);
     let enabled = ui.is_enabled();
     let height = size.height();
-    let font_id = egui::FontId::proportional(12.5);
+    let font_id = egui::FontId::proportional(SZ_CONTROL);
     let text_color = if !enabled {
         p.text_muted
     } else {
@@ -156,7 +218,12 @@ pub(crate) fn button(
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font_id.clone(), text_color);
-    let width = galley.size().x + SPACE_LG * 2.0;
+    let icon_w = if icon.is_some() {
+        ICON_SM + SPACE_SM
+    } else {
+        0.0
+    };
+    let width = galley.size().x + icon_w + SPACE_LG * 2.0;
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -227,19 +294,35 @@ pub(crate) fn button(
     }
     if resp.has_focus() {
         painter.rect_stroke(
-            rect.expand(2.0),
+            rect.expand(FOCUS_RING_W),
             corner,
-            egui::Stroke::new(2.0, p.info),
+            egui::Stroke::new(FOCUS_RING_W, p.accent),
             egui::StrokeKind::Outside,
         );
     }
+    let text_center = if icon.is_some() {
+        rect.center() + egui::vec2(icon_w / 2.0, 0.0)
+    } else {
+        rect.center()
+    };
     painter.text(
-        rect.center(),
+        text_center,
         egui::Align2::CENTER_CENTER,
         text,
         font_id,
         text_color,
     );
+    if let Some(icon) = icon {
+        let content_w = galley.size().x + icon_w;
+        let left = rect.center().x - content_w / 2.0;
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(left + ICON_SM / 2.0, rect.center().y),
+            egui::vec2(ICON_SM, ICON_SM),
+        );
+        egui::Image::new(icon)
+            .tint(text_color)
+            .paint_at(ui, icon_rect);
+    }
     let mut clicked = enabled && resp.clicked();
     if enabled && resp.has_focus() {
         let key = ui.input_mut(|i| {
@@ -273,13 +356,28 @@ pub(crate) fn styled_button_sm(
     button(ui, text, variant, ButtonSize::Sm, dark)
 }
 
-/// 图标/行内操作按钮：28×28 命中区域，悬停淡底，支持焦点环与键盘激活。
-pub(crate) fn icon_button(
+/// SVG 图标按钮：28×28 命中区、tooltip、焦点环与键盘激活。
+pub(crate) fn icon_button_svg(
     ui: &mut egui::Ui,
-    glyph: &str,
+    icon: egui::ImageSource<'static>,
     tooltip: &str,
     tone: Tone,
     dark: bool,
+) -> ButtonResponse {
+    icon_button_shell(ui, tooltip, tone, dark, |ui, rect, fg| {
+        egui::Image::new(icon).tint(fg).paint_at(
+            ui,
+            egui::Rect::from_center_size(rect.center(), egui::vec2(ICON_MD, ICON_MD)),
+        );
+    })
+}
+
+fn icon_button_shell(
+    ui: &mut egui::Ui,
+    tooltip: &str,
+    tone: Tone,
+    dark: bool,
+    paint: impl FnOnce(&mut egui::Ui, egui::Rect, egui::Color32),
 ) -> ButtonResponse {
     let p = palette(dark);
     let enabled = ui.is_enabled();
@@ -297,26 +395,19 @@ pub(crate) fn icon_button(
     } else {
         p.tone(tone).fg
     };
-    let painter = ui.painter_at(rect.expand(3.0));
     let corner = egui::CornerRadius::same(RADIUS_XS);
     if hovered || active {
-        painter.rect_filled(rect, corner, p.hover);
+        ui.painter().rect_filled(rect, corner, p.hover);
     }
     if resp.has_focus() {
-        painter.rect_stroke(
-            rect.expand(2.0),
+        ui.painter().rect_stroke(
+            rect.expand(FOCUS_RING_W),
             corner,
-            egui::Stroke::new(2.0, p.info),
+            egui::Stroke::new(FOCUS_RING_W, p.accent),
             egui::StrokeKind::Outside,
         );
     }
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        egui::FontId::proportional(14.0),
-        fg,
-    );
+    paint(ui, rect, fg);
     let mut clicked = enabled && resp.clicked();
     if enabled && resp.has_focus() {
         let key = ui.input_mut(|i| {
@@ -335,11 +426,109 @@ pub(crate) fn icon_button(
     ButtonResponse { clicked, resp }
 }
 
+/// 自绘复选框：accent 填充 + 对勾图形，支持焦点环、禁用态与键盘切换。
+pub(crate) fn checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    dark: bool,
+) -> egui::Response {
+    let p = palette(dark);
+    let enabled = ui.is_enabled();
+    let font_id = egui::FontId::proportional(SZ_SMALL);
+    let label_galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        font_id,
+        if enabled { p.text } else { p.text_muted },
+    );
+    let box_size = 16.0;
+    let label_w = if label.is_empty() {
+        0.0
+    } else {
+        SPACE_SM + label_galley.size().x
+    };
+    let size = egui::vec2(box_size + label_w, 20.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(size, sense);
+    let pointer_clicked = enabled && resp.clicked();
+    let key_clicked = enabled
+        && resp.has_focus()
+        && ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        });
+    if pointer_clicked || key_clicked {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let box_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + box_size / 2.0, rect.center().y),
+            egui::vec2(box_size, box_size),
+        );
+        let corner = egui::CornerRadius::same(RADIUS_XS);
+        let (fill, stroke) = if !enabled {
+            (p.hover, p.border)
+        } else if *checked {
+            (p.accent, p.accent)
+        } else if resp.hovered() {
+            (p.hover, p.border_strong)
+        } else {
+            (p.field, p.border_strong)
+        };
+        ui.painter().rect_filled(box_rect, corner, fill);
+        ui.painter().rect_stroke(
+            box_rect,
+            corner,
+            egui::Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let c = box_rect.center();
+            let stroke = egui::Stroke::new(2.0, p.accent_fg);
+            ui.painter().line_segment(
+                [egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x - 1.0, c.y + 3.0)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(c.x - 1.0, c.y + 3.0),
+                    egui::pos2(c.x + 4.5, c.y - 3.5),
+                ],
+                stroke,
+            );
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                box_rect.expand(FOCUS_RING_W),
+                corner,
+                egui::Stroke::new(FOCUS_RING_W, p.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+        if !label.is_empty() {
+            ui.painter_at(rect).galley(
+                egui::pos2(
+                    box_rect.right() + SPACE_SM,
+                    rect.center().y - label_galley.size().y / 2.0,
+                ),
+                label_galley,
+                if enabled { p.text } else { p.text_muted },
+            );
+        }
+    }
+    resp
+}
+
 /// 极简拨动开关：聚焦时可读，支持 Enter/Space 切换。
 pub(crate) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, dark: bool) -> egui::Response {
     let p = palette(dark);
     let enabled = ui.is_enabled();
-    let size = egui::vec2(36.0, 20.0);
+    let size = egui::vec2(SWITCH_W, SWITCH_H);
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -369,9 +558,9 @@ pub(crate) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, dark: bool) -> egu
         painter.rect_filled(rect, corner, fill);
         if resp.has_focus() {
             painter.rect_stroke(
-                rect.expand(2.0),
+                rect.expand(FOCUS_RING_W),
                 corner,
-                egui::Stroke::new(2.0, p.info),
+                egui::Stroke::new(FOCUS_RING_W, p.accent),
                 egui::StrokeKind::Outside,
             );
         }
@@ -386,7 +575,51 @@ pub(crate) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, dark: bool) -> egu
     resp
 }
 
-/// 设置项开关行：标题 + 拨动开关 + 弱化说明。返回开关是否被切换。
+/// 统一设置项行：标签列固定宽度、控件对齐，hint 置于控件下方；紧凑宽度下控件右对齐。
+pub(crate) fn settings_row<R>(
+    ui: &mut egui::Ui,
+    dark: bool,
+    label: &str,
+    hint: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let p = palette(dark);
+    let label_color = p.text_muted;
+    if ui.available_width() < COMPACT_BREAKPOINT {
+        let r = ui
+            .horizontal(|ui| {
+                ui.label(egui::RichText::new(label).size(SZ_SMALL).color(label_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add)
+                    .inner
+            })
+            .inner;
+        if !hint.is_empty() {
+            ui.label(egui::RichText::new(hint).size(SZ_SMALL).color(label_color));
+        }
+        r
+    } else {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(FORM_LABEL_W, CTRL_MD),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(egui::RichText::new(label).size(SZ_SMALL).color(label_color));
+                },
+            );
+            ui.vertical(|ui| {
+                let r = ui.horizontal(|ui| add(ui)).inner;
+                if !hint.is_empty() {
+                    ui.label(egui::RichText::new(hint).size(SZ_SMALL).color(label_color));
+                }
+                r
+            })
+            .inner
+        })
+        .inner
+    }
+}
+
+/// 设置项开关行：标题 + 右对齐开关，hint 置于控件下方。返回开关是否被切换。
 pub(crate) fn switch_row(
     ui: &mut egui::Ui,
     dark: bool,
@@ -394,18 +627,81 @@ pub(crate) fn switch_row(
     hint: &str,
     on: &mut bool,
 ) -> bool {
-    let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(title).size(SZ_BODY));
-        let r = toggle_switch(ui, on, dark);
-        changed = r.changed();
-        ui.label(
-            egui::RichText::new(hint)
-                .size(SZ_CAPTION)
-                .color(palette(dark).text_muted),
+    settings_row(ui, dark, title, hint, |ui| {
+        toggle_switch(ui, on, dark).changed()
+    })
+}
+
+/// 可折叠区：统一 chevron SVG 与焦点样式，替代 egui 默认 CollapsingHeader。
+pub(crate) fn disclosure(
+    ui: &mut egui::Ui,
+    dark: bool,
+    id_salt: impl Hash + std::fmt::Debug,
+    label: &str,
+    default_open: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let p = palette(dark);
+    let id = ui.make_persistent_id(id_salt);
+    let mut open = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || default_open));
+    let enabled = ui.is_enabled();
+    let font_id = egui::FontId::proportional(SZ_SMALL);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        font_id,
+        if enabled { p.text } else { p.text_muted },
+    );
+    let height = CTRL_SM;
+    let width = ICON_SM + SPACE_XS + galley.size().x;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let clicked = enabled && resp.clicked();
+    let key = enabled
+        && resp.has_focus()
+        && ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        });
+    if clicked || key {
+        open = !open;
+        resp.mark_changed();
+    }
+    ui.data_mut(|d| d.insert_temp(id, open));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(FOCUS_RING_W),
+            egui::CornerRadius::same(RADIUS_XS),
+            egui::Stroke::new(FOCUS_RING_W, p.accent),
+            egui::StrokeKind::Outside,
         );
-    });
-    changed
+    }
+    let icon = if open {
+        icons::chevron_down()
+    } else {
+        icons::chevron_right()
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + ICON_SM / 2.0, rect.center().y),
+        egui::vec2(ICON_SM, ICON_SM),
+    );
+    let image = egui::Image::new(icon).tint(p.text_muted);
+    image.paint_at(ui, icon_rect);
+    ui.painter_at(rect).galley(
+        egui::pos2(
+            icon_rect.right() + SPACE_XS,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        if enabled { p.text } else { p.text_muted },
+    );
+    if open {
+        ui.add_space(SPACE_XS);
+        add(ui);
+    }
 }
 
 /// 日志级别配色。
@@ -429,12 +725,12 @@ pub(crate) fn phase_indicator(phase: Phase) -> (Tone, &'static str) {
     }
 }
 
-/// 健康状态指示（圆点字形 + 语义角色），上游卡与统计页共用。
-pub(crate) fn status_glyph(status: HealthStatus) -> (&'static str, Tone) {
+/// 健康状态对应的语义角色（供 [`status_indicator`] 使用）。
+pub(crate) fn status_tone(status: HealthStatus) -> Tone {
     match status {
-        HealthStatus::Up => ("●", Tone::Success),
-        HealthStatus::Down => ("●", Tone::Danger),
-        HealthStatus::Unknown => ("○", Tone::Neutral),
+        HealthStatus::Up => Tone::Success,
+        HealthStatus::Down => Tone::Danger,
+        HealthStatus::Unknown => Tone::Neutral,
     }
 }
 
@@ -456,7 +752,7 @@ pub(crate) fn log_line(ui: &mut egui::Ui, e: &LogEntry, dark: bool) {
         egui::Label::new(
             egui::RichText::new(e.line())
                 .monospace()
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(level_color(e.level, dark)),
         )
         .selectable(true),
@@ -488,11 +784,11 @@ pub(crate) fn page_header(
     actions: impl FnOnce(&mut egui::Ui),
 ) {
     let muted = palette(dark).text_muted;
-    let narrow = ui.available_width() < NARROW_BREAKPOINT;
+    let narrow = ui.available_width() < COMPACT_BREAKPOINT;
     if narrow {
         ui.label(egui::RichText::new(title).size(SZ_TITLE).strong());
         if let Some(s) = subtitle {
-            ui.label(egui::RichText::new(s).size(SZ_CAPTION).color(muted));
+            ui.label(egui::RichText::new(s).size(SZ_SMALL).color(muted));
         }
         ui.horizontal_wrapped(|ui| actions(ui));
     } else {
@@ -500,7 +796,7 @@ pub(crate) fn page_header(
             ui.label(egui::RichText::new(title).size(SZ_TITLE).strong());
             if let Some(s) = subtitle {
                 ui.add_space(SPACE_MD);
-                ui.label(egui::RichText::new(s).size(SZ_CAPTION).color(muted));
+                ui.label(egui::RichText::new(s).size(SZ_SMALL).color(muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 actions(ui);
@@ -519,10 +815,10 @@ pub(crate) fn section_header(
     actions: impl FnOnce(&mut egui::Ui),
 ) {
     let muted = palette(dark).text_muted;
-    if ui.available_width() < NARROW_BREAKPOINT {
+    if ui.available_width() < COMPACT_BREAKPOINT {
         ui.label(egui::RichText::new(title).size(SZ_SECTION).strong());
         if let Some(s) = subtitle {
-            ui.label(egui::RichText::new(s).size(SZ_CAPTION).color(muted));
+            ui.label(egui::RichText::new(s).size(SZ_SMALL).color(muted));
         }
         ui.horizontal_wrapped(|ui| {
             actions(ui);
@@ -532,7 +828,7 @@ pub(crate) fn section_header(
             ui.label(egui::RichText::new(title).size(SZ_SECTION).strong());
             if let Some(s) = subtitle {
                 ui.add_space(SPACE_SM);
-                ui.label(egui::RichText::new(s).size(SZ_CAPTION).color(muted));
+                ui.label(egui::RichText::new(s).size(SZ_SMALL).color(muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 actions(ui);
@@ -592,13 +888,13 @@ pub(crate) fn empty_state(
 pub(crate) fn form_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     let dark = ui.visuals().dark_mode;
     let muted = palette(dark).text_muted;
-    if ui.available_width() < NARROW_BREAKPOINT {
+    if ui.available_width() < COMPACT_BREAKPOINT {
         ui.label(egui::RichText::new(label).size(SZ_SMALL).color(muted));
         add(ui);
     } else {
         ui.horizontal_wrapped(|ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(96.0, CTRL_MD),
+                egui::vec2(FORM_LABEL_W, CTRL_MD),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.label(egui::RichText::new(label).size(SZ_SMALL).color(muted));

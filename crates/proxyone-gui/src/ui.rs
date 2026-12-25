@@ -6,6 +6,7 @@
 mod cards;
 mod cf_pool;
 mod dialogs;
+mod icons;
 mod logs;
 mod nav;
 mod rules;
@@ -1633,7 +1634,7 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(palette(self.dark).bg)
-                    .inner_margin(egui::Margin::same(10)),
+                    .inner_margin(egui::Margin::same(theme::PAGE_PADDING)),
             )
             .show(ui, |ui| {
                 let avail = ui.available_width();
@@ -1682,6 +1683,11 @@ impl eframe::App for App {
 impl App {
     /// 远程后端连接失败时的可见错误页（即使 --minimized 也保持窗口可见）。
     fn connection_error_view(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::theme::{
+            SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XXL, SZ_BODY, SZ_HERO, SZ_SMALL,
+        };
+        use crate::ui::widgets::{ButtonVariant, CardVariant, card, styled_button};
+
         let ctx = ui.ctx().clone();
         let dark = self.dark;
         let p = palette(dark);
@@ -1689,75 +1695,112 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
-                    .inner_margin(egui::Margin::same(24)),
+                    .inner_margin(egui::Margin::same(SPACE_XXL as i8)),
             )
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.label(
-                        egui::RichText::new("后台服务未连接")
-                            .size(22.0)
-                            .strong()
-                            .color(p.danger),
+                    ui.add_space(SPACE_XXL * 2.0);
+                    let width = (ui.available_width() - SPACE_XXL * 2.0).clamp(260.0, 440.0);
+                    let height = ui.available_height();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            card(ui, &p, CardVariant::Default, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("后台服务未连接")
+                                            .size(SZ_HERO)
+                                            .strong()
+                                            .color(p.danger),
+                                    );
+                                    ui.add_space(SPACE_MD);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "无法连接本地控制通道：{}",
+                                            proxyone_client::control_socket_path().display()
+                                        ))
+                                        .size(SZ_SMALL)
+                                        .monospace()
+                                        .color(p.text_muted),
+                                    );
+                                    ui.add_space(SPACE_SM);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "后台代理服务可能尚未启动、已停止或正在重启。界面每秒自动重连。",
+                                        )
+                                        .size(SZ_BODY),
+                                    );
+                                    if let Some(msg) = &self.version_error {
+                                        ui.add_space(SPACE_MD);
+                                        ui.label(
+                                            egui::RichText::new(format!("版本不兼容：{msg}"))
+                                                .size(SZ_BODY)
+                                                .color(p.danger),
+                                        );
+                                    }
+                                    ui.add_space(SPACE_XL);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if styled_button(
+                                            ui,
+                                            "启动后台服务",
+                                            ButtonVariant::Primary,
+                                            dark,
+                                        )
+                                        .clicked()
+                                        {
+                                            match proxyone_core::platform::daemon_launch::spawn_daemon(
+                                                &[],
+                                            ) {
+                                                Ok(_) => self.notify((
+                                                    "已请求启动后台服务，等待连接…".into(),
+                                                    p.tone(theme::Tone::Accent).fg,
+                                                )),
+                                                Err(e) => self.notify((
+                                                    format!("启动后台服务失败: {e}"),
+                                                    p.tone(theme::Tone::Danger).fg,
+                                                )),
+                                            }
+                                        }
+                                        if styled_button(
+                                            ui,
+                                            "重试连接",
+                                            ButtonVariant::Secondary,
+                                            dark,
+                                        )
+                                        .clicked()
+                                        {
+                                            let events = self.engine.poll();
+                                            self.handle_backend_events(&ctx, events);
+                                            self.sync_remote_summary();
+                                            if self.engine.connected() {
+                                                self.notify((
+                                                    "已连接后台代理服务".into(),
+                                                    p.tone(theme::Tone::Success).fg,
+                                                ));
+                                            } else {
+                                                self.notify((
+                                                    "仍未连接后台服务，请确认后台代理服务已启动".into(),
+                                                    p.tone(theme::Tone::Warning).fg,
+                                                ));
+                                            }
+                                        }
+                                        if styled_button(
+                                            ui,
+                                            "退出界面",
+                                            ButtonVariant::Tertiary,
+                                            dark,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.exit_app(&ctx);
+                                        }
+                                    });
+                                });
+                            });
+                        },
                     );
-                    ui.add_space(12.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "无法连接本地控制通道：{}",
-                            proxyone_client::control_socket_path().display()
-                        ))
-                        .size(13.0)
-                        .color(p.text_muted),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "后台代理服务可能尚未启动、已停止或正在重启。界面每秒自动重连。",
-                        )
-                        .size(13.0),
-                    );
-                    if let Some(msg) = &self.version_error {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!("版本不兼容：{msg}"))
-                                .size(13.0)
-                                .color(p.danger),
-                        );
-                    }
-                    ui.add_space(18.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("重试连接").clicked() {
-                            let events = self.engine.poll();
-                            self.handle_backend_events(&ctx, events);
-                            self.sync_remote_summary();
-                            if self.engine.connected() {
-                                self.notify((
-                                    "已连接后台代理服务".into(),
-                                    p.tone(theme::Tone::Success).fg,
-                                ));
-                            } else {
-                                self.notify((
-                                    "仍未连接后台服务，请确认后台代理服务已启动".into(),
-                                    p.tone(theme::Tone::Warning).fg,
-                                ));
-                            }
-                        }
-                        if ui.button("启动后台服务").clicked() {
-                            match proxyone_core::platform::daemon_launch::spawn_daemon(&[]) {
-                                Ok(_) => self.notify((
-                                    "已请求启动后台服务，等待连接…".into(),
-                                    p.tone(theme::Tone::Accent).fg,
-                                )),
-                                Err(e) => self.notify((
-                                    format!("启动后台服务失败: {e}"),
-                                    p.tone(theme::Tone::Danger).fg,
-                                )),
-                            }
-                        }
-                        if ui.button("退出界面").clicked() {
-                            self.exit_app(&ctx);
-                        }
-                    });
                 });
             });
     }

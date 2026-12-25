@@ -3,10 +3,12 @@
 use eframe::egui;
 
 use super::App;
-use super::theme::{SPACE_MD, SPACE_SM, SPACE_XS, SZ_CAPTION, SZ_SMALL, Tone, palette};
+use super::icons;
+use super::theme::{SPACE_MD, SPACE_SM, SPACE_XS, SZ_SMALL, Tone, palette};
 use super::widgets::{
-    ButtonVariant, CardVariant, banner, card, form_row, icon_button, number_input, page_header,
-    page_scroll, section_header, styled_button_sm, switch_row, text_input,
+    ButtonSize, ButtonVariant, CardVariant, banner, button_with_icon, card, form_row,
+    icon_button_svg, number_input, page_header, page_scroll, section_header, styled_button_sm,
+    switch_row, text_input,
 };
 
 impl App {
@@ -46,7 +48,7 @@ impl App {
             ui.add_space(SPACE_MD);
             ui.label(
                 egui::RichText::new("修改后需通过底部保存按钮应用。")
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
             );
         });
@@ -194,7 +196,7 @@ impl App {
                             "手动授权命令: {}",
                             proxyone_core::platform::tun_auth::grant_hint()
                         ))
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.text_muted),
                     );
                 }
@@ -205,7 +207,7 @@ impl App {
                 egui::RichText::new(
                     "TUN 需要可执行文件带 cap_net_admin,cap_net_raw；自动更新会替换可执行文件，更新后需重新授权（或在重启后回此页点击授权）",
                 )
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(p.text_muted),
             );
         });
@@ -246,7 +248,7 @@ impl App {
                 egui::RichText::new(
                     "WireGuard keepalive 通常为 25s，建议将 UDP 空闲超时设置为 60s 以上",
                 )
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(p.text_muted),
             );
             ui.add_space(SPACE_SM);
@@ -265,7 +267,7 @@ impl App {
             } else {
                 ui.label(
                     egui::RichText::new("当前平台仅支持合成 ICMP Echo Reply，不支持 ICMP 直连转发")
-                        .size(SZ_CAPTION)
+                        .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
             }
@@ -285,7 +287,9 @@ impl App {
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 40.0).max(120.0);
                     changed = text_input(ui, &mut value, w, "例如 39.107.90.188", true).changed();
-                    remove = icon_button(ui, "×", "删除地址", Tone::Danger, self.dark).clicked();
+                    remove =
+                        icon_button_svg(ui, icons::trash(), "删除地址", Tone::Danger, self.dark)
+                            .clicked();
                 });
                 if changed {
                     self.cfg.tun.bypass_cidrs[i] = value;
@@ -304,7 +308,15 @@ impl App {
                 self.dirty = true;
                 self.tun_error = None;
             }
-            if styled_button_sm(ui, "＋ 添加地址", ButtonVariant::Secondary, self.dark).clicked()
+            if button_with_icon(
+                ui,
+                icons::plus(),
+                "添加地址",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                self.dark,
+            )
+            .clicked()
             {
                 self.cfg.tun.bypass_cidrs.push(String::new());
                 self.dirty = true;
@@ -315,7 +327,7 @@ impl App {
                 egui::RichText::new(
                     "仅支持 IPv4 单地址（/32），例如 WireGuard 服务端 39.107.90.188；保存时自动规范化为 IP/32 并去重。",
                 )
-                .size(SZ_CAPTION)
+                .size(SZ_SMALL)
                 .color(p.text_muted),
             );
         });

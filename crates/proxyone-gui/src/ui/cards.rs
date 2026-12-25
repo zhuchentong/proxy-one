@@ -3,14 +3,16 @@
 use eframe::egui;
 
 use super::App;
+use super::icons;
 use super::stats::samples;
 use super::theme::{
-    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_CAPTION, SZ_NUM, SZ_SECTION, SZ_SMALL, Tone,
-    palette,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXS, SZ_NUM, SZ_SECTION, SZ_SMALL, SZ_TITLE,
+    Tone, palette,
 };
 use super::widgets::{
-    ButtonVariant, CardVariant, badge, banner, card, icon_button, latency_color, phase_indicator,
-    select_input, status_glyph, styled_button, styled_button_sm, text_input, text_input_secret,
+    ButtonSize, ButtonVariant, CardVariant, badge, banner, button_with_icon, card, checkbox,
+    icon_button_svg, latency_color, phase_indicator, select_input, status_dot, status_indicator,
+    status_tone, styled_button, styled_button_sm, text_input, text_input_secret,
 };
 use proxyone_core::config::{self, UpstreamConfig, UpstreamKind};
 use proxyone_core::engine::{HealthStatus, Phase, Snapshot};
@@ -20,27 +22,40 @@ impl App {
     pub(crate) fn status_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let p = palette(self.dark);
         let (tone, label) = phase_indicator(snap.phase);
-        let dot = p.tone(tone).fg;
         let running = matches!(
             snap.phase,
             Phase::Running | Phase::Starting | Phase::Stopping
         );
         card(ui, &p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("●").color(dot).size(SZ_SECTION));
-                ui.label(egui::RichText::new(label).strong().size(SZ_NUM));
+            ui.horizontal_wrapped(|ui| {
+                status_indicator(ui, tone, label, self.dark, SZ_TITLE);
                 if let Some(e) = &snap.error {
                     ui.colored_label(p.danger, egui::RichText::new(e).size(SZ_SMALL));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
-                        if styled_button(ui, "■ 停止", ButtonVariant::Danger, self.dark).clicked()
+                        if button_with_icon(
+                            ui,
+                            icons::square(),
+                            "停止",
+                            ButtonVariant::Danger,
+                            ButtonSize::Md,
+                            self.dark,
+                        )
+                        .clicked()
                         {
                             self.engine.stop();
                         }
-                    } else if styled_button(ui, "▶ 启动", ButtonVariant::Primary, self.dark)
-                        .clicked()
+                    } else if button_with_icon(
+                        ui,
+                        icons::play(),
+                        "启动",
+                        ButtonVariant::Primary,
+                        ButtonSize::Md,
+                        self.dark,
+                    )
+                    .clicked()
                     {
                         let cfg = self.cfg.clone();
                         self.engine.start(cfg);
@@ -48,21 +63,33 @@ impl App {
                 });
             });
             let (tot_up, tot_down, tot_conns, tot_rup, tot_rdown) = snap.traffic_totals();
-            ui.add_space(SPACE_XS);
+            ui.add_space(SPACE_MD);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("↑").size(SZ_NUM).color(p.text_muted));
-                ui.label(
-                    egui::RichText::new(format!("{}/s", fmt_bytes(tot_rup)))
-                        .monospace()
-                        .size(SZ_NUM),
-                );
-                ui.add_space(SPACE_SM);
-                ui.label(egui::RichText::new("↓").size(SZ_NUM).color(p.text_muted));
-                ui.label(
-                    egui::RichText::new(format!("{}/s", fmt_bytes(tot_rdown)))
-                        .monospace()
-                        .size(SZ_NUM),
-                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("实时上传")
+                            .size(SZ_SMALL)
+                            .color(p.text_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{}/s", fmt_bytes(tot_rup)))
+                            .monospace()
+                            .size(SZ_NUM),
+                    );
+                });
+                ui.add_space(SPACE_LG);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("实时下载")
+                            .size(SZ_SMALL)
+                            .color(p.text_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{}/s", fmt_bytes(tot_rdown)))
+                            .monospace()
+                            .size(SZ_NUM),
+                    );
+                });
                 let w = (ui.available_width() - SPACE_XS).clamp(40.0, 160.0);
                 draw_sparkline(
                     ui,
@@ -72,15 +99,15 @@ impl App {
                     p.field,
                 );
             });
-            ui.add_space(SPACE_XS);
-            ui.horizontal(|ui| {
+            ui.add_space(SPACE_SM);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!("监听 {}", snap.listen))
                         .monospace()
                         .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
-                ui.label(egui::RichText::new("·").color(p.text_muted));
+                ui.add_space(SPACE_SM);
                 ui.label(
                     egui::RichText::new("当前上游")
                         .size(SZ_SMALL)
@@ -97,12 +124,12 @@ impl App {
                 ui.add_space(SPACE_XS);
                 ui.label(
                     egui::RichText::new(format!(
-                        "累计 ↑ {}  ↓ {}  ·  连接 {}",
+                        "累计上传 {}   累计下载 {}   连接 {}",
                         fmt_bytes(tot_up),
                         fmt_bytes(tot_down),
                         tot_conns
                     ))
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
                 );
             }
@@ -124,16 +151,32 @@ impl App {
     pub(crate) fn section_row(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let title = format!("上游 · {}", snap.upstreams.len());
         super::widgets::section_header(ui, self.dark, &title, None, |ui| {
-            if styled_button_sm(ui, "＋ 添加", ButtonVariant::Tertiary, self.dark).clicked() {
+            if button_with_icon(
+                ui,
+                icons::plus(),
+                "添加",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                self.dark,
+            )
+            .clicked()
+            {
                 self.show_add = !self.show_add;
                 if self.show_add {
                     self.new_user.clear();
                     self.new_pass.clear();
                 }
             }
-            if styled_button_sm(ui, "测试全部", ButtonVariant::Tertiary, self.dark)
-                .on_hover_text("并发测试所有上游连通性")
-                .clicked()
+            if button_with_icon(
+                ui,
+                icons::refresh(),
+                "测试全部",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                self.dark,
+            )
+            .on_hover_text("并发测试所有上游连通性")
+            .clicked()
             {
                 if self.engine.is_running() {
                     self.engine.test_all();
@@ -173,42 +216,33 @@ impl App {
                     return;
                 };
                 let pri = self.cfg.upstreams[i].priority;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     badge(ui, &format!("P{pri}"), Tone::Accent, self.dark);
-                    text_input(ui, &mut edit.draft_mut().name, 70.0, "", false);
-                    text_input(
+                    text_input(ui, &mut edit.draft_mut().name, 110.0, "名称", false);
+                    select_input(
                         ui,
-                        &mut edit.draft_mut().addr,
-                        (ui.available_width() - 180.0).max(80.0),
-                        "",
-                        true,
+                        format!("edit-kind{i}"),
+                        edit.draft().kind.label(),
+                        76.0,
+                        |ui| {
+                            for k in [UpstreamKind::Auto, UpstreamKind::Http, UpstreamKind::Socks5]
+                            {
+                                ui.selectable_value(&mut edit.draft_mut().kind, k, k.label());
+                            }
+                        },
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, "×", "取消编辑", Tone::Neutral, self.dark).clicked()
-                        {
-                            cancel = true;
-                        }
-                        if icon_button(ui, "✓", "确认修改", Tone::Success, self.dark).clicked()
-                        {
-                            confirm = true;
-                        }
-                        select_input(
-                            ui,
-                            format!("edit-kind{i}"),
-                            edit.draft().kind.label(),
-                            58.0,
-                            |ui| {
-                                for k in
-                                    [UpstreamKind::Auto, UpstreamKind::Http, UpstreamKind::Socks5]
-                                {
-                                    ui.selectable_value(&mut edit.draft_mut().kind, k, k.label());
-                                }
-                            },
-                        );
-                    });
                 });
-                ui.add_space(SPACE_XXS);
-                ui.horizontal(|ui| {
+                ui.add_space(SPACE_XS);
+                let addr_w = ui.available_width().max(120.0);
+                text_input(
+                    ui,
+                    &mut edit.draft_mut().addr,
+                    addr_w,
+                    "地址 host:port",
+                    true,
+                );
+                ui.add_space(SPACE_XS);
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("凭据")
                             .size(SZ_SMALL)
@@ -229,9 +263,19 @@ impl App {
                     );
                     ui.label(
                         egui::RichText::new("留空即不使用，保存后生效")
-                            .size(SZ_CAPTION)
+                            .size(SZ_SMALL)
                             .color(p.text_muted),
                     );
+                });
+                ui.add_space(SPACE_XS);
+                ui.horizontal(|ui| {
+                    if styled_button_sm(ui, "保存", ButtonVariant::Primary, self.dark).clicked() {
+                        confirm = true;
+                    }
+                    if styled_button_sm(ui, "取消", ButtonVariant::Tertiary, self.dark).clicked()
+                    {
+                        cancel = true;
+                    }
                 });
             } else {
                 let pri = self.cfg.upstreams[i].priority;
@@ -239,27 +283,14 @@ impl App {
                 let kind_label = self.cfg.upstreams[i].kind.label();
                 ui.horizontal(|ui| {
                     badge(ui, &format!("P{pri}"), Tone::Accent, self.dark);
-                    ui.label(egui::RichText::new(&name).strong().size(SZ_SECTION));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&name).strong().size(SZ_SECTION))
+                            .truncate(),
+                    );
                     if pending {
                         badge(ui, "待保存", Tone::Warning, self.dark);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, "×", "删除（保存后生效）", Tone::Danger, self.dark)
-                            .clicked()
-                        {
-                            self.pending_action = Some(RowAction::Del(i));
-                        }
-                        if icon_button(ui, "↓", "下移", Tone::Neutral, self.dark).clicked() {
-                            self.pending_action = Some(RowAction::Down(i));
-                        }
-                        if icon_button(ui, "↑", "上移", Tone::Neutral, self.dark).clicked() {
-                            self.pending_action = Some(RowAction::Up(i));
-                        }
-                        if icon_button(ui, "改", "编辑名称/地址/类型", Tone::Neutral, self.dark)
-                            .clicked()
-                        {
-                            begin = true;
-                        }
                         if testing {
                             ui.add(egui::Spinner::new().color(p.text));
                             ui.label(
@@ -273,6 +304,7 @@ impl App {
                                     let c = latency_color(ms, self.dark);
                                     ui.label(
                                         egui::RichText::new(format!("{ms} ms"))
+                                            .monospace()
                                             .size(SZ_SMALL)
                                             .color(c),
                                     );
@@ -280,36 +312,25 @@ impl App {
                                 None => {
                                     ui.label(
                                         egui::RichText::new("— ms")
+                                            .monospace()
                                             .size(SZ_SMALL)
                                             .color(p.text_muted),
                                     );
                                 }
-                            };
+                            }
                         }
                         match st {
                             Some(u) => {
-                                let (d, tone) = status_glyph(u.status);
-                                ui.label(
-                                    egui::RichText::new(d)
-                                        .color(p.tone(tone).fg)
-                                        .size(SZ_SECTION),
-                                );
-                                ui.label(
-                                    egui::RichText::new(u.status.label())
-                                        .size(SZ_SMALL)
-                                        .color(p.text_muted),
-                                );
+                                let tone = status_tone(u.status);
+                                status_indicator(ui, tone, u.status.label(), self.dark, SZ_SMALL);
                             }
                             None => {
-                                ui.label(
-                                    egui::RichText::new("未知")
-                                        .size(SZ_SMALL)
-                                        .color(p.text_muted),
-                                );
+                                status_indicator(ui, Tone::Neutral, "未知", self.dark, SZ_SMALL);
                             }
                         }
                     });
                 });
+                ui.add_space(SPACE_XXS);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(&self.cfg.upstreams[i].addr)
@@ -320,9 +341,52 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new(kind_label)
-                                .size(SZ_CAPTION)
+                                .size(SZ_SMALL)
                                 .color(p.text_muted),
                         );
+                    });
+                });
+                ui.add_space(SPACE_XS);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button_svg(
+                            ui,
+                            icons::trash(),
+                            "删除（保存后生效）",
+                            Tone::Danger,
+                            self.dark,
+                        )
+                        .clicked()
+                        {
+                            self.pending_action = Some(RowAction::Del(i));
+                        }
+                        if icon_button_svg(
+                            ui,
+                            icons::arrow_down(),
+                            "下移",
+                            Tone::Neutral,
+                            self.dark,
+                        )
+                        .clicked()
+                        {
+                            self.pending_action = Some(RowAction::Down(i));
+                        }
+                        if icon_button_svg(ui, icons::arrow_up(), "上移", Tone::Neutral, self.dark)
+                            .clicked()
+                        {
+                            self.pending_action = Some(RowAction::Up(i));
+                        }
+                        if icon_button_svg(
+                            ui,
+                            icons::pencil(),
+                            "编辑名称/地址/类型",
+                            Tone::Neutral,
+                            self.dark,
+                        )
+                        .clicked()
+                        {
+                            begin = true;
+                        }
                     });
                 });
             }
@@ -330,7 +394,7 @@ impl App {
                 ui.add_space(SPACE_XS);
                 let rate = if u.rate_up > 0 || u.rate_down > 0 {
                     format!(
-                        "↑ {}/s  ↓ {}/s  ·  ",
+                        "↑ {}/s  ↓ {}/s    ",
                         fmt_bytes(u.rate_up),
                         fmt_bytes(u.rate_down)
                     )
@@ -339,12 +403,12 @@ impl App {
                 };
                 ui.label(
                     egui::RichText::new(format!(
-                        "{rate}↑ {}  ↓ {}  ·  {} 次连接",
+                        "{rate}累计 ↑ {}  ↓ {}    连接 {}",
                         fmt_bytes(u.bytes_up),
                         fmt_bytes(u.bytes_down),
                         u.conns
                     ))
-                    .size(SZ_CAPTION)
+                    .size(SZ_SMALL)
                     .color(p.text_muted),
                 );
             }
@@ -374,54 +438,58 @@ impl App {
             ui.set_min_width(ui.available_width());
             ui.label(egui::RichText::new("添加上游").strong().size(SZ_SECTION));
             ui.add_space(SPACE_XS);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("名称")
                         .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
-                text_input(ui, &mut self.new_name, 90.0, "", false);
+                text_input(ui, &mut self.new_name, 110.0, "", false);
                 ui.label(
                     egui::RichText::new("地址")
                         .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
-                text_input(ui, &mut self.new_addr, 130.0, "", true);
-            });
-            ui.add_space(SPACE_XS);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("凭据")
-                        .size(SZ_SMALL)
-                        .color(p.text_muted),
-                );
-                text_input(ui, &mut self.new_user, 110.0, "用户名（可选）", false);
-                text_input_secret(ui, &mut self.new_pass, 110.0, "密码（可选）");
-                ui.label(
-                    egui::RichText::new("留空即不使用")
-                        .size(SZ_CAPTION)
-                        .color(p.text_muted),
-                );
-            });
-            ui.add_space(SPACE_XS);
-            ui.horizontal(|ui| {
+                text_input(ui, &mut self.new_addr, 180.0, "", true);
                 ui.label(
                     egui::RichText::new("类型")
                         .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
-                select_input(ui, "new-kind", self.new_kind.label(), 58.0, |ui| {
+                select_input(ui, "new-kind", self.new_kind.label(), 72.0, |ui| {
                     for k in [UpstreamKind::Auto, UpstreamKind::Http, UpstreamKind::Socks5] {
                         ui.selectable_value(&mut self.new_kind, k, k.label());
                     }
                 });
+            });
+            ui.add_space(SPACE_XS);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new("置顶")
+                    egui::RichText::new("凭据")
                         .size(SZ_SMALL)
                         .color(p.text_muted),
                 );
-                ui.checkbox(&mut self.new_top, "");
-                if styled_button_sm(ui, "添加", ButtonVariant::Primary, self.dark).clicked() {
+                text_input(ui, &mut self.new_user, 120.0, "用户名（可选）", false);
+                text_input_secret(ui, &mut self.new_pass, 120.0, "密码（可选）");
+                ui.label(
+                    egui::RichText::new("留空即不使用")
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
+                );
+                checkbox(ui, &mut self.new_top, "置顶", self.dark);
+            });
+            ui.add_space(SPACE_SM);
+            ui.horizontal(|ui| {
+                if button_with_icon(
+                    ui,
+                    icons::plus(),
+                    "添加",
+                    ButtonVariant::Primary,
+                    ButtonSize::Sm,
+                    self.dark,
+                )
+                .clicked()
+                {
                     self.submit_new_upstream();
                 }
                 if styled_button_sm(ui, "取消", ButtonVariant::Tertiary, self.dark).clicked() {
@@ -449,8 +517,9 @@ impl App {
         };
         ui.horizontal(|ui| {
             if self.dirty {
+                status_dot(ui, Tone::Warning, self.dark);
                 ui.label(
-                    egui::RichText::new("● 有未保存修改")
+                    egui::RichText::new("有未保存修改")
                         .size(SZ_SMALL)
                         .color(p.tone(Tone::Warning).fg),
                 );
