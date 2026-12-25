@@ -23,7 +23,7 @@
   与 -Mirror、-PreferMirror 互斥。
 
 .PARAMETER Mirror
-  ghproxy 类镜像前缀，例如 https://gh-proxy.com/。指定的镜像优先，失败后回退直连 GitHub。
+  ghproxy 类镜像前缀，例如 https://gh-proxy.org/。指定的镜像优先，失败后回退直连 GitHub。
   与 -DownloadBase、-PreferMirror 互斥。
 
 .PARAMETER Proxy
@@ -57,7 +57,7 @@
 .EXAMPLE
   pwsh -ExecutionPolicy Bypass -File install.ps1
   pwsh -ExecutionPolicy Bypass -File install.ps1 -InstallDir D:\Tools\proxyone
-  pwsh -ExecutionPolicy Bypass -File install.ps1 -Mirror https://gh-proxy.com/
+  pwsh -ExecutionPolicy Bypass -File install.ps1 -Mirror https://gh-proxy.org/
   pwsh -ExecutionPolicy Bypass -File install.ps1 -Uninstall
   pwsh -ExecutionPolicy Bypass -File install.ps1 -Uninstall -Purge
 #>
@@ -90,10 +90,13 @@ $ProgressPreference = 'SilentlyContinue'
 $Repo = 'zhuchentong/proxy-one'
 $GitHubBase = "https://github.com/$Repo/releases/latest/download"
 # 仅当显式传入 -PreferMirror 时才会使用；公共 ghproxy 域名可能变化，可按需修改或改用 -Mirror。
+# 列表按 2026-12-25 三轮实测下载速度排序（同一 2-6MB 资产分块串行采样）：
+# gh-proxy.org 三轮稳定 0.21-0.30 MB/s；gh-proxy.com / ghproxy.net / ghfast.top 已实测失效，勿再加回。
 $DefaultMirrors = @(
-    'https://gh-proxy.com/',
-    'https://ghproxy.net/',
-    'https://ghfast.top/'
+    'https://gh-proxy.org/',
+    'https://gh.acmsz.top/',
+    'https://gh.monlor.com/',
+    'https://cdn.akaere.online/'
 )
 $HostName = 'com.zhuchentong.proxyone'
 $RegKey = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName"

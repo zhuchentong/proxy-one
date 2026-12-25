@@ -114,7 +114,7 @@ iwr https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps
 For networks in mainland China, use a mirror (replace the example domain; prefer a local proxy or a trusted mirror):
 
 ```powershell
-iwr https://gh-proxy.com/https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1 -OutFile "$env:TEMP\proxyone-install.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\proxyone-install.ps1" -Mirror https://gh-proxy.com/
+iwr https://gh-proxy.org/https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1 -OutFile "$env:TEMP\proxyone-install.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\proxyone-install.ps1" -Mirror https://gh-proxy.org/
 ```
 
 > Third-party mirrors can disappear or tamper with the install script and downloaded executables; sha256 cannot defend against a malicious mirror. For a local proxy, set `$env:HTTPS_PROXY='http://127.0.0.1:7890'` first and then run the direct command.

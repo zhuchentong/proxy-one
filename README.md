@@ -119,7 +119,7 @@ iwr https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps
 国内网络可用镜像（示例域名可替换；优先本机代理或可信镜像）：
 
 ```powershell
-iwr https://gh-proxy.com/https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1 -OutFile "$env:TEMP\proxyone-install.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\proxyone-install.ps1" -Mirror https://gh-proxy.com/
+iwr https://gh-proxy.org/https://github.com/zhuchentong/proxy-one/releases/latest/download/install.ps1 -OutFile "$env:TEMP\proxyone-install.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\proxyone-install.ps1" -Mirror https://gh-proxy.org/
 ```
 
 > 第三方镜像可能失效或篡改安装脚本与程序，sha256 无法防恶意镜像；使用本机代理时先设置 `$env:HTTPS_PROXY='http://127.0.0.1:7890'` 再运行直连命令。
