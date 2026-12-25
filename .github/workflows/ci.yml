@@ -212,26 +212,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      # taiki-e action 只向已存在的 release 上传资产（内部为 gh release upload），
-      # 因此 release 由 create-release job 预先创建
-      - uses: taiki-e/upload-rust-binary-action@v1
-        with:
-          bin: proxyone
-          target: x86_64-pc-windows-msvc
-          include: README.md,install.ps1
-          token: ${{ secrets.GITHUB_TOKEN }}
-      # 多个 bin 不能共用默认归档名（含 $bin），插件支持组件单独一步上传；
-      # workspace 默认成员只有根 package，构建成员的二进制要指定其 manifest-path
-      - uses: taiki-e/upload-rust-binary-action@v1
-        with:
-          bin: proxyone-nmh
-          manifest-path: crates/proxyone-nmh/Cargo.toml
-          target: x86_64-pc-windows-msvc
-          token: ${{ secrets.GITHUB_TOKEN }}
+      # 与 release-linux 相同的「构建 → 校验 → 打包 → 最后一次性上传」形状：
+      # 之前用 taiki-e 边构建边上传，中途校验失败会留下「有裸 exe / 新 install.ps1、
+      # 缺 wintun.dll」的残缺 release（install.ps1 会因下载不到 wintun 而安装失败）。
+      - name: 构建 Windows 产物（静态 CRT）
+        run: cargo build --release --target x86_64-pc-windows-msvc -p proxyone -p proxyone-nmh
       - name: 校验 Windows 产物不依赖 VCRUNTIME140
         shell: pwsh
         run: ./scripts/check-windows-imports.ps1 target/x86_64-pc-windows-msvc/release/proxyone.exe target/x86_64-pc-windows-msvc/release/proxyone-nmh.exe
-      - name: 重新打包 Windows zip（含 wintun.dll）
+      # 自动更新器下载的裸 exe + 校验和（crates/proxyone-core/src/update.rs 按固定文件名筛选）；
+      # proxyone-nmh.exe 与 wintun.dll 由 install.ps1 下载（自动更新不负责更新它们，与 Linux 一致）
+      - name: 生成 sha256 校验和
+        shell: bash
+        run: |
+          cd target/x86_64-pc-windows-msvc/release
+          sha256sum proxyone.exe > proxyone.exe.sha256
+          sha256sum proxyone-nmh.exe > proxyone-nmh.exe.sha256
+          sha256sum wintun.dll > wintun.dll.sha256
+      - name: 打包 Windows zip（含 wintun.dll / install.ps1 / README）
         shell: pwsh
         run: |
           $dir = 'target/x86_64-pc-windows-msvc/release'
@@ -242,17 +240,13 @@ jobs:
           $zip = 'proxyone-x86_64-pc-windows-msvc.zip'
           Remove-Item $zip -Force -ErrorAction SilentlyContinue
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
-      # 自动更新器下载的裸 exe + 校验和（crates/proxyone-core/src/update.rs 按固定文件名筛选）；
-      # proxyone-nmh.exe 与 wintun.dll 由 install.ps1 下载（自动更新不负责更新它们，与 Linux 一致）
+      # 全部资产就绪后才上传；此前任何一步失败，release 上都不会出现半套资产
       - name: Upload raw exes, wintun, sha256, zip and install.ps1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           cd target/x86_64-pc-windows-msvc/release
-          sha256sum proxyone.exe > proxyone.exe.sha256
-          sha256sum proxyone-nmh.exe > proxyone-nmh.exe.sha256
-          sha256sum wintun.dll > wintun.dll.sha256
           gh release upload "$GITHUB_REF_NAME" proxyone.exe proxyone.exe.sha256 proxyone-nmh.exe proxyone-nmh.exe.sha256 wintun.dll wintun.dll.sha256 "$GITHUB_WORKSPACE/proxyone-x86_64-pc-windows-msvc.zip" "$GITHUB_WORKSPACE/install.ps1" --clobber -R "$GITHUB_REPOSITORY"
 
   release-extension:
