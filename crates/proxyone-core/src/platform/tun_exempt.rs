@@ -519,9 +519,15 @@ pub type ExemptWatcher = ExemptWatcherLinux;
 /// 环路形态：TUN 抓走本机其他进程（回环上游，如 clash/fmclient）的出站 →
 /// 送回引擎 → 引擎再转发给该上游 → 环。proxyone 自身的出站已由 egress 绑定
 /// 物理口，环只存在于上游进程的流量。Windows 没有按进程打标手段，改从
-/// `GetExtendedTcpTable` 嗅探「上游监听端口属主进程的已建立出站远端 IP」=
-/// 节点服务器，周期刷新覆盖换节点/换 IP；识别不到（UDP 类节点、未连上）的
-/// 上游进 `UNPROTECTED` 禁转发，`tun_watch` 看门狗兜底。
+/// Windows 的上游豁免：给上游进程的出站目的地装 `/32 via 原网关` bypass 路由。
+///
+/// 两个来源汇入同一个只增不减的目的集：
+/// - 周期嗅探：`GetExtendedTcpTable` 找「上游监听端口属主进程的已建立出站
+///   远端 IP」，提前把在线节点放行；
+/// - 逐流拦截（[`super::tun_guard`]）：TUN 捕获到的流若源自上游进程，引擎
+///   直接按直连拨出，并经 [`ExemptWatcherWindows::exempt_now`] 即时补路由。
+///
+/// 未在监听的上游进 `UNPROTECTED` 禁转发，`tun_watch` 看门狗兜底。
 #[cfg(target_os = "windows")]
 pub struct ExemptWatcherWindows {
     /// 需要豁免的回环上游：`(配置里的地址, 端口)`。
@@ -531,13 +537,42 @@ pub struct ExemptWatcherWindows {
     logger: LogSink,
     inner: Mutex<WinInner>,
     active: AtomicBool,
+    /// 串行化「刷新装路由」与「teardown 撤路由」：周期刷新在途时关闭 TUN，
+    /// 曾经在撤路由之后又把路由装回去（残留 bypass）。
+    op: tokio::sync::Mutex<()>,
 }
+
+/// 会话内出站目的地的上限：超出后淘汰最早加入的（同时撤其路由）。
+#[cfg(target_os = "windows")]
+const STICKY_CAP: usize = 512;
 
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct WinInner {
-    /// 上次装好 bypass 的完整目的集（上游服务器 + 系统 DNS）。
+    /// 上次装好 bypass 的完整目的集（上游出站目的地 + 系统 DNS）。
     applied: Option<Vec<Ipv4Addr>>,
+    /// 上次登记的未保护上游（`UNPROTECTED` 的来源）。
+    unprotected: Vec<String>,
+    /// 本会话内出现过的上游出站目的地，按加入顺序排列的集合。
+    ///
+    /// 不随嗅探结果收缩：节点连接时断时续，撤掉路由后的下一次重连就会落进
+    /// TUN。滞留的 /32 经原网关出去，与不开 TUN 时的走法一致。
+    sticky: Vec<Ipv4Addr>,
+}
+
+/// 把 `ip` 记入粘性集合；返回 `(是否新增, 因上限被淘汰的最早条目)`。
+#[cfg(target_os = "windows")]
+fn sticky_push(sticky: &mut Vec<Ipv4Addr>, ip: Ipv4Addr) -> (bool, Option<Ipv4Addr>) {
+    if sticky.contains(&ip) {
+        return (false, None);
+    }
+    let evicted = if sticky.len() >= STICKY_CAP {
+        Some(sticky.remove(0))
+    } else {
+        None
+    };
+    sticky.push(ip);
+    (true, evicted)
 }
 
 #[cfg(target_os = "windows")]
@@ -552,28 +587,44 @@ impl ExemptWatcherWindows {
             .iter()
             .filter_map(|u| loopback_upstream_port(&u.addr).map(|p| (u.addr.clone(), p)))
             .collect();
-        // Windows 没有按进程打标手段，豁免改走「嗅探」：上游监听端口的属主
-        // 进程 → 其已建立出站连接的远端 IP（= 节点服务器）→ 装 /32 bypass
-        // 路由。识别不到（未运行 / UDP 类节点）的上游进入 UNPROTECTED 禁转发。
+        // Windows 没有按进程打标手段，豁免改走「嗅探 + 逐流拦截」：上游监听端口
+        // 的属主进程 → 其已建立出站连接的远端 IP 提前放行；漏网的出站被 TUN
+        // 捕获后由 tun_guard 识别并即时豁免。未运行的上游进入 UNPROTECTED 禁转发。
         let w = Self {
             loopback,
             spec: spec.clone(),
             logger,
             inner: Mutex::new(WinInner::default()),
             active: AtomicBool::new(true),
+            op: tokio::sync::Mutex::new(()),
         };
         Ok(w)
     }
 
-    /// 首次识别并安装。解析失败的回环上游进入 `UNPROTECTED` 登记表（禁转发），
-    /// 不阻塞启用（上游重启/换 IP 由周期刷新与看门狗兜底）。
-    pub async fn install(&self) -> io::Result<()> {
+    /// 写一条日志（逐流拦截与本模块共用同一个日志出口）。
+    #[cfg(target_os = "windows")]
+    pub(super) fn log(&self, msg: &str) {
+        (self.logger)(msg);
+    }
+
+    /// 首次识别并安装。未在监听的回环上游进入 `UNPROTECTED` 登记表（禁转发），
+    /// 不阻塞启用（上游起来后由周期刷新补上）。
+    pub async fn install(self: Arc<Self>) -> io::Result<()> {
+        // 先登记逐流拦截再装路由：catch-all 一生效，上游进程尚未豁免的出站
+        // 就会涌进 TUN。
+        super::tun_guard::arm(
+            self.loopback.iter().map(|(_, p)| *p).collect(),
+            self.clone(),
+        );
         self.refresh(true).await
     }
 
     async fn refresh(&self, strict: bool) -> io::Result<()> {
         use crate::engine::egress;
         use crate::platform::tun_peers;
+
+        // 与 teardown 共享这把锁（见 `op` 字段注释）
+        let _op = self.op.lock().await;
 
         // 静态 bypass 可能被外部 VPN 客户端在默认路由变化后改写；即使没有
         // 回环上游也必须在每个刷新周期重新主张自有静态路由。
@@ -591,7 +642,8 @@ impl ExemptWatcherWindows {
         }
         let ports: Vec<u16> = self.loopback.iter().map(|(_, p)| *p).collect();
         let listeners = tun_peers::listener_pids(&ports)?;
-        let mut upstream_ips: Vec<Ipv4Addr> = Vec::new();
+        let mut seen: Vec<Ipv4Addr> = Vec::new();
+        let mut upstream_pids: BTreeSet<u32> = BTreeSet::new();
         let mut unprotected: Vec<String> = Vec::new();
         for (addr, port) in &self.loopback {
             let Some(pids) = listeners.get(port) else {
@@ -599,70 +651,85 @@ impl ExemptWatcherWindows {
                 unprotected.push(addr.clone());
                 continue;
             };
-            let mut peers: Vec<Ipv4Addr> = Vec::new();
+            // 在监听即视为已保护：它尚未豁免的出站被 TUN 捕获后由逐流拦截改走
+            // 直连，转发给它不再成环。此前「没有可识别的节点连接就禁转发」会让
+            // 空闲的上游等不来第一笔流量去建立连接（UDP 类节点则永远禁转发）。
             for pid in pids {
-                peers.extend(tun_peers::pid_established_peers(*pid)?);
-            }
-            peers.sort();
-            peers.dedup();
-            if peers.is_empty() {
-                // 在监听但没有可识别的节点连接（UDP 类节点 / 尚未连上）：
-                // 无法豁免 → 禁转发，防环路（看门狗兜底）
-                unprotected.push(addr.clone());
-            } else {
-                upstream_ips.extend(peers);
+                upstream_pids.insert(*pid);
+                seen.extend(tun_peers::pid_established_peers(*pid)?);
             }
         }
-        upstream_ips.sort();
-        upstream_ips.dedup();
+        // 逐流拦截按「监听进程 PID」识别上游进程，同步最新集合
+        super::tun_guard::set_upstream_pids(upstream_pids);
+        seen.sort();
+        seen.dedup();
 
-        // 系统 DNS 也旁路：第三方进程自己的解析不能拿到 fake-IP
-        let mut targets = upstream_ips.clone();
-        targets.extend(egress::system_dns_v4()?);
-        targets.sort();
-        targets.dedup();
-
+        // 目的集只增不减：嗅探到的目的地并入粘性集合，不因连接断开而撤路由。
         // 锁内只做判定与交换，路由安装（含 await）在锁外
-        let (needs_install, stale) = {
+        let (targets, sticky_len, evicted, routes_changed, blocked_changed) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match &g.applied {
-                Some(prev) if *prev == targets => (false, Vec::new()),
-                Some(prev) => {
-                    // 节点切换：上次有、这次没有的目标必须撤下，否则残留路由累积
-                    let stale: Vec<Ipv4Addr> = prev
-                        .iter()
-                        .copied()
-                        .filter(|ip| !targets.contains(ip))
-                        .collect();
-                    g.applied = Some(targets.clone());
-                    (true, stale)
-                }
-                None => {
-                    g.applied = Some(targets.clone());
-                    (true, Vec::new())
+            let mut evicted = Vec::new();
+            for ip in &seen {
+                if let Some(old) = sticky_push(&mut g.sticky, *ip).1 {
+                    evicted.push(old);
                 }
             }
+            // 系统 DNS 也旁路：第三方进程自己的解析不能拿到 fake-IP
+            let mut targets = g.sticky.clone();
+            targets.extend(egress::system_dns_v4()?);
+            targets.sort();
+            targets.dedup();
+            let routes_changed = g.applied.as_ref() != Some(&targets);
+            if routes_changed {
+                g.applied = Some(targets.clone());
+            }
+            let blocked_changed = g.unprotected != unprotected;
+            if blocked_changed {
+                g.unprotected = unprotected.clone();
+            }
+            (
+                targets,
+                g.sticky.len(),
+                evicted,
+                routes_changed,
+                blocked_changed,
+            )
         };
-        let changed = needs_install;
-        if needs_install {
-            if !stale.is_empty()
-                && let Err(e) = crate::platform::tun_routes::remove_bypass(&stale, &self.spec).await
+        if routes_changed {
+            if !evicted.is_empty()
+                && let Err(e) =
+                    crate::platform::tun_routes::remove_bypass(&evicted, &self.spec).await
             {
-                (self.logger)(&format!("[TUN 豁免] 撤下旧节点 bypass 失败（忽略）：{e}"));
+                self.log(&format!("[TUN 豁免] 撤下超限的旧 bypass 失败（忽略）：{e}"));
             }
-            crate::platform::tun_routes::install_bypass(&targets, &self.spec).await?;
+            // 启用期严格：冲突路由（如其他 VPN 的 /32）照旧让启用失败。运行期
+            // 逐流拦截可能带入与其他路由冲突的目的地，单条失败不应拖垮整批。
+            if let Err(e) = crate::platform::tun_routes::install_bypass(&targets, &self.spec).await
+            {
+                if strict {
+                    return Err(e);
+                }
+                for ip in &targets {
+                    if let Err(e) = crate::platform::tun_routes::install_bypass(
+                        std::slice::from_ref(ip),
+                        &self.spec,
+                    )
+                    .await
+                    {
+                        self.log(&format!("[TUN 豁免] 补 bypass {ip} 失败（忽略）：{e}"));
+                    }
+                }
+            }
         }
-        if changed {
+        if routes_changed || blocked_changed {
             set_unprotected(unprotected.clone());
             if unprotected.is_empty() {
-                (self.logger)(&format!(
-                    "[TUN 豁免] bypass 路由就绪：{} 个上游节点连接 + 系统 DNS（嗅探上游进程出站，/32 via 原网关）",
-                    upstream_ips.len()
+                self.log(&format!(
+                    "[TUN 豁免] bypass 路由就绪：{sticky_len} 个上游出站目的地 + 系统 DNS（嗅探 + 逐流拦截，/32 via 原网关）"
                 ));
             } else {
-                (self.logger)(&format!(
-                    "[TUN 豁免] 已豁免 {} 个上游节点；以下上游节点连接未能识别（暂禁转发，防环路）：{}",
-                    upstream_ips.len(),
+                self.log(&format!(
+                    "[TUN 豁免] 已豁免 {sticky_len} 个上游出站目的地；以下上游未在监听（暂禁转发，防环路）：{}",
                     unprotected.join("、")
                 ));
             }
@@ -677,9 +744,9 @@ impl ExemptWatcherWindows {
         Ok(())
     }
 
-    /// 周期刷新：重新嗅探上游进程的节点连接，集合变化才重装 bypass（旧节点撤下）。
-    /// E3/E4 实测：流量中节点 96% 采样可见、断开 <1ms 消失、新连 ~120ms 跟上，
-    /// 2s 周期内必然采到变化。
+    /// 周期刷新：重新嗅探上游进程的出站目的地，有新增才补装 bypass。
+    /// E3/E4 实测：流量中节点 96% 采样可见、新连 ~120ms 跟上，2s 周期内必然采到。
+    /// 连接断开时 <1ms 就从表里消失——所以这里不据此撤路由，见 `WinInner::sticky`。
     pub async fn run(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
         if self.loopback.is_empty() && self.spec.bypass_hosts.is_empty() {
             return;
@@ -712,6 +779,9 @@ impl ExemptWatcherWindows {
     /// TUN 关闭时移除 bypass 路由并清空登记表。
     pub async fn teardown(&self) {
         self.active.store(false, Ordering::SeqCst);
+        // 先停逐流拦截，再等在途刷新结束：否则刷新可能在撤路由之后又把路由装回去
+        super::tun_guard::disarm();
+        let _op = self.op.lock().await;
         clear_unprotected();
         if self.loopback.is_empty() {
             return;
@@ -726,6 +796,47 @@ impl ExemptWatcherWindows {
             && let Err(e) = crate::platform::tun_routes::remove_bypass(&ips, &self.spec).await
         {
             (self.logger)(&format!("[TUN 豁免] 清理 bypass 路由失败：{e}"));
+        }
+    }
+
+    /// 逐流拦截命中：立即为 `ip` 补 bypass 路由并记入粘性集合。
+    ///
+    /// 之后上游进程发往该目的地的连接由内核直接绕过 TUN，不再经过引擎。
+    pub async fn exempt_now(&self, ip: Ipv4Addr) {
+        if !self.active.load(Ordering::SeqCst) {
+            return;
+        }
+        let _op = self.op.lock().await;
+        if !self.active.load(Ordering::SeqCst) {
+            return;
+        }
+        let (fresh, evicted) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (fresh, evicted) = sticky_push(&mut g.sticky, ip);
+            // 同步记入 applied（保持有序）：teardown 按它撤路由，刷新按它判变化
+            if let Some(applied) = g.applied.as_mut()
+                && !applied.contains(&ip)
+            {
+                applied.push(ip);
+                applied.sort();
+            }
+            (fresh, evicted)
+        };
+        if let Some(old) = evicted {
+            let _ = crate::platform::tun_routes::remove_bypass(&[old], &self.spec).await;
+        }
+        if !fresh {
+            return;
+        }
+        match crate::platform::tun_routes::install_bypass(std::slice::from_ref(&ip), &self.spec)
+            .await
+        {
+            Ok(()) => {
+                self.log(&format!("[TUN 豁免] 上游进程出站 → 已直连并即时豁免 {ip}"));
+            }
+            Err(e) => self.log(&format!(
+                "[TUN 豁免] 即时豁免 {ip} 失败（该目的地此后仍按直连拦截）：{e}"
+            )),
         }
     }
 }
@@ -928,5 +1039,27 @@ mod tests {
         assert!(is_unprotected("127.0.0.1:7890"));
         clear_unprotected();
         assert!(!is_unprotected("127.0.0.1:7890"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn sticky_set_only_grows_until_cap() {
+        let mut sticky: Vec<Ipv4Addr> = Vec::new();
+        let first = Ipv4Addr::new(9, 9, 9, 9);
+        assert_eq!(sticky_push(&mut sticky, first), (true, None));
+        // 真机回归：节点连接断开后不能把它从集合里挤出去，否则重连会落进 TUN
+        assert_eq!(sticky_push(&mut sticky, first), (false, None));
+        assert_eq!(sticky.len(), 1);
+        for i in 1..STICKY_CAP as u32 {
+            let ip = Ipv4Addr::from(0x0A00_0000u32 + i);
+            assert_eq!(sticky_push(&mut sticky, ip), (true, None));
+        }
+        assert_eq!(sticky.len(), STICKY_CAP);
+        // 超限：淘汰最早加入的，并把它交给调用方撤路由
+        let over = Ipv4Addr::new(11, 0, 0, 1);
+        assert_eq!(sticky_push(&mut sticky, over), (true, Some(first)));
+        assert_eq!(sticky.len(), STICKY_CAP);
+        assert!(!sticky.contains(&first));
+        assert!(sticky.contains(&over));
     }
 }

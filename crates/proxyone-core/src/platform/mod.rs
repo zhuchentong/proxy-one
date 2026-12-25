@@ -94,6 +94,11 @@ pub mod tun_dns;
 #[path = "tun_peers_windows.rs"]
 pub mod tun_peers;
 
+/// 上游进程出站逐流拦截（Windows：按连接表属主识别并直连，防 TUN 环路）。
+#[cfg(target_os = "windows")]
+#[path = "tun_guard_windows.rs"]
+pub mod tun_guard;
+
 /// 命令行输出（Windows 发布版需要先附着父进程的控制台）。
 pub mod console;
 pub mod desktop;

@@ -638,7 +638,8 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     #[cfg(target_os = "windows")]
-    let installed = exempt.install().await;
+    // install 取走一份 Arc 以登记逐流拦截；本函数随后还要用 exempt 做回滚
+    let installed = exempt.clone().install().await;
     if let Err(e) = installed {
         tun_release(None, &spec, Some(&exempt), 0, state).await;
         return Err(e);

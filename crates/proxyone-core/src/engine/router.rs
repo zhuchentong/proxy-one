@@ -148,6 +148,32 @@ async fn dial_rule_direct(
     }
 }
 
+/// 上游进程出站（Windows TUN 逐流拦截）：绑定物理网卡直连，不进任何上游，失败不回落。
+#[cfg(target_os = "windows")]
+async fn dial_exempt_direct(
+    ctx: &Arc<EngineCtx>,
+    proto: &str,
+    host: &str,
+    port: u16,
+) -> Result<(Route, PrefixedStream), ConnectError> {
+    let timeout = Duration::from_secs(ctx.cfg.health.timeout_secs.max(1));
+    match upstream::connect_timeout(&format!("{host}:{port}"), timeout).await {
+        Ok(s) => {
+            if ctx.cfg.general.forward_log {
+                log_agg::record(
+                    ctx,
+                    LogCategory::Forward,
+                    format!("→ {proto} {host}:{port} [上游进程出站 直连]"),
+                );
+            }
+            Ok((Route::Direct, PrefixedStream::new(s, Vec::new())))
+        }
+        Err(e) => Err(ConnectError::Direct(format!(
+            "上游进程出站 {host}:{port} 直连失败: {e}"
+        ))),
+    }
+}
+
 /// 自动分流直连：日志标注来源，失败不回落。
 async fn dial_split_direct(
     ctx: &Arc<EngineCtx>,
@@ -305,17 +331,22 @@ async fn connect_chain(
     }
     let priorities: Vec<i32> = ctx.cfg.upstreams.iter().map(|u| u.priority).collect();
     let statuses = ctx.state.statuses();
-    let mut last_err = String::from("无候选上游");
+    let mut errs: Vec<String> = Vec::new();
     for i in candidate_order(&priorities, &statuses) {
         if Some(i) == skip {
             continue;
         }
         match try_upstream(ctx, proto, host, port, i).await {
             Ok(s) => return Ok((Route::Upstream(i), s)),
-            Err(e) => last_err = e,
+            Err(e) => errs.push(e),
         }
     }
-    Err(ConnectError::Exhausted(last_err))
+    // 逐个列出：只留最后一个会把首发原因（如上游拨号失败）淹没在后续的连带
+    // 错误里——全部 DOWN 时轮到的下一个上游往往报「尚未建立出站豁免」。
+    if errs.is_empty() {
+        errs.push("无候选上游".to_string());
+    }
+    Err(ConnectError::Exhausted(errs.join("；")))
 }
 
 /// 拨优选 IP：纯 TCP，TLS 由客户端完成（探活阶段才校验证书）。
@@ -441,6 +472,12 @@ async fn connect_target_with(
     // TUN 环路看门狗：同一目标短时间反复出现是环路的特征
     if super::egress::bypass_active() {
         super::tun_watch::note_target(host, port);
+    }
+    // Windows TUN：本机上游客户端自己的出站被 TUN 捕获后若再转回上游即成环
+    // （单条连接 1 秒内放大数百次）。在规则判定之前识别并改为直连。
+    #[cfg(target_os = "windows")]
+    if super::egress::bypass_active() && crate::platform::tun_guard::intercept(host, port) {
+        return dial_exempt_direct(ctx, proto, host, port).await;
     }
     let _ = &selection.normalized_host;
     if let Some(ri) = selection.rule_idx {

@@ -310,7 +310,7 @@ TUN 模式通过虚拟网卡全局接管本机 IPv4 流量（TCP 与 DNS），�
 - **环境要求与提示**：Linux 需要 `/dev/net/tun`（缺失时拒绝启用并提示 `modprobe tun`）；Windows 需要 `wintun.dll`（`install.ps1` 会从发行包下载并放到程序同目录；也可手动放置于程序同目录或 `System32`）。启动时若检测到 systemd-resolved stub（`127.0.0.53`）或存在全局 IPv6 默认路由，会分别记录 WARN 提示。当前数据面仅接管 IPv4（IPv6 未接管）；TUN 内 UDP 仅支持未分片 IPv4 报文（`FRAG≠0` 丢弃；目标端口 53 由 virtual DNS 接管）。
 - **上游豁免（防环路）**：TUN 开启后本机回环上游的出站也必须绕过 TUN，否则会形成环路：
   - **Linux**：引擎自动识别上游监听端口对应进程并写入 nft 表 `inet proxyone_tun`（chain `output`，标记后走旁路表）：root 上游按 `meta skuid 0` 豁免；同用户上游按 `/proc/<pid>/fd` 找到监听进程并定位其 cgroup v2 路径，写入 `socket cgroupv2 level N` 精确豁免；其它用户/无法识别或同用户带 filecap/setuid 的上游拒绝启用。上游监听尚未就绪时暂不转发并记录「尚未建立出站豁免」，等待监听后 2 秒内自动补豁免；上游重启后 cgroup id 变化会自动刷新规则。
-  - **Windows**：通过 `GetExtendedTcpTable` 嗅探上游进程的节点连接（监听端口 → 属主 PID → ESTABLISHED 远端 IP），对节点 IP 与系统 DNS 安装 `/32` bypass 路由经原网关；周期刷新，集合变化（节点切换）时重装并撤下旧路由；识别不到（未运行、空闲或 UDP 类节点）的上游暂禁转发以防环路。
+  - **Windows**：两道措施叠加，效果等同 Linux 的按进程豁免。① 逐流拦截：TUN 捕获到的流若源自上游进程（按系统连接表反查「远端 = 该流目的地、属主 = 上游监听进程 PID」），引擎改为绑定物理网卡直连，并立即为该目的地补 `/32` bypass 路由，后续连接由内核直接绕过 TUN；② 周期嗅探：`GetExtendedTcpTable`（监听端口 → 属主 PID → ESTABLISHED 远端 IP）提前把在线节点放行。目的集在会话内只增不减（上限 512）；未运行（端口无监听）的上游暂禁转发以防环路。已知边界：以域名形式到达的流、用独立进程出站的上游客户端无法按进程识别，由重复率告警与环路看门狗兜底；逐流拦截只看 TCP，上游进程自己发出的 UDP 不在其内（见下文「已知边界」）。
 - **DNS 接管**：Linux 由 TUN 路由天然截获 53 端口并由 tun2proxy virtual DNS 应答 fake-IP；Windows 只修改 TUN 适配器自身 DNS 指向 `198.18.0.1`（不动物理适配器），启停时刷新 DNS 缓存，适配器销毁即还原。
 - **启用闸门**：先测经引擎入口的基线链路，再启用 TUN 并做 5 秒自检（DNS 解析进入 fake-IP 池 + 经 TUN 的 HTTP 请求）；启用后自检失败且基线正常时自动回滚，基线本身不通时保留并告警。
 - **环路看门狗**：运行期若同一 `host:port` 在 1 秒内被请求 ≥30 次（锁存环路信号），且 15 秒内全部上游为 Down，判定为出站环路，自动关闭 TUN 并恢复直连，不自动重试。上游重启期间的分散流量突发不会误触发。
@@ -335,7 +335,7 @@ drain_secs = 10
 # bypass_cidrs = ["39.107.90.188/32"]
 ```
 
-**已知边界**：IPv6 数据面未接管（当前仅 IPv4）；ICMP 仅处理 IPv4 Echo Request（fake-IP/非单播目标本地合成 Echo Reply；Linux 开启 `tun.icmp_forward` 时真实单播 IPv4 可直连转发，失败降级合成；ICMP 不走代理/分流；合成应答延迟不代表真实 RTT；ICMPv6 未支持），TUN 内 UDP 不支持分片报文（`FRAG≠0` 丢弃）与目标 53 端口，http 上游不参与 UDP 转发，CF 优选规则在 UDP 上按上游优先级链处理；Linux 链式本地代理（上游再把流量转给另一个本机进程，如 fmclient）时实际出站进程不在豁免中，自检失败会回滚并拒绝启用；同用户带 filecap/setuid 的上游进程无法通过 `/proc/<pid>/fd` 识别，拒绝启用；Windows 回环上游基于节点连接嗅探，UDP 类节点（hysteria/tuic 等）或上游空闲时可能暂不转发，有流量后自动补；上游短暂不可用时失败请求触发的健康检查已合并并带最小冷却间隔，避免短时高频探测风暴；无需/不提供 root 后台服务。
+**已知边界**：IPv6 数据面未接管（当前仅 IPv4）；ICMP 仅处理 IPv4 Echo Request（fake-IP/非单播目标本地合成 Echo Reply；Linux 开启 `tun.icmp_forward` 时真实单播 IPv4 可直连转发，失败降级合成；ICMP 不走代理/分流；合成应答延迟不代表真实 RTT；ICMPv6 未支持），TUN 内 UDP 不支持分片报文（`FRAG≠0` 丢弃）与目标 53 端口，http 上游不参与 UDP 转发，CF 优选规则在 UDP 上按上游优先级链处理；Linux 链式本地代理（上游再把流量转给另一个本机进程，如 fmclient）时实际出站进程不在豁免中，自检失败会回滚并拒绝启用；同用户带 filecap/setuid 的上游进程无法通过 `/proc/<pid>/fd` 识别，拒绝启用；Windows 的逐流拦截只覆盖 TCP，上游进程自己发出的 UDP 若目的地尚未豁免（hysteria/tuic 等 UDP 类节点，或上游按自身规则直连的 UDP 目标），会被 TUN 捕获并经引擎送回上游形成环路，直到 UDP 会话表满（1024）才停，此后约一个空闲超时周期内新的 UDP 目标被丢弃；组播、广播、链路本地目标不转发；上游短暂不可用时失败请求触发的健康检查已合并并带最小冷却间隔，避免短时高频探测风暴；无需/不提供 root 后台服务。
 
 ## 自动分流（gfwlist + GeoData）
 
@@ -547,6 +547,7 @@ crates/                 依赖方向：types <- protocol <- ipc、types <- store
       tun_embed.rs      tun2proxy 数据面嵌入（TUN 转发内核会话生命周期）
       tun_routes_linux.rs / tun_routes_spec.rs / tun_routes_stub.rs  TUN 拆分路由规格与 Linux rtnetlink 安装/回滚
       tun_exempt.rs / tun_exempt_linux.rs  回环上游出站豁免：进程/cgroup 识别、nft 规则与监听刷新
+      tun_peers_windows.rs / tun_guard_windows.rs  Windows 回环上游出站：连接表嗅探与按属主逐流拦截（防 TUN 环路）
       tun_conflict.rs   TUN 启用前置检查（其他 VPN/TUN 是否已接管默认流量）
       tun_env.rs        TUN 运行环境探测与提示（/dev/net/tun、systemd-resolved、全局 IPv6）
     engine/              代理引擎
@@ -673,7 +674,7 @@ pnpm zip          # 输出 .output/proxyone-extension-<版本>-chrome.zip
 - Linux 托盘依赖会话内的 SNI 托盘宿主（waybar tray 模块、KDE 等）；无宿主时降级为无托盘
 - Linux 系统代理为 environment.d 片段，切换后新启动的桌面/服务应用即生效（终端内应用需重登），不支持已运行程序的即时接管
 - 默认 8s 间隔的健康检查对每个上游每天约 1 万次 204 探测，量级无害；如需调整可在 GUI 修改检查间隔
-- **TUN 模式**：Linux / Windows 均仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4，非 DNS UDP 与 QUIC 不经过 TUN）。Linux 回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin`（ICMP raw socket 回退另需 `cap_net_raw`）权限，更新后自动重授失败时需手动重授；不提供 root 后台服务。Windows 回环上游豁免依赖已建立的 TCP 节点连接嗅探，UDP 类节点（hysteria/tuic 等）或空闲上游可能暂不转发，待其连接可被观察后自动补上；全隧道 WireGuard/VPN 适配器已接管默认路由时会被 TUN 冲突预检拒绝。外部 VPN 客户端（如 WireGuard Tunnel）可能在 ProxyOne 启用 TUN 后重写其 endpoint 的 `/32` 路由指向 TUN；静态 bypass 当前只在启用前安装、运行期不持续重新主张，因此该动态共存场景尚未保证。Windows 进程被强制终止后，ProxyOne 安装的 bypass `/32` 路由可能作为无害的直连主机路由残留，需手动移除或重启系统。
+- **TUN 模式**：Linux / Windows 均仅接管 IPv4（IPv4/IPv6 混合环境只走 IPv4；TUN 内 UDP 经 SOCKS5 UDP ASSOCIATE 转发，默认开启）。Linux 回环上游为链式本地代理（上游再转给另一本机进程）或同用户但带 filecap/setuid 的上游时无法自动豁免，启用自检会回滚并拒绝；需 `cap_net_admin`（ICMP raw socket 回退另需 `cap_net_raw`）权限，更新后自动重授失败时需手动重授；不提供 root 后台服务。Windows 回环上游豁免靠逐流拦截加 TCP 连接嗅探，上游进程自己的 UDP 出站不在拦截范围内（见上文「已知边界」）；全隧道 WireGuard/VPN 适配器已接管默认路由时会被 TUN 冲突预检拒绝。外部 VPN 客户端（如 WireGuard Tunnel）可能在 ProxyOne 启用 TUN 后重写其 endpoint 的 `/32` 路由指向 TUN；静态 bypass 当前只在启用前安装、运行期不持续重新主张，因此该动态共存场景尚未保证。Windows 进程被强制终止后，ProxyOne 安装的 bypass `/32` 路由可能作为无害的直连主机路由残留，需手动移除或重启系统。
 - **单二进制 filecap 边界**：当前 Linux 首版 GUI 与 daemon 共用同一可执行文件，文件级 `cap_net_admin,cap_net_raw` 也会被 GUI 进程继承（受信任本地程序，不含远程内容）；`cap_net_raw` 用于 ICMP raw socket 回退，扩大权限边界；后续可拆出无 GUI 的 daemon 专用二进制收敛边界
 - **Windows 后台服务范围**：每用户后台进程（登录后由 GUI / 开机启动项拉起），不提供 Windows 服务（未登录时常驻）；TUN 数据面随后台 daemon 运行，需通过 UAC 以管理员身份启动该 daemon；`proxyone.service` 不会自动停止旧 `proxyone-headless.service`（需按提示手动迁移）
 - **Chrome 插件**：支持 Linux / Windows 桌面端 v0.4.0+ 与本机后台服务；插件支持组件（`proxyone-nmh`）和 Chrome Host 清单 / 注册表项不随应用内自动更新，桌面端升级后需重新运行安装脚本；自定义 Chrome 用户数据目录需手动放置清单

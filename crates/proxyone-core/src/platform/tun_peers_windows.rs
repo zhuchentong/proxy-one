@@ -8,10 +8,10 @@
 //!
 //! 已知边界：
 //! - 仅覆盖 **TCP 类节点**（vmess/vless/trojan/ss over TCP 等）；UDP 类节点
-//!   （hysteria/tuic）的远端不在 TCP 表内，识别不到的上游按「未豁免」处理
-//!   （禁转发，防环路）；
-//! - 仅统计 `ESTABLISHED` 状态的连接；上游刚启动尚未连上节点时短暂识别不到，
-//!   由周期刷新补上；
+//!   （hysteria/tuic）的远端不在 TCP 表内；
+//! - 周期嗅探只统计 `ESTABLISHED` 状态的连接，且只覆盖采样时在线的节点——
+//!   豁免生效前的出站仍会被 TUN 捕获，由 [`crate::platform::tun_guard`] 逐流
+//!   拦截补位（那边不过滤状态）；
 //! - 局域网/回环/链路本地目的不参与豁免（它们本来就不进 TUN）。
 
 use std::collections::BTreeMap;
@@ -22,6 +22,16 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+/// 连接表中的一行（已解码为主机序），供 [`crate::platform::tun_guard`] 做纯逻辑判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnRow {
+    pub local: Ipv4Addr,
+    pub local_port: u16,
+    pub remote: Ipv4Addr,
+    pub remote_port: u16,
+    pub pid: u32,
+}
 
 /// 监听指定端口的进程 PID（`端口 → PID`；一个端口可能被多进程监听，取全部）。
 pub fn listener_pids(ports: &[u16]) -> std::io::Result<BTreeMap<u16, Vec<u32>>> {
@@ -55,6 +65,23 @@ pub fn pid_established_peers(pid: u32) -> std::io::Result<Vec<Ipv4Addr>> {
     Ok(out)
 }
 
+/// 全部 TCP 连接（不含监听），**不过滤状态**。
+///
+/// 逐流拦截用：tun2proxy 在收到 SYN 时就向引擎发起 CONNECT，此时发起方套接字
+/// 还是 `SYN_SENT`，只看 `ESTABLISHED` 会漏掉环路的第一跳。
+pub fn connection_rows() -> std::io::Result<Vec<ConnRow>> {
+    Ok(owner_pid_rows(TCP_TABLE_OWNER_PID_CONNECTIONS)?
+        .into_iter()
+        .map(|r| ConnRow {
+            local: row_remote_ip(r.dwLocalAddr),
+            local_port: row_port(r.dwLocalPort),
+            remote: row_remote_ip(r.dwRemoteAddr),
+            remote_port: row_port(r.dwRemotePort),
+            pid: r.dwOwningPid,
+        })
+        .collect())
+}
+
 /// 拉一张 OWNER_PID TCP 表（自带 size 探测重试）。
 fn owner_pid_rows(
     class: windows_sys::Win32::NetworkManagement::IpHelper::TCP_TABLE_CLASS,
@@ -85,8 +112,8 @@ fn owner_pid_rows(
     }
 }
 
-/// 行内的 IPv4。`dwRemoteAddr` 是按网络序存放的 4 字节（内存布局即地址字节序），
-/// 直接按 u32 内存字节解释——不能用 `to_be_bytes()`（那会反转）。
+/// 行内的 IPv4。`dwLocalAddr` / `dwRemoteAddr` 是按网络序存放的 4 字节（内存布局
+/// 即地址字节序），直接按 u32 内存字节解释——不能用 `to_be_bytes()`（那会反转）。
 fn row_remote_ip(dw: u32) -> Ipv4Addr {
     Ipv4Addr::from(dw.to_ne_bytes())
 }
@@ -148,5 +175,21 @@ mod tests {
                 println!("PID {pid} 的已建立出站远端：{peers:?}");
             }
         }
+    }
+
+    /// 逐流拦截在每个新目的地上取一次连接表；在真机上量一下单次开销。
+    /// `cargo test -p proxyone-core connection_rows_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "读取本机真实 TCP 表"]
+    fn connection_rows_cost() {
+        let t0 = std::time::Instant::now();
+        let rows = connection_rows().expect("connections table");
+        let first = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        for _ in 0..100 {
+            let _ = connection_rows().expect("connections table");
+        }
+        let avg = t1.elapsed() / 100;
+        println!("连接表 {} 行：首次 {first:?}，之后平均 {avg:?}", rows.len());
     }
 }
