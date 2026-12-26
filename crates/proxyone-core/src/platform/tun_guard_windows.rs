@@ -14,6 +14,9 @@
 //!
 //! 判定只对 IPv4 字面量目标有效：域名形式（fake-IP 还原）在连接表里对不上，
 //! 交给重复率告警与看门狗兜底。
+//!
+//! fake-IP 池内的字面目标是例外：它是过期的 virtual DNS 映射，不是上游进程的
+//! 真实出站，永不拦截、永不豁免（引擎在选路之前就拒绝这类连接）。
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
@@ -180,6 +183,12 @@ fn is_upstream_egress(ip: Ipv4Addr, port: u16) -> bool {
         let Some(g) = guard.as_mut() else {
             return false;
         };
+        // fake-IP 池内的目的地不是任何进程的真实出站：它是应用缓存的 virtual DNS
+        // 映射（已过期）被转给了上游，上游进程才去连它。旁路一个 fake-IP 等于把
+        // 它对应的域名送进黑洞，所以不拦截、不豁免，也不让既有记忆命中。
+        if g.watcher.is_fake_ip(&ip) {
+            return false;
+        }
         if g.exempt.contains(&ip) {
             return true;
         }
@@ -414,6 +423,7 @@ mod tests {
             bypass_hosts: Vec::new(),
             prio: 0,
             onlink_prefix: 0,
+            fake_ip_pool: "198.18.0.0/15".parse().unwrap(),
         };
         let watcher = Arc::new(
             ExemptWatcher::new(
@@ -435,6 +445,8 @@ mod tests {
         let egress: BTreeSet<(Ipv4Addr, u16)> = rows
             .iter()
             .filter(|r| pids.contains(&r.pid) && !r.remote.is_loopback())
+            // fake-IP 池内的目的地不是任何进程的真实出站，不算上游出站
+            .filter(|r| !spec.is_fake_ip(&r.remote))
             .map(|r| (r.remote, r.remote_port))
             .collect();
         let targets: BTreeSet<(Ipv4Addr, u16)> = rows
@@ -445,9 +457,11 @@ mod tests {
         let t0 = Instant::now();
         let mut mismatch = Vec::new();
         for (ip, port) in &targets {
-            // 「有上游进程的套接字连向该目的地」即判为上游出站，其余不是
+            // 命中后按 IP 记忆，且目标按 (IP, 端口) 升序核对：本 IP 上不大于当前端口
+            // 处已有上游进程的套接字时，这里同样判为上游出站
             let got = is_upstream_egress(*ip, *port);
-            if got != egress.contains(&(*ip, *port)) {
+            let expected = egress.iter().any(|(eip, eport)| eip == ip && eport <= port);
+            if got != expected {
                 mismatch.push((ip, port, got));
             }
         }

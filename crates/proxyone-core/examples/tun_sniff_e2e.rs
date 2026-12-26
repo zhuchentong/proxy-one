@@ -75,6 +75,7 @@ mod win {
             bypass_hosts: vec![],
             prio: 0,
             onlink_prefix: plen,
+            fake_ip_pool: tun_routes_spec::fake_ip_pool_from_config("198.18.0.0/15"),
         };
         block_on(tun_routes::post_apply(&spec))?;
         println!("[2] 适配器 + 拆分路由已装（TUN 内无数据面 = 黑洞）");

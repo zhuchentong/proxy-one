@@ -441,6 +441,7 @@ mod tests {
             bypass_hosts: vec![],
             prio: 5000,
             onlink_prefix: 23,
+            fake_ip_pool: "198.18.0.0/15".parse().unwrap(),
         };
         assert_eq!(gw_net(&spec), Ipv4Addr::new(192, 168, 10, 0));
     }

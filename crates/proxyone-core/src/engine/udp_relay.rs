@@ -444,6 +444,17 @@ async fn inbound(
     if dst.port() == 53 {
         return;
     }
+    // 字面 fake-IP：virtual DNS 的域名映射已过期，真实目标已无从得知。不建会话、
+    // 不转上游（转了上游会替我们去连这个假地址）
+    if super::egress::bypass_active() && super::router::is_stale_fake_ip(&ctx.cfg, &dst.host()) {
+        if LOG_DROP.allow() {
+            ctx.log(
+                LogLevel::Warn,
+                format!("UDP → {dst} 是无域名映射的 fake-IP（应用缓存了过期的解析结果），已丢弃"),
+            );
+        }
+        return;
+    }
     let key = (src, dst);
     if let Some(s) = table.sessions.get_mut(&key) {
         s.last_active = Instant::now();

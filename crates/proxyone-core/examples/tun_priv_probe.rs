@@ -68,6 +68,7 @@ mod win {
             bypass_hosts: vec![],
             prio: 0,
             onlink_prefix: plen,
+            fake_ip_pool: tun_routes_spec::fake_ip_pool_from_config("198.18.0.0/15"),
         };
         futures_block(tun_routes::post_apply(&spec))?;
         verify_split_routes(true)?;

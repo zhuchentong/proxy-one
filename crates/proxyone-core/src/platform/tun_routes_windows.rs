@@ -5,7 +5,8 @@
 //!   `0.0.0.0/0` 更具体，必然优先匹配。路由绑定 TUN 适配器的 LUID——wintun 适配
 //!   随进程死亡销毁，内核自动移除挂在它身上的路由，fail-open 语义与 Linux 的
 //!   「设备绑定路由」一致；
-//! - bypass host：`<host>/32` 经原网关（比 /1 更具体，必然旁路 TUN）；
+//! - bypass host：`<host>/32` 经原网关（比 /1 更具体，必然旁路 TUN）；fake-IP 池内
+//!   的地址永远不装 bypass（装了就是黑洞），残留的按 [`purge_fake_ip_bypass`] 清理；
 //! - `pre_apply` 装 bypass（先于数据面，消除上游解析空窗），`post_apply` 装
 //!   拆分路由（设备就绪后）；
 //! - `preflight` 检查外来 TUN/VPN 是否已接管默认流量（fail-closed）。
@@ -238,6 +239,12 @@ fn ensure_bypass_hosts(
     let rows = dump_table(AF_INET)?;
     let mut changed = 0usize;
     for &ip in ips {
+        // fake-IP 池内的地址只能经 TUN 交给 virtual DNS / 数据面。给它装 `/32 via
+        // 原网关`，该地址（可能已分配给某个域名，或是 TUN 自身的 DNS）的连接全部
+        // 落进黑洞。这是装 bypass 的唯一入口，在这里兜底。
+        if spec.is_fake_ip(&ip) {
+            continue;
+        }
         let guarded_entry = OwnedBypass {
             host: ip,
             gateway: spec.gateway,
@@ -304,6 +311,64 @@ pub async fn reassert_static_bypass(
     spec: &super::tun_routes_spec::TunRouteSpec,
 ) -> std::io::Result<usize> {
     ensure_bypass_hosts(&spec.bypass_hosts, spec, false, false)
+}
+
+/// 纯判定：这条路由行是否为 fake-IP 池内地址的残留 bypass。
+///
+/// 指纹与本程序装的 bypass 完全一致：`/32`、落在 fake-IP 池内、经网关（下一跳
+/// 非零）而非 on-link、NETMGMT、metric 与拆分路由同级，且不在 TUN 适配器上。
+/// 进程异常退出后归属账本丢失，之后的会话只会复用、不会撤销这类路由；而池内
+/// 地址绕过 TUN 永远是黑洞（含 TUN 自身的 DNS 地址），启用与关闭时都按此清理。
+fn is_orphan_fake_ip_route(
+    dest: Option<(Ipv4Addr, u8)>,
+    next_hop_zero: bool,
+    protocol: i32,
+    metric: u32,
+    on_tun: bool,
+    spec: &super::tun_routes_spec::TunRouteSpec,
+) -> bool {
+    match dest {
+        Some((ip, 32)) => {
+            spec.is_fake_ip(&ip)
+                && !next_hop_zero
+                && protocol == PROTOCOL_NETMGMT
+                && metric == SPLIT_METRIC
+                && !on_tun
+        }
+        _ => false,
+    }
+}
+
+/// 清理 fake-IP 池内地址的残留 bypass 路由（TUN 启用与关闭时各调用一次）。
+///
+/// 尽力而为：枚举失败或单条删除失败都不影响调用方。返回确认删除的条数。
+pub fn purge_fake_ip_bypass(spec: &super::tun_routes_spec::TunRouteSpec) -> usize {
+    let Ok(rows) = dump_table(AF_INET) else {
+        return 0;
+    };
+    let mut purged = 0usize;
+    for r in &rows {
+        let on_tun = luid_alias(&r.InterfaceLuid).as_deref() == Some(spec.tun_name.as_str());
+        if !is_orphan_fake_ip_route(
+            row_dest(r),
+            row_nexthop_zero(r),
+            r.Protocol,
+            r.Metric,
+            on_tun,
+            spec,
+        ) {
+            continue;
+        }
+        if try_del_row(r) {
+            purged += 1;
+        }
+    }
+    // 账本里不该有池内条目（装路由入口已拒绝）；有则一并丢弃，免得后续按账本重试
+    OWNED_BYPASS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|e| !spec.is_fake_ip(&e.host));
+    purged
 }
 
 /// 移除一批由 ProxyOne 安装的 bypass 主机路由（teardown 用；忽略单条失败）。
@@ -452,9 +517,12 @@ fn add_row(row: MIB_IPFORWARD_ROW2) -> std::io::Result<()> {
 }
 
 fn del_row(row: &MIB_IPFORWARD_ROW2) {
-    unsafe {
-        let _ = DeleteIpForwardEntry2(row);
-    }
+    let _ = try_del_row(row);
+}
+
+/// 删除一条路由，返回是否明确成功。
+fn try_del_row(row: &MIB_IPFORWARD_ROW2) -> bool {
+    unsafe { DeleteIpForwardEntry2(row) == 0 }
 }
 
 /// 安装分两段：[`pre_apply`]（bypass host 路由，不依赖 TUN 设备）与
@@ -756,6 +824,60 @@ mod tests {
             HostRouteStatus::Missing,
             "更短前缀不与该 /32 冲突"
         );
+    }
+
+    #[test]
+    fn orphan_fake_ip_route_matches_only_our_fingerprint() {
+        use crate::platform::tun_routes_spec::TunRouteSpec;
+
+        let spec = TunRouteSpec {
+            tun_name: "proxyone".into(),
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+            dev: "以太网".into(),
+            fwmark: 0,
+            table: 0,
+            bypass_hosts: vec![],
+            prio: 0,
+            onlink_prefix: 24,
+            fake_ip_pool: "198.18.0.0/15".parse().unwrap(),
+        };
+        let fake = Some((Ipv4Addr::new(198, 18, 0, 1), 32));
+        // 真机残留：198.18.0.1/32 via 192.168.1.1，NETMGMT，metric 1
+        assert!(is_orphan_fake_ip_route(
+            fake,
+            false,
+            PROTOCOL_NETMGMT,
+            SPLIT_METRIC,
+            false,
+            &spec
+        ));
+        // 池外地址 / 非 /32 / on-link / 其他来源或度量 / TUN 适配器自带的行 / 非IPv4 都不算
+        for (dest, zero, protocol, metric, on_tun) in [
+            (
+                Some((Ipv4Addr::new(172, 64, 229, 88), 32)),
+                false,
+                PROTOCOL_NETMGMT,
+                SPLIT_METRIC,
+                false,
+            ),
+            (
+                Some((Ipv4Addr::new(198, 18, 0, 0), 30)),
+                false,
+                PROTOCOL_NETMGMT,
+                SPLIT_METRIC,
+                false,
+            ),
+            (fake, true, PROTOCOL_NETMGMT, SPLIT_METRIC, false),
+            (fake, false, 2, SPLIT_METRIC, false),
+            (fake, false, PROTOCOL_NETMGMT, 25, false),
+            (fake, false, PROTOCOL_NETMGMT, SPLIT_METRIC, true),
+            (None, false, PROTOCOL_NETMGMT, SPLIT_METRIC, false),
+        ] {
+            assert!(
+                !is_orphan_fake_ip_route(dest, zero, protocol, metric, on_tun, &spec),
+                "不应清理：{dest:?} next_hop_zero={zero} protocol={protocol} metric={metric} on_tun={on_tun}"
+            );
+        }
     }
 
     #[test]

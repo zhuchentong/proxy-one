@@ -269,6 +269,21 @@ async fn tun_release(
             format!("TUN 路由还原异常: {e}（可手动核查系统路由表）"),
         ),
     }
+    // fake-IP 池内不该留下任何 bypass 路由（含之前会话的残留）：关闭时一并清理
+    #[cfg(target_os = "windows")]
+    purge_fake_ip_routes(spec, state);
+}
+
+/// 清掉 fake-IP 池内残留的 bypass 路由（TUN 启用与关闭时各一次）；有条数才记日志。
+#[cfg(target_os = "windows")]
+fn purge_fake_ip_routes(spec: &TunRouteSpec, state: &Arc<StateStore>) {
+    let purged = crate::platform::tun_routes::purge_fake_ip_bypass(spec);
+    if purged > 0 {
+        state.log(
+            LogLevel::Info,
+            format!("TUN 路由：已清理 {purged} 条残留在 fake-IP 池内的 bypass 路由"),
+        );
+    }
 }
 
 async fn tun_teardown(rt: TunRuntime, drain_secs: u64, state: &Arc<StateStore>) {
@@ -616,6 +631,10 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
         tun_release(None, &spec, None, 0, state).await;
         return Err(e);
     }
+    // 上次会话（异常退出后归属账本丢失）残留在 fake-IP 池内的 bypass 路由是黑洞：
+    // 先清掉，再起数据面
+    #[cfg(target_os = "windows")]
+    purge_fake_ip_routes(&spec, state);
     let logger: Arc<dyn Fn(&str) + Send + Sync> = {
         let s = state.clone();
         Arc::new(move |m: &str| s.log(LogLevel::Info, m.to_string()))

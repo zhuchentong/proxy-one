@@ -12,7 +12,10 @@ use std::{
 };
 use tproxy_config::IpCidr;
 
-const MAPPING_TIMEOUT: u64 = 60; // Mapping timeout in seconds
+// proxyone patch：映射保留期由上游的 60 秒放宽到 10 分钟。应用的 DNS 缓存与连接
+// 重试可能用到一分钟前解析到的 fake-IP；映射一旦过期，连接就只能以字面 fake-IP
+// 进入代理（真实域名已无从得知）。池内有十几万个地址，放宽保留期不会耗尽。
+const MAPPING_TIMEOUT: u64 = 600; // Mapping timeout in seconds
 
 struct NameCacheEntry {
     name: String,

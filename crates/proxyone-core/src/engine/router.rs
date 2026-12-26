@@ -21,6 +21,19 @@ pub enum ConnectError {
     Direct(String),
     #[error("所有上游均连接失败: {0}")]
     Exhausted(String),
+    #[error("已拒绝: {0}")]
+    Rejected(String),
+}
+
+/// 目标是否为「已无域名映射的字面 fake-IP」。纯函数，便于单测。
+///
+/// TUN 的 virtual DNS 给每个域名分配一个池内假地址，映射只保留一段时间。应用
+/// 用到超过保留期的缓存时，连接以字面 fake-IP 到达引擎，真实域名已无从得知。
+pub(crate) fn is_stale_fake_ip(cfg: &crate::config::Config, host: &str) -> bool {
+    host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
+        crate::platform::tun_routes_spec::fake_ip_pool_from_config(&cfg.tun.fake_ip_pool)
+            .contains(&ip)
+    })
 }
 
 /// 纯函数：给定按配置顺序排列的优先级与状态，产出本连接的候选尝试顺序。
@@ -469,6 +482,14 @@ async fn connect_target_with(
     rules: &[RouteRule],
     selection: &Selection<'_>,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
+    // TUN 期间以字面 fake-IP 到达 = virtual DNS 的映射已过期：真实域名已无从得知。
+    // 直连会连到一个不存在的地址；转给上游则上游替我们去连它，再被逐流拦截
+    // 误判成上游出站、豁免成黑洞路由。立即拒绝，应用随之重新解析。
+    if super::egress::bypass_active() && is_stale_fake_ip(&ctx.cfg, host) {
+        return Err(ConnectError::Rejected(format!(
+            "fake-IP {host} 无域名映射（应用缓存了过期的解析结果）"
+        )));
+    }
     // TUN 环路看门狗：同一目标短时间反复出现是环路的特征
     if super::egress::bypass_active() {
         super::tun_watch::note_target(host, port);
@@ -820,6 +841,25 @@ mod tests {
         off.enabled = false;
         let on = rule("a.com", RouteAction::Cf);
         assert_eq!(match_rule("a.com", 443, &[off, on]), Some(1));
+    }
+
+    #[test]
+    fn stale_fake_ip_is_a_literal_inside_the_pool() {
+        let mut cfg = Config::default();
+        // 真机回归：应用缓存的 fake-IP 在映射过期后以字面形式到达
+        assert!(is_stale_fake_ip(&cfg, "198.18.0.100"));
+        assert!(is_stale_fake_ip(&cfg, "198.19.255.254"));
+        // 池外地址、域名、带端口的写法都不是
+        assert!(!is_stale_fake_ip(&cfg, "172.64.229.88"));
+        assert!(!is_stale_fake_ip(&cfg, "198.20.0.1"));
+        assert!(!is_stale_fake_ip(&cfg, "zcode.z.ai"));
+        assert!(!is_stale_fake_ip(&cfg, "198.18.0.100:443"));
+        // 池跟随配置；非法值回退默认池
+        cfg.tun.fake_ip_pool = "10.255.0.0/16".into();
+        assert!(is_stale_fake_ip(&cfg, "10.255.3.4"));
+        assert!(!is_stale_fake_ip(&cfg, "198.18.0.100"));
+        cfg.tun.fake_ip_pool = "bogus".into();
+        assert!(is_stale_fake_ip(&cfg, "198.18.0.100"));
     }
 
     #[tokio::test]

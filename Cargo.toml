@@ -13,8 +13,9 @@ members = ["crates/*"]
 
 # Windows TUN（S1）：tun/tun2proxy 的 build.rs 经 cargo metadata 找 wintun.dll 源
 # 并复制到 target 目录；DSH 开发沙箱里 build script 子进程的管道捕获受限会使其
-# 解析失败并中断构建。vendor/ 内是原样源码 + build.rs 降级补丁（metadata 不可用时
-# 跳过 dll 复制），正常开发机行为与 crates.io 版本完全一致。详见
+# 解析失败并中断构建。vendor/ 内是 crates.io 源码加少量本地补丁（build.rs 降级：
+# metadata 不可用时跳过 dll 复制；tun2proxy 的 UDP 可代理目标口径、ICMP 处理、
+# fake-IP 映射保留期等），改动处均有注释说明。详见
 # docs/superpowers/specs/2026-12-23-windows-tun-design.md §7。
 [patch.crates-io]
 tun = { path = "vendor/tun" }

@@ -527,6 +527,11 @@ pub type ExemptWatcher = ExemptWatcherLinux;
 /// - 逐流拦截（[`super::tun_guard`]）：TUN 捕获到的流若源自上游进程，引擎
 ///   直接按直连拨出，并经 [`ExemptWatcherWindows::exempt_now`] 即时补路由。
 ///
+/// fake-IP 池内的地址不在此列（见 [`merge_targets`]）：virtual DNS 给每个域名
+/// 分配一个池内假地址，应用用到过期的映射时，连接会以字面 fake-IP 进入引擎；
+/// 若再被转给上游，上游进程就去连这个 fake-IP，看上去和「上游出站」一模一样。
+/// 把 fake-IP 旁路掉，等于把它对应的域名送进黑洞。
+///
 /// 未在监听的上游进 `UNPROTECTED` 禁转发，`tun_watch` 看门狗兜底。
 #[cfg(target_os = "windows")]
 pub struct ExemptWatcherWindows {
@@ -575,6 +580,35 @@ fn sticky_push(sticky: &mut Vec<Ipv4Addr>, ip: Ipv4Addr) -> (bool, Option<Ipv4Ad
     (true, evicted)
 }
 
+/// 纯逻辑：把本轮嗅探到的上游出站目的地并入粘性集合，生成要装 bypass 的目的集。
+///
+/// fake-IP 池内的地址不进集合，也不是 bypass 目标：它们不是任何进程的真实出站。
+/// 返回 `(去重排序后的目的集, 因上限被淘汰的条目)`。
+#[cfg(target_os = "windows")]
+fn merge_targets(
+    sticky: &mut Vec<Ipv4Addr>,
+    seen: impl IntoIterator<Item = Ipv4Addr>,
+    system_dns: impl IntoIterator<Item = Ipv4Addr>,
+    spec: &crate::platform::tun_routes_spec::TunRouteSpec,
+) -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let mut evicted = Vec::new();
+    for ip in seen {
+        if spec.is_fake_ip(&ip) {
+            continue;
+        }
+        if let Some(old) = sticky_push(sticky, ip).1 {
+            evicted.push(old);
+        }
+    }
+    // 系统 DNS 也旁路：第三方进程自己的解析不能拿到 fake-IP。TUN 自身的 DNS 地址
+    // 落在池内，旁路它只会让发往 virtual DNS 的查询被甩到物理网关。
+    let mut targets = sticky.clone();
+    targets.extend(system_dns.into_iter().filter(|ip| !spec.is_fake_ip(ip)));
+    targets.sort();
+    targets.dedup();
+    (targets, evicted)
+}
+
 #[cfg(target_os = "windows")]
 impl ExemptWatcherWindows {
     pub fn new(
@@ -601,6 +635,12 @@ impl ExemptWatcherWindows {
         Ok(w)
     }
 
+    /// `ip` 是否落在 fake-IP 池内（池内目的地永远不算上游出站）。
+    #[cfg(target_os = "windows")]
+    pub(super) fn is_fake_ip(&self, ip: &Ipv4Addr) -> bool {
+        self.spec.is_fake_ip(ip)
+    }
+
     /// 写一条日志（逐流拦截与本模块共用同一个日志出口）。
     #[cfg(target_os = "windows")]
     pub(super) fn log(&self, msg: &str) {
@@ -625,6 +665,11 @@ impl ExemptWatcherWindows {
 
         // 与 teardown 共享这把锁（见 `op` 字段注释）
         let _op = self.op.lock().await;
+        // 等锁期间 TUN 可能已经关闭（teardown 先置为 inactive 再等这把锁）：
+        // 此时再装路由就是撤路由之后又装回去
+        if !self.active.load(Ordering::SeqCst) {
+            return Ok(());
+        }
 
         // 静态 bypass 可能被外部 VPN 客户端在默认路由变化后改写；即使没有
         // 回环上游也必须在每个刷新周期重新主张自有静态路由。
@@ -661,24 +706,13 @@ impl ExemptWatcherWindows {
         }
         // 逐流拦截按「监听进程 PID」识别上游进程，同步最新集合
         super::tun_guard::set_upstream_pids(upstream_pids);
-        seen.sort();
-        seen.dedup();
 
         // 目的集只增不减：嗅探到的目的地并入粘性集合，不因连接断开而撤路由。
         // 锁内只做判定与交换，路由安装（含 await）在锁外
-        let (targets, sticky_len, evicted, routes_changed, blocked_changed) = {
+        let system_dns = egress::system_dns_v4()?;
+        let (targets, evicted, sticky_len, routes_changed, blocked_changed) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut evicted = Vec::new();
-            for ip in &seen {
-                if let Some(old) = sticky_push(&mut g.sticky, *ip).1 {
-                    evicted.push(old);
-                }
-            }
-            // 系统 DNS 也旁路：第三方进程自己的解析不能拿到 fake-IP
-            let mut targets = g.sticky.clone();
-            targets.extend(egress::system_dns_v4()?);
-            targets.sort();
-            targets.dedup();
+            let (targets, evicted) = merge_targets(&mut g.sticky, seen, system_dns, &self.spec);
             let routes_changed = g.applied.as_ref() != Some(&targets);
             if routes_changed {
                 g.applied = Some(targets.clone());
@@ -689,8 +723,8 @@ impl ExemptWatcherWindows {
             }
             (
                 targets,
-                g.sticky.len(),
                 evicted,
+                g.sticky.len(),
                 routes_changed,
                 blocked_changed,
             )
@@ -803,6 +837,10 @@ impl ExemptWatcherWindows {
     ///
     /// 之后上游进程发往该目的地的连接由内核直接绕过 TUN，不再经过引擎。
     pub async fn exempt_now(&self, ip: Ipv4Addr) {
+        // fake-IP 池内的目的地不豁免（见 [`merge_targets`]）：它不是上游进程的真实出站
+        if self.spec.is_fake_ip(&ip) {
+            return;
+        }
         if !self.active.load(Ordering::SeqCst) {
             return;
         }
@@ -849,6 +887,8 @@ pub type ExemptWatcher = ExemptWatcherWindows;
 /// Windows 的豁免是经原网关的 /32 路由：TUN 侧 `/1` 拆分路由随适配器消失，
 /// 但 bypass 路由不会。正常关闭由进程内归属账本撤销；进程被强制终止后归属
 /// 信息丢失，残留路由会作为已有直连主机路由保留（不阻断联网），不在此清理。
+/// 唯一的例外是 fake-IP 池内的残留（一定是黑洞，含 TUN 自身的 DNS 地址）：
+/// 启用与关闭时由 `tun_routes::purge_fake_ip_bypass` 按指纹清理。
 pub fn clear_stale_table() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -1061,5 +1101,45 @@ mod tests {
         assert_eq!(sticky.len(), STICKY_CAP);
         assert!(!sticky.contains(&first));
         assert!(sticky.contains(&over));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn merge_targets_never_bypasses_fake_ip_pool() {
+        use crate::platform::tun_routes_spec::TunRouteSpec;
+
+        let spec = TunRouteSpec {
+            tun_name: "proxyone".into(),
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+            dev: "以太网".into(),
+            fwmark: 0,
+            table: 0,
+            bypass_hosts: vec![],
+            prio: 0,
+            onlink_prefix: 24,
+            fake_ip_pool: "198.18.0.0/15".parse().unwrap(),
+        };
+        let node = Ipv4Addr::new(54, 150, 132, 246);
+        // 真机回归：上游进程去连被转发的 fake-IP，以及 TUN 自身的 DNS 出现在系统 DNS 清单里
+        let fake = Ipv4Addr::new(198, 18, 0, 100);
+        let tun_dns = Ipv4Addr::new(198, 18, 0, 1);
+        let mut sticky: Vec<Ipv4Addr> = Vec::new();
+
+        let (targets, evicted) = merge_targets(
+            &mut sticky,
+            [node, fake, node],
+            [tun_dns, Ipv4Addr::new(192, 168, 1, 1)],
+            &spec,
+        );
+        assert!(evicted.is_empty());
+        assert_eq!(sticky, vec![node]);
+        // 目的集去重有序：节点 + 真实的系统 DNS，没有任何池内地址
+        assert_eq!(
+            targets,
+            vec![
+                Ipv4Addr::new(54, 150, 132, 246),
+                Ipv4Addr::new(192, 168, 1, 1)
+            ]
+        );
     }
 }
