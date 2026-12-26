@@ -160,6 +160,22 @@ pub fn get_follow(
     )
 }
 
+/// 单次 HTTPS GET：不跟随重定向，3xx 原样返回（调用方要读 `Location` 时用）。
+pub(crate) fn get_no_follow(
+    gateway: Option<&str>,
+    url: &str,
+    extra_headers: &str,
+) -> Result<Response> {
+    request_once(
+        gateway,
+        url,
+        extra_headers,
+        None,
+        CONNECT_TIMEOUT,
+        RW_TIMEOUT,
+    )
+}
+
 /// 同 [`get_follow`]，但连接/读写超时由调用方指定（采集类短超时请求用）。
 pub(crate) fn get_follow_timeout(
     gateway: Option<&str>,
@@ -171,59 +187,14 @@ pub(crate) fn get_follow_timeout(
 ) -> Result<Response> {
     let mut url = url.to_string();
     for _ in 0..3 {
-        let (host, path) = parse_https_url(&url)?;
-        let tcp = match gateway {
-            Some(g) => connect_via_gateway(g, &host, connect_timeout, rw_timeout)?,
-            None => connect_direct(&host, connect_timeout, rw_timeout)?,
-        };
-        let conn = native_tls::TlsConnector::builder()
-            .build()
-            .context("构建 TLS 连接器失败")?;
-        let mut tls = conn
-            .connect(&host, tcp)
-            .with_context(|| format!("TLS 握手失败：{host}"))?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: proxyone/{}\r\n{extra_headers}Connection: close\r\n\r\n",
-            env!("CARGO_PKG_VERSION")
-        );
-        tls.write_all(req.as_bytes())?;
-        if let Some(p) = progress {
-            p.store(0, Ordering::Relaxed);
-        }
-        let mut resp = Vec::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            match tls.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    resp.extend_from_slice(&buf[..n]);
-                    if let Some(p) = progress {
-                        p.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                }
-                Err(e) => return Err(anyhow!(e)).context("读取响应失败"),
-            }
-            if resp.len() > MAX_BODY {
-                bail!("响应超过大小上限");
-            }
-        }
-        drop(tls);
-        let hp = find(&resp, b"\r\n\r\n").ok_or_else(|| anyhow!("响应缺少头部结束标记"))?;
-        let head = String::from_utf8_lossy(&resp[..hp]);
-        let status: u32 = head
-            .lines()
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let headers: Vec<(String, String)> = head
-            .lines()
-            .skip(1)
-            .filter_map(|l| l.split_once(':'))
-            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-            .collect();
+        let (status, headers, body) = request_once(
+            gateway,
+            &url,
+            extra_headers,
+            progress,
+            connect_timeout,
+            rw_timeout,
+        )?;
         if (300..400).contains(&status) {
             url = headers
                 .iter()
@@ -232,27 +203,92 @@ pub(crate) fn get_follow_timeout(
                 .ok_or_else(|| anyhow!("重定向缺少 Location"))?;
             continue;
         }
-        let raw = &resp[hp + 4..];
-        let body = if has_chunked_transfer_encoding(&headers) {
-            decode_chunked(raw)?
-        } else {
-            // 有 Content-Length 时按其截断 / 校验不完整响应；无则读到 EOF
-            if let Some(cl) = headers
-                .iter()
-                .find(|(k, _)| k == "content-length")
-                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-            {
-                if raw.len() < cl {
-                    bail!("响应不完整：{}/{} 字节", raw.len(), cl);
-                }
-                raw[..cl].to_vec()
-            } else {
-                raw.to_vec()
-            }
-        };
         return Ok((status, headers, body));
     }
     bail!("重定向次数过多")
+}
+
+/// 发起一次请求并完整读回响应：头部 + 解码后的响应体。
+fn request_once(
+    gateway: Option<&str>,
+    url: &str,
+    extra_headers: &str,
+    progress: Option<&AtomicU64>,
+    connect_timeout: Duration,
+    rw_timeout: Duration,
+) -> Result<Response> {
+    let (host, path) = parse_https_url(url)?;
+    let tcp = match gateway {
+        Some(g) => connect_via_gateway(g, &host, connect_timeout, rw_timeout)?,
+        None => connect_direct(&host, connect_timeout, rw_timeout)?,
+    };
+    let conn = native_tls::TlsConnector::builder()
+        .build()
+        .context("构建 TLS 连接器失败")?;
+    let mut tls = conn
+        .connect(&host, tcp)
+        .with_context(|| format!("TLS 握手失败：{host}"))?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: proxyone/{}\r\n{extra_headers}Connection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    tls.write_all(req.as_bytes())?;
+    if let Some(p) = progress {
+        p.store(0, Ordering::Relaxed);
+    }
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&buf[..n]);
+                if let Some(p) = progress {
+                    p.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            Err(e) => return Err(anyhow!(e)).context("读取响应失败"),
+        }
+        if resp.len() > MAX_BODY {
+            bail!("响应超过大小上限");
+        }
+    }
+    drop(tls);
+    let hp = find(&resp, b"\r\n\r\n").ok_or_else(|| anyhow!("响应缺少头部结束标记"))?;
+    let head = String::from_utf8_lossy(&resp[..hp]);
+    let status: u32 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let headers: Vec<(String, String)> = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let raw = &resp[hp + 4..];
+    let body = if has_chunked_transfer_encoding(&headers) {
+        decode_chunked(raw)?
+    } else {
+        // 有 Content-Length 时按其截断 / 校验不完整响应；无则读到 EOF
+        if let Some(cl) = headers
+            .iter()
+            .find(|(k, _)| k == "content-length")
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        {
+            if raw.len() < cl {
+                bail!("响应不完整：{}/{} 字节", raw.len(), cl);
+            }
+            raw[..cl].to_vec()
+        } else {
+            raw.to_vec()
+        }
+    };
+    Ok((status, headers, body))
 }
 
 #[cfg(test)]

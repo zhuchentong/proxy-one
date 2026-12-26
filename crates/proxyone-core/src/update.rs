@@ -3,6 +3,8 @@
 //! - 更新源 = `CARGO_PKG_REPOSITORY` 指向仓库的 latest release（不含预发布），
 //!   资产为裸 `proxyone.exe` / `proxyone-linux-x64` + 对应 `.sha256`
 //!   （见 .github/workflows/ci.yml）。
+//! - 版本检查先问 GitHub API；API 不可用（最常见是未认证限额 60 次/时/IP 被共享
+//!   出口用尽，返回 403）时改走发布页跳转，不占 API 限额（见 [`latest_release`]）。
 //! - HTTPS 走 [`crate::httpc`]（native-tls，证书校验用系统信任库）。
 //! - 下载通道优先经本网关自身（享受上游故障切换），失败回退直连。
 //! - 替换利用「Windows 允许改名运行中的 exe」：校验通过的字节先写成
@@ -15,9 +17,9 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::httpc::get_follow;
+use crate::httpc::{get_follow, get_no_follow};
 
-/// 自动检查节流：GitHub 未认证限额 60 次/时/IP，24h 一次绰绰有余
+/// 自动检查节流：更新源不是本程序独占的配额，24h 一次足够
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 3600;
 /// 版本号单一来源：`proxyone_types::version::CURRENT_VERSION`（workspace 版本继承）。
 pub use proxyone_types::version::CURRENT_VERSION;
@@ -55,10 +57,30 @@ pub fn is_newer(remote: &str) -> bool {
     }
 }
 
-fn api_url() -> String {
+/// 仓库标识 `owner/repo`（更新源固定来自 `CARGO_PKG_REPOSITORY` 指向的仓库）。
+fn repo_slug() -> &'static str {
     let repo = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
-    let slug = repo.rsplit_once("github.com/").map_or(repo, |(_, s)| s);
-    format!("https://api.github.com/repos/{slug}/releases/latest")
+    repo.rsplit_once("github.com/").map_or(repo, |(_, s)| s)
+}
+
+fn api_url() -> String {
+    format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        repo_slug()
+    )
+}
+
+/// 发布页的「最新版本」入口：302 跳到 `releases/tag/<tag>`，普通网页请求，不占 API 限额。
+fn releases_page() -> String {
+    format!("https://github.com/{}/releases/latest", repo_slug())
+}
+
+/// Release 资产的固定下载地址（资产名见 .github/workflows/ci.yml）。
+fn asset_url(tag: &str, name: &str) -> String {
+    format!(
+        "https://github.com/{}/releases/download/{tag}/{name}",
+        repo_slug()
+    )
 }
 
 // ---------- GitHub API ----------
@@ -97,8 +119,20 @@ fn pick_assets(rel: &GhRelease) -> Option<Release> {
 }
 
 /// 查询最新 release。Ok(None) = 仓库尚无发布（404）或资产不全；
-/// 其余非 200 视为更新源不可用。
+/// 其余视为更新源不可用。
+///
+/// 先问 GitHub API（能确认两个资产齐全并拿到大小）。API 不可用时改走发布页
+/// 跳转：未认证限额是 60 次/时/IP，经共享代理出口出去的请求很容易被别人用光
+/// （403）；`releases/latest` 的跳转目标里就带着最新 tag，资产地址按 CI 的固定
+/// 命名拼出（大小未知，记 0，下载界面按不确定总量显示）。
 pub fn latest_release(gateway: Option<&str>) -> Result<Option<Release>> {
+    match api_latest(gateway) {
+        Ok(rel) => Ok(rel),
+        Err(e) => web_latest(gateway).with_context(|| format!("{e:#}；改走发布页跳转也失败")),
+    }
+}
+
+fn api_latest(gateway: Option<&str>) -> Result<Option<Release>> {
     let (status, _, body) = get_follow(
         gateway,
         &api_url(),
@@ -119,6 +153,40 @@ pub fn latest_release(gateway: Option<&str>) -> Result<Option<Release>> {
         )
     })?;
     Ok(pick_assets(&rel))
+}
+
+/// 经发布页跳转取最新版本：读 302 的 `Location`，不跟随。
+fn web_latest(gateway: Option<&str>) -> Result<Option<Release>> {
+    let (status, headers, _) = get_no_follow(gateway, &releases_page(), "")?;
+    match status {
+        301 | 302 => {}
+        404 => return Ok(None),
+        status => bail!("发布页返回 HTTP {status}"),
+    }
+    let location = headers
+        .iter()
+        .find(|(k, _)| k == "location")
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| anyhow!("发布页跳转缺少 Location"))?;
+    let tag = tag_from_location(location)
+        .ok_or_else(|| anyhow!("无法从跳转地址识别版本号：{location}"))?;
+    Ok(Some(release_from_tag(tag)))
+}
+
+/// 从 `https://github.com/<repo>/releases/tag/<tag>` 取出 `<tag>`。纯函数，便于单测。
+fn tag_from_location(location: &str) -> Option<&str> {
+    let (_, rest) = location.split_once("/releases/tag/")?;
+    let tag = rest.trim_end_matches('/');
+    (!tag.is_empty() && !tag.contains('/')).then_some(tag)
+}
+
+fn release_from_tag(tag: &str) -> Release {
+    Release {
+        tag: tag.to_owned(),
+        exe_url: asset_url(tag, EXE_ASSET),
+        sha_url: asset_url(tag, SHA_ASSET),
+        size: 0,
+    }
 }
 
 // ---------- 下载与校验 ----------
@@ -396,6 +464,72 @@ mod tests {
     #[test]
     fn api_url_uses_repository_slug() {
         assert!(api_url().contains("/repos/zhuchentong/proxy-one/releases/latest"));
+        assert_eq!(
+            releases_page(),
+            "https://github.com/zhuchentong/proxy-one/releases/latest"
+        );
+    }
+
+    /// 联网核对发布页跳转路径（只读）。本机网关在运行时经网关访问——与界面里的
+    /// 更新检查同一条路；否则直连。
+    /// `cargo test -p proxyone-core live_web_latest -- --ignored --nocapture`
+    #[test]
+    #[ignore = "访问 GitHub"]
+    fn live_web_latest_resolves_latest_tag() {
+        const GATEWAY: &str = "127.0.0.1:8888";
+        let via_gateway = std::net::TcpStream::connect_timeout(
+            &GATEWAY.parse().unwrap(),
+            std::time::Duration::from_millis(500),
+        )
+        .is_ok();
+        let rel = web_latest(via_gateway.then_some(GATEWAY))
+            .expect("发布页跳转")
+            .expect("仓库已有发布");
+        println!(
+            "latest tag via redirect ({}): {} → {}",
+            if via_gateway { "经网关" } else { "直连" },
+            rel.tag,
+            rel.exe_url
+        );
+        assert!(parse_tag(&rel.tag).is_some(), "tag 无法解析：{}", rel.tag);
+    }
+
+    #[test]
+    fn release_is_built_from_the_redirect_target_when_api_is_unavailable() {
+        // GitHub 的 releases/latest 跳转目标
+        let loc = "https://github.com/zhuchentong/proxy-one/releases/tag/v9.9.9";
+        assert_eq!(tag_from_location(loc), Some("v9.9.9"));
+        assert_eq!(tag_from_location(&format!("{loc}/")), Some("v9.9.9"));
+        // 不是 tag 页 / 缺 tag / 带更多路径
+        assert_eq!(
+            tag_from_location("https://github.com/zhuchentong/proxy-one/releases"),
+            None
+        );
+        assert_eq!(
+            tag_from_location("https://github.com/zhuchentong/proxy-one/releases/tag/"),
+            None
+        );
+        assert_eq!(
+            tag_from_location("https://github.com/zhuchentong/proxy-one/releases/tag/a/b"),
+            None
+        );
+
+        let rel = release_from_tag("v9.9.9");
+        assert_eq!(rel.tag, "v9.9.9");
+        assert_eq!(
+            rel.exe_url,
+            format!(
+                "https://github.com/zhuchentong/proxy-one/releases/download/v9.9.9/{EXE_ASSET}"
+            )
+        );
+        assert_eq!(
+            rel.sha_url,
+            format!(
+                "https://github.com/zhuchentong/proxy-one/releases/download/v9.9.9/{SHA_ASSET}"
+            )
+        );
+        // 发布页拿不到资产大小：下载界面按不确定总量显示
+        assert_eq!(rel.size, 0);
     }
 
     #[test]
