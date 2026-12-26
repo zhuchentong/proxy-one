@@ -1,13 +1,13 @@
 //! 引擎生命周期：在后台线程中运行 tokio runtime，并提供启动/停止控制。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::{Config, RouteRule};
-use crate::platform::tun_embed::TunEmbedHandle;
+use crate::platform::tun_embed::{self, TunEmbedHandle};
 use crate::platform::tun_exempt::ExemptWatcher;
 use crate::platform::tun_routes_spec::TunRouteSpec;
 use crate::split::{SplitLoadReport, SplitMatcher};
@@ -337,6 +337,74 @@ async fn tun_teardown(rt: TunRuntime, drain_secs: u64, state: &Arc<StateStore>) 
     .await;
 }
 
+/// 数据面起步稳定窗口（自数据面启动起算）。新建的适配器偶尔会在起步阶段被系统
+/// 重新配置：真机回归里设备启动 1.8s 后被 PnP 重配 → 读包 EOF → 数据面退出，而
+/// 此时拆分路由已装、DNS 已接管，照常宣布启用就是全机断网。窗口内退出按可重试
+/// 失败回滚。
+const DATA_PLANE_SETTLE: Duration = Duration::from_secs(3);
+/// 数据面在启用过程中退出时的总尝试次数。
+const TUN_SETUP_TRIES: usize = 3;
+/// 重试前给适配器删除与重建留出的间隔。
+const TUN_RETRY_DELAY: Duration = Duration::from_secs(3);
+
+/// 数据面退出监视：TUN 运行期间数据面意外退出（适配器被系统重置、设备读包失败……）
+/// 时，路由与 DNS 接管仍在却没有人转发，等于全机断网——立刻把原因送进 TUN 回滚
+/// 通道。引擎停止或看门狗已先行回滚时，随后的退出属正常收尾，不报。
+async fn watch_data_plane(
+    mut exit: watch::Receiver<Option<String>>,
+    abort_tx: watch::Sender<String>,
+    mut abort_rx: watch::Receiver<String>,
+    mut stop: watch::Receiver<bool>,
+) {
+    loop {
+        let exited = tokio::select! {
+            _ = stop.changed() => return,
+            _ = abort_rx.changed() => return,
+            // 发送端随任务一起消失却没留下退出信息（任务 panic 等）同样算退出；
+            // 不收口的话 changed() 会立刻连续返回错误，这里就会空转
+            r = exit.changed() => r.is_err(),
+        };
+        let reason = match exit.borrow().clone() {
+            Some(reason) => Some(reason),
+            None if exited => Some("任务异常结束".to_string()),
+            None => None,
+        };
+        if let Some(reason) = reason
+            && !*stop.borrow()
+            && abort_rx.borrow().is_empty()
+        {
+            let _ = abort_tx.send(format!("数据面异常退出（{reason}）"));
+            return;
+        }
+    }
+}
+
+/// 带重试的启用序列：只有「数据面在启用过程中退出」（系统侧重建适配器的偶发
+/// 竞态，见 [`tun_embed::DataPlaneExited`]）回滚后重试，其余失败原样返回。
+async fn tun_setup_with_retry(
+    cfg: &Arc<Config>,
+    state: &Arc<StateStore>,
+) -> std::io::Result<TunRuntime> {
+    let mut attempt = 1;
+    loop {
+        match tun_setup(cfg, state).await {
+            Err(e) if tun_embed::is_data_plane_exit(&e) && attempt < TUN_SETUP_TRIES => {
+                state.log(
+                    LogLevel::Warn,
+                    format!(
+                        "{e}，{} 秒后重建适配器重试（第 {attempt}/{} 次未成功）",
+                        TUN_RETRY_DELAY.as_secs(),
+                        TUN_SETUP_TRIES
+                    ),
+                );
+                attempt += 1;
+                tokio::time::sleep(TUN_RETRY_DELAY).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// 串行应用规则热更新：每条更新在引擎线程里完成后才答复调用方。
 async fn rules_loop(
     ctx: Arc<EngineCtx>,
@@ -521,7 +589,7 @@ async fn engine_main(
                         ),
                     );
                 }
-                match tun_setup(&cfg, &state).await {
+                match tun_setup_with_retry(&cfg, &state).await {
                     Ok(rt) => {
                         state.log(
                             LogLevel::Ok,
@@ -557,6 +625,14 @@ async fn engine_main(
                                 ),
                             );
                         }
+                        // 数据面运行期意外退出（适配器被系统重置、设备读包失败……）：路由与
+                        // DNS 接管还在却没人转发，等于全机断网——必须立刻回滚
+                        tokio::spawn(watch_data_plane(
+                            rt.embed.exit_watcher(),
+                            tun_abort_tx.clone(),
+                            tun_abort_rx.clone(),
+                            stop_rx.clone(),
+                        ));
                         // 上游豁免周期刷新（上游重启后规则自动重装）+ 环路看门狗
                         tokio::spawn(rt.exempt.clone().run(stop_rx.clone()));
                         tokio::spawn(super::tun_watch::run(
@@ -740,10 +816,20 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
             return Err(e);
         }
     };
+    let data_plane_started = Instant::now();
     // post 可能已部分安装（如拆分路由），失败时必须全量回滚
     if let Err(e) = tun_routes::post_apply(&spec).await {
+        // 数据面自己先退出了（适配器没建起来，或刚起步就被系统重置）：报它的退出
+        // 原因而不是「适配器未就绪」，并且属可重试
+        if let Some(reason) = handle.exited() {
+            return Err(undo_setup_on_data_plane_exit(handle, &spec, &exempt, reason, state).await);
+        }
         tun_release(Some(handle), &spec, Some(&exempt), 0, state).await;
         return Err(e);
+    }
+    // 装路由期间就已退出：不必再接管 DNS，按可重试失败回滚
+    if let Some(reason) = handle.exited() {
+        return Err(undo_setup_on_data_plane_exit(handle, &spec, &exempt, reason, state).await);
     }
     // Windows：把 TUN 适配器设为系统解析出口（fake-IP 生效前提），失败即回滚
     // ——DNS 没接管时域名规则静默失效，属「带病运行」。
@@ -767,6 +853,11 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
             ),
         );
     }
+    // 起步稳定窗口（见 [`DATA_PLANE_SETTLE`]）：窗口内退出按可重试失败回滚
+    let exit = handle.exit_watcher();
+    if let Some(reason) = tun_embed::settle(&exit, data_plane_started + DATA_PLANE_SETTLE).await {
+        return Err(undo_setup_on_data_plane_exit(handle, &spec, &exempt, reason, state).await);
+    }
     match super::tun_gate::probe(cfg).await {
         Ok(g) if g.dns_hijacked => {
             state.log(LogLevel::Info, format!("TUN 自检通过：{}", g.detail));
@@ -789,11 +880,31 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
             format!("TUN 已启用，但自检未通过（{e}）；启用前链路同样不通，保留 TUN"),
         ),
     }
+    // 自检期间退出同样不算启用成功
+    if let Some(reason) = handle.exited() {
+        return Err(undo_setup_on_data_plane_exit(handle, &spec, &exempt, reason, state).await);
+    }
     Ok(TunRuntime {
         embed: handle,
         spec,
         exempt,
     })
+}
+
+/// 数据面在启用过程中退出：回滚已完成步骤，返回可重试的 [`tun_embed::DataPlaneExited`]。
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn undo_setup_on_data_plane_exit(
+    handle: TunEmbedHandle,
+    spec: &TunRouteSpec,
+    exempt: &Arc<ExemptWatcher>,
+    reason: String,
+    state: &Arc<StateStore>,
+) -> std::io::Error {
+    tun_release(Some(handle), spec, Some(exempt), 0, state).await;
+    std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        tun_embed::DataPlaneExited(reason),
+    )
 }
 
 /// 非 Linux/Windows 平台：TUN 数据面不存在，配置误开时给出明确告警。
@@ -803,4 +914,108 @@ async fn tun_setup(_cfg: &Arc<Config>, _state: &Arc<StateStore>) -> std::io::Res
         std::io::ErrorKind::Unsupported,
         "TUN 仅支持 Linux/Windows",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 等到回滚通道收到非空原因并返回它。
+    async fn abort_reason(rx: &mut watch::Receiver<String>) -> String {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                rx.changed().await.unwrap();
+                let reason = rx.borrow_and_update().clone();
+                if !reason.is_empty() {
+                    return reason;
+                }
+            }
+        })
+        .await
+        .expect("回滚通道应收到原因")
+    }
+
+    #[tokio::test]
+    async fn data_plane_exit_while_running_rolls_back_tun() {
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let (abort_tx, mut abort_rx) = watch::channel(String::new());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        tokio::spawn(watch_data_plane(
+            exit_rx,
+            abort_tx,
+            abort_rx.clone(),
+            stop_rx,
+        ));
+        // 还没退出：不得误报
+        tokio::task::yield_now().await;
+        assert!(abort_rx.borrow().is_empty());
+
+        exit_tx
+            .send(Some("数据面错误退出: Accept Error".into()))
+            .unwrap();
+        let reason = abort_reason(&mut abort_rx).await;
+        assert!(reason.starts_with("数据面异常退出（"), "{reason}");
+        assert!(reason.contains("Accept Error"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn engine_stop_makes_the_exit_unremarkable() {
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let (abort_tx, abort_rx) = watch::channel(String::new());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let monitor = tokio::spawn(watch_data_plane(
+            exit_rx,
+            abort_tx,
+            abort_rx.clone(),
+            stop_rx,
+        ));
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("监视任务应随引擎停止结束")
+            .unwrap();
+        // 停止后数据面的退出（发送端无人接收也无妨）
+        let _ = exit_tx.send(Some("数据面已停止（共 0 个会话）".into()));
+        assert!(abort_rx.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn watchdog_abort_is_not_reported_twice() {
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let (abort_tx, mut abort_rx) = watch::channel(String::new());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let monitor = tokio::spawn(watch_data_plane(
+            exit_rx,
+            abort_tx.clone(),
+            abort_rx.clone(),
+            stop_rx,
+        ));
+        // 环路看门狗先回滚；随后数据面被停掉
+        let first = "同一目标在 1 秒内被重复请求 30 次以上";
+        abort_tx.send(first.into()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("监视任务应在看门狗回滚后结束")
+            .unwrap();
+        let _ = exit_tx.send(Some("数据面已停止（共 3 个会话）".into()));
+        assert_eq!(abort_rx.borrow_and_update().as_str(), first);
+    }
+
+    #[tokio::test]
+    async fn vanished_data_plane_task_is_reported_as_an_exit() {
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let (abort_tx, mut abort_rx) = watch::channel(String::new());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        // 任务 panic：没留下退出信息，发送端直接消失（真机回归补漏：此时 changed()
+        // 立刻连续返回错误，监视不能空转，也不能漏报）
+        drop(exit_tx);
+        tokio::spawn(watch_data_plane(
+            exit_rx,
+            abort_tx,
+            abort_rx.clone(),
+            stop_rx,
+        ));
+        let reason = abort_reason(&mut abort_rx).await;
+        assert!(reason.contains("任务异常结束"), "{reason}");
+    }
 }

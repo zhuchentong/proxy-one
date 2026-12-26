@@ -159,10 +159,85 @@ fn ensure_log_bridge() {
 pub struct TunEmbedHandle {
     token: tun2proxy::CancellationToken,
     join: Option<tokio::task::JoinHandle<std::io::Result<usize>>>,
+    /// 数据面退出标记：运行期为 `None`，任务结束时置为带原因的 `Some`
+    /// （正常停止也会置位，是否「意外」由调用方结合是否发起过停止判断）。
+    exit: tokio::sync::watch::Receiver<Option<String>>,
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub struct TunEmbedHandle;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl TunEmbedHandle {
+    /// 数据面是否已退出；已退出时返回原因文本。
+    pub fn exited(&self) -> Option<String> {
+        self.exit.borrow().clone()
+    }
+
+    /// 订阅数据面退出（`None` = 运行中）。
+    pub fn exit_watcher(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.exit.clone()
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl TunEmbedHandle {
+    pub fn exited(&self) -> Option<String> {
+        None
+    }
+
+    pub fn exit_watcher(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        tokio::sync::watch::channel(None).1
+    }
+}
+
+/// 数据面在启用过程中自行退出（典型：新建的适配器刚起来就被系统重新配置，
+/// 读包返回 EOF）。
+///
+/// 这类退出与配置无关、重建一次即可恢复，所以单独成类型：启用序列据此回滚
+/// 重试，而不是把一次系统侧的竞态报成「TUN 启用失败」。
+#[derive(Debug, thiserror::Error)]
+#[error("数据面在启用过程中退出（{0}）")]
+pub struct DataPlaneExited(pub String);
+
+/// 错误是否为「数据面在启用过程中自行退出」（可重试）。
+pub fn is_data_plane_exit(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<DataPlaneExited>().is_some())
+}
+
+/// 等数据面稳定到 `deadline`：期间退出立即返回原因，撑到截止时刻返回 `None`。
+///
+/// `deadline` 已过则只看一眼当前状态，不再等待（启用序列的前序步骤已耗尽窗口时
+/// 零开销）。
+pub async fn settle(
+    exit: &tokio::sync::watch::Receiver<Option<String>>,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    loop {
+        if let Some(reason) = exit.borrow().clone() {
+            return Some(reason);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let mut changed = exit.clone();
+        match tokio::time::timeout(deadline - now, changed.changed()).await {
+            // 超时或状态变化：回到循环头按当前状态判定（截止时刻的最后一眼也在那里）
+            Err(_) | Ok(Ok(())) => {}
+            // 任务没留下退出信息就结束了（panic 等）：changed() 此后会立刻连续返回
+            // 错误，必须在这里收口而不是回到循环头
+            Ok(Err(_sender_dropped)) => {
+                return Some(
+                    exit.borrow()
+                        .clone()
+                        .unwrap_or_else(|| "任务异常结束".to_string()),
+                );
+            }
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn build_args(spec: &TunEmbedSpec) -> std::io::Result<tun2proxy::Args> {
@@ -214,6 +289,7 @@ pub async fn start(
     let token = tun2proxy::CancellationToken::new();
     let run_token = token.clone();
     let run_spec = spec.clone();
+    let (exit_tx, exit_rx) = tokio::sync::watch::channel(None);
     let join = tokio::spawn(async move {
         let n = tun2proxy::general_run_async_with_icmp(
             args,
@@ -230,17 +306,20 @@ pub async fn start(
             },
         )
         .await;
+        let exit = match &n {
+            Ok(sessions) => format!("数据面已停止（共 {sessions} 个会话）"),
+            Err(e) => format!("数据面错误退出: {e}"),
+        };
         if let Some(f) = LOGGER_TARGET.lock().unwrap().as_ref() {
-            match &n {
-                Ok(sessions) => f(&format!("TUN 数据面已停止（共 {sessions} 个会话）")),
-                Err(e) => f(&format!("TUN 数据面错误退出: {e}")),
-            }
+            f(&format!("TUN {exit}"));
         }
+        let _ = exit_tx.send(Some(exit));
         n
     });
     Ok(TunEmbedHandle {
         token,
         join: Some(join),
+        exit: exit_rx,
     })
 }
 
@@ -248,6 +327,9 @@ pub async fn start(
 /// 返回本次生命周期累计会话数。
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub async fn stop(h: TunEmbedHandle, drain_secs: u64) -> std::io::Result<usize> {
+    // 停止之前数据面就已退出：结果已在退出处报告（运行期由退出监视回滚，启用期
+    // 走重试），这里只回收任务，不把同一次失败再报成「停止异常」
+    let pre_exited = h.exited().is_some();
     if drain_secs > 0 {
         tokio::time::sleep(std::time::Duration::from_secs(drain_secs)).await;
     }
@@ -257,6 +339,7 @@ pub async fn stop(h: TunEmbedHandle, drain_secs: u64) -> std::io::Result<usize> 
     };
     match join.await {
         Ok(n) => n,
+        Err(_) if pre_exited => Ok(0),
         Err(e) => Err(std::io::Error::other(e.to_string())),
     }
 }
@@ -288,6 +371,60 @@ mod tests {
     fn cap_probe_does_not_panic() {
         // 结果依环境而定（测试进程通常无 cap_net_admin），只验证探测安全
         let _ = has_cap_net_admin();
+    }
+
+    #[test]
+    fn data_plane_exit_is_recognisable_through_io_error() {
+        let e = std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            DataPlaneExited("数据面错误退出: Accept Error".into()),
+        );
+        assert!(is_data_plane_exit(&e));
+        assert!(e.to_string().contains("Accept Error"));
+        // 同一段文字的普通错误不算：只有带类型的才是「启用过程中退出」
+        assert!(!is_data_plane_exit(&std::io::Error::other(
+            "数据面在启用过程中退出（Accept Error）"
+        )));
+    }
+
+    #[tokio::test]
+    async fn settle_returns_the_reason_when_the_data_plane_exits_early() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = tx.send(Some("数据面错误退出: Accept Error".into()));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(
+            settle(&rx, deadline).await.as_deref(),
+            Some("数据面错误退出: Accept Error")
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_waits_out_the_window_when_the_data_plane_survives() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let started = std::time::Instant::now();
+        let window = std::time::Duration::from_millis(60);
+        assert_eq!(settle(&rx, started + window).await, None);
+        assert!(started.elapsed() >= window);
+    }
+
+    #[tokio::test]
+    async fn settle_does_not_wait_when_the_window_already_elapsed() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let before = std::time::Instant::now();
+        assert_eq!(settle(&rx, before).await, None);
+        assert!(before.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn settle_treats_a_vanished_sender_as_an_exit() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        // 任务 panic：没留下退出信息，发送端直接消失
+        drop(tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(settle(&rx, deadline).await.as_deref(), Some("任务异常结束"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
