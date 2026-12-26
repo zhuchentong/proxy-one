@@ -23,7 +23,7 @@ tun2proxy = { path = "vendor/tun2proxy" }
 
 # 所有成员共用的包元数据与依赖版本：版本号只在这里改一处。
 [workspace.package]
-version = "0.5.10"
+version = "0.5.11"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zhuchentong/proxy-one"
