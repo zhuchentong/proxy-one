@@ -70,3 +70,10 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# 开发构建体积：第三方依赖只生成行号表，不生成类型/变量信息。workspace 成员不受影响，仍是完整
+# 调试信息（断点、查看变量照常）；代价只是不能在依赖内部看变量，backtrace 里依赖的帧仍有
+# 「函数名:文件:行号」。vendor/ 的 tun、tun2proxy 不是 workspace 成员，同样按依赖处理。
+# 本机实测一次完整的 cargo test --workspace：target 7.04GB → 4.79GB（-32%）。
+[profile.dev.package."*"]
+debug = "line-tables-only"
