@@ -16,6 +16,7 @@ import {
   hasCapability,
   isSupportedPlatform,
   initialPanelState,
+  isTestingAll,
   isTunEnabled,
   logLevelText,
   MAX_LOGS,
@@ -23,7 +24,9 @@ import {
   shouldProcessDuringEndpointSwitch,
   showToast,
   sysproxyActionForState,
+  testAllFinishedToast,
   tunActionForState,
+  upstreamEnabledAction,
   upstreamLatencyText,
   upstreamStatusText,
 } from '../panel';
@@ -234,6 +237,53 @@ describe('事件归约', () => {
     expect(state.state?.config_revision).toBe(7);
     expect(state.state?.warnings).toEqual(['warn']);
     expect(isTunEnabled(state.state?.config)).toBe(true);
+  });
+
+  it('「测试全部」结束时推送的状态带来汇总提示；普通状态变化不弹', () => {
+    let state = initialPanelState();
+    state = applyHostMessage(
+      state,
+      stateMessage(makeState({ phase: 'Running', upstreams: [makeUpstream({ testing: true })] })),
+    );
+    expect(state.toast).toBeUndefined();
+
+    // 还在测：不弹
+    state = applyHostMessage(state, {
+      kind: 'event',
+      event: {
+        type: 'state_event',
+        view: makeState({ phase: 'Running', upstreams: [makeUpstream({ testing: true })] })
+          .runtime_view,
+      },
+    });
+    expect(state.toast).toBeUndefined();
+
+    // 结束且有失败：warn 汇总
+    state = applyHostMessage(state, {
+      kind: 'event',
+      event: {
+        type: 'state_event',
+        view: makeState({
+          phase: 'Running',
+          upstreams: [
+            makeUpstream({ name: 'a' }),
+            makeUpstream({ name: 'b', latency_ms: null, last_check_failed: true }),
+          ],
+        }).runtime_view,
+      },
+    });
+    expect(state.toast).toMatchObject({ tone: 'warn', message: '测试完成：1 个可用，1 个失败' });
+
+    // 之后的普通状态变化不再弹
+    const seq = state.toast?.seq;
+    state = applyHostMessage(state, {
+      kind: 'event',
+      event: {
+        type: 'state_event',
+        view: makeState({ phase: 'Running', upstreams: [makeUpstream()] }).runtime_view,
+      },
+    });
+    expect(state.toast?.seq).toBe(seq);
   });
 
   it('Toast 递增序号，可清除；UpdateProgress 只处理 ready', () => {
@@ -453,6 +503,63 @@ describe('上游与日志展示辅助', () => {
     expect(logLevelText('Info')).toBe('INFO');
     expect(logLevelText('Warn')).toBe('WARN');
     expect(logLevelText('Error')).toBe('ERR');
+  });
+
+  it('已停用与最近一次探测失败都有明确文案，不再显示过期的延迟', () => {
+    expect(upstreamStatusText(makeUpstream({ disabled: true }))).toBe('已停用');
+    expect(upstreamLatencyText(makeUpstream({ disabled: true }))).toBe('');
+    expect(upstreamStatusText(makeUpstream({ last_check_failed: true }))).toBe('探测失败');
+    expect(upstreamLatencyText(makeUpstream({ last_check_failed: true }))).toBe('—');
+    // 旧后台没有这两个字段：行为与以前一致
+    expect(upstreamStatusText(makeUpstream({ last_check_failed: undefined }))).toBe('正常');
+  });
+
+  it('「测试全部」进行中禁用按钮，结束时按启用上游的最近结果给汇总', () => {
+    const idle = makeState({ phase: 'Running', upstreams: [makeUpstream()] });
+    const running = makeState({
+      phase: 'Running',
+      upstreams: [makeUpstream({ testing: true })],
+    });
+    expect(isTestingAll(idle)).toBe(false);
+    expect(isTestingAll(running)).toBe(true);
+    expect(isTestingAll(undefined)).toBe(false);
+    expect(
+      isTestingAll({
+        ...idle,
+        runtime_view: { ...idle.runtime_view, snapshot: { ...idle.runtime_view.snapshot, testing_all: true } },
+      }),
+    ).toBe(true);
+
+    expect(testAllFinishedToast(idle, idle)).toBeNull();
+    expect(testAllFinishedToast(running, running)).toBeNull();
+
+    const ok = makeState({ phase: 'Running', upstreams: [makeUpstream({ name: 'a' }), makeUpstream({ name: 'b' })] });
+    expect(testAllFinishedToast(running, ok)).toEqual({ tone: 'ok', message: '测试完成：2 个可用' });
+
+    const mixed = makeState({
+      phase: 'Running',
+      upstreams: [
+        makeUpstream({ name: 'a' }),
+        makeUpstream({ name: 'b', latency_ms: null, last_check_failed: true }),
+        makeUpstream({ name: 'off', disabled: true, last_check_failed: true }),
+      ],
+    });
+    expect(testAllFinishedToast(running, mixed)).toEqual({
+      tone: 'warn',
+      message: '测试完成：1 个可用，1 个失败',
+    });
+  });
+
+  it('上游启停动作按已保存配置取反；配置里没写按启用算', () => {
+    const on = makeState({ phase: 'Running' });
+    expect(upstreamEnabledAction(on, 0)).toEqual({ action: 'set_upstream_enabled', index: 0, on: false });
+    const off = {
+      ...on,
+      config: { upstreams: [{ name: 'a', enabled: false }] },
+    };
+    expect(upstreamEnabledAction(off, 0)).toEqual({ action: 'set_upstream_enabled', index: 0, on: true });
+    const legacy = { ...on, config: { upstreams: [{ name: 'a' }] } };
+    expect(upstreamEnabledAction(legacy, 0)).toEqual({ action: 'set_upstream_enabled', index: 0, on: false });
   });
 });
 

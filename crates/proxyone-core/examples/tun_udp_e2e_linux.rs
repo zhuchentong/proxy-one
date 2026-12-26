@@ -155,6 +155,7 @@ fn e2e() -> Result<(), Box<dyn std::error::Error>> {
         priority: 1,
         username: None,
         password: None,
+        enabled: true,
     }];
     cfg.cf_pool.enabled = false;
     // 可选：直连分支验证。目标为经 TUN 网段但仍走直连规则的非回环目标（如 1.2.3.4:20001），

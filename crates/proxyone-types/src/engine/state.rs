@@ -110,6 +110,13 @@ pub struct UpstreamState {
     pub checks_failed: u64,
     /// 手动连通性测试进行中（GUI 据此显示等待动画）
     pub testing: bool,
+    /// 最近一次探测失败：卡片显示「探测失败」，而不是上一次成功时量到的延迟；
+    /// 之后任何一次探测成功即清除。
+    #[serde(default)]
+    pub last_check_failed: bool,
+    /// 已被临时停用（首页开关）：不参与选路、不做健康检查。
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 /// 单条转发规则的运行态统计（引擎本次启动内有效，重启清零）。
@@ -151,6 +158,9 @@ pub struct Snapshot {
     pub pool: PoolStatus,
     /// 各转发规则运行态统计（按配置索引对齐）。
     pub rules: Vec<RuleRuntime>,
+    /// 手动「测试全部」整体进行中（从触发到所有上游测完）；界面据此禁用按钮。
+    #[serde(default)]
+    pub testing_all: bool,
 }
 
 impl Snapshot {

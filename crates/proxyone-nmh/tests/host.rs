@@ -33,6 +33,7 @@ fn stopped_snapshot() -> Snapshot {
         logs: Vec::new(),
         pool: Default::default(),
         rules: Vec::new(),
+        testing_all: false,
     }
 }
 

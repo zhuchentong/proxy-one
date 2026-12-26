@@ -35,6 +35,9 @@ export interface UpstreamState {
   checks_total: number;
   checks_failed: number;
   testing: boolean;
+  /** 协议 v2 内的兼容新增：旧后台不下发，缺省按 false 处理。 */
+  last_check_failed?: boolean;
+  disabled?: boolean;
 }
 
 export interface Snapshot {
@@ -46,6 +49,8 @@ export interface Snapshot {
   logs: LogEntry[];
   pool: unknown;
   rules: RuleRuntime[];
+  /** 手动「测试全部」整体进行中；旧后台没有这个字段。 */
+  testing_all?: boolean;
 }
 
 export interface UpdateStatusWire {
@@ -197,7 +202,7 @@ export interface ProtocolError {
   message: string;
 }
 
-/** 允许的六个动作；与 `proxyone-nmh` 的 `ALLOWED_ACTION_NAMES` 一致。 */
+/** 允许的动作；与 `proxyone-nmh` 的 `ALLOWED_ACTION_NAMES` 一致。 */
 export type Action =
   | { action: 'engine_start' }
   | { action: 'engine_stop' }
@@ -205,7 +210,8 @@ export type Action =
   | { action: 'set_sysproxy'; on: boolean }
   | { action: 'set_tun'; on: boolean }
   | { action: 'clear_logs' }
-  | { action: 'test_rule'; idx: number };
+  | { action: 'test_rule'; idx: number }
+  | { action: 'set_upstream_enabled'; index: number; on: boolean };
 
 export type ToastTone = 'info' | 'ok' | 'warn' | 'error';
 

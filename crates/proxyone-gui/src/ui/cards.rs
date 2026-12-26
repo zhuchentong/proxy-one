@@ -12,8 +12,9 @@ use super::theme::{
 use super::widgets::{
     ButtonSize, ButtonVariant, CardVariant, badge, banner, button_with_icon, card, checkbox,
     icon_button_svg, latency_color, phase_indicator, select_input, status_dot, status_indicator,
-    status_tone, styled_button, styled_button_sm, text_input, text_input_secret,
+    status_tone, styled_button, styled_button_sm, text_input, text_input_secret, toggle_switch,
 };
+use proxyone_client::IncidentalChange;
 use proxyone_core::config::{self, UpstreamConfig, UpstreamKind};
 use proxyone_core::engine::{HealthStatus, Phase, Snapshot};
 use proxyone_core::util::fmt_bytes;
@@ -149,7 +150,17 @@ impl App {
     }
 
     pub(crate) fn section_row(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let title = format!("上游 · {}", snap.upstreams.len());
+        let enabled = snap.upstreams.iter().filter(|u| !u.disabled).count();
+        let title = if enabled == snap.upstreams.len() {
+            format!("上游 · {}", snap.upstreams.len())
+        } else {
+            format!(
+                "上游 · {}（{} 个已停用）",
+                snap.upstreams.len(),
+                snap.upstreams.len() - enabled
+            )
+        };
+        let all_off = !snap.upstreams.is_empty() && enabled == 0;
         super::widgets::section_header(ui, self.dark, &title, None, |ui| {
             if button_with_icon(
                 ui,
@@ -167,27 +178,125 @@ impl App {
                     self.new_pass.clear();
                 }
             }
-            if button_with_icon(
-                ui,
-                icons::refresh(),
-                "测试全部",
-                ButtonVariant::Secondary,
-                ButtonSize::Sm,
-                self.dark,
-            )
-            .on_hover_text("并发测试所有上游连通性")
-            .clicked()
-            {
-                if self.engine.is_running() {
-                    self.engine.test_all();
-                } else {
-                    self.notify((
-                        "引擎未运行，无法测试上游".into(),
-                        palette(self.dark).tone(Tone::Warning).fg,
-                    ));
-                }
+            // 测试进行中（本窗口点的，或托盘/扩展触发的）按钮禁用并改文案，避免重复触发
+            let testing = self.test_all.is_some() || snap.testing_all;
+            let label = if testing {
+                "测试中…"
+            } else {
+                "测试全部"
+            };
+            let clicked = ui
+                .add_enabled_ui(!testing, |ui| {
+                    button_with_icon(
+                        ui,
+                        icons::refresh(),
+                        label,
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        self.dark,
+                    )
+                })
+                .inner
+                .on_hover_text("并发测试所有启用的上游，完成后在这里给出汇总")
+                .clicked();
+            if clicked {
+                self.start_test_all();
             }
         });
+        if all_off {
+            ui.add_space(SPACE_XXS);
+            ui.label(
+                egui::RichText::new("全部上游已停用：未命中转发规则的连接将直连")
+                    .size(SZ_SMALL)
+                    .color(palette(self.dark).tone(Tone::Warning).fg),
+            );
+        }
+    }
+
+    /// 点「测试全部」：记下基线、触发引擎测试；结果齐了由 [`Self::poll_test_all`] 给汇总。
+    pub(crate) fn start_test_all(&mut self) {
+        if self.test_all.is_some() {
+            return;
+        }
+        let warning = palette(self.dark).tone(Tone::Warning).fg;
+        if !self.engine.is_running() {
+            self.notify(("引擎未运行，无法测试上游".into(), warning));
+            return;
+        }
+        let snap = self.engine.snapshot();
+        let enabled = snap.upstreams.iter().filter(|u| !u.disabled).count();
+        if enabled == 0 {
+            let msg = if snap.upstreams.is_empty() {
+                "没有可测试的上游"
+            } else {
+                "全部上游已停用，没有可测试的上游"
+            };
+            self.notify((msg.into(), warning));
+            return;
+        }
+        // 托盘、扩展或另一个窗口已经触发了同一轮：不再重复触发，只跟着等结果
+        let seen_running = snap.testing_all;
+        self.test_all = Some(TestAll {
+            started: std::time::Instant::now(),
+            baseline: baseline_of(&snap),
+            seen_running,
+        });
+        if !seen_running {
+            self.engine.test_all();
+        }
+        self.notify((
+            format!("已开始测试 {enabled} 个上游，完成后在这里提示结果"),
+            palette(self.dark).tone(Tone::Accent).fg,
+        ));
+    }
+
+    /// 每帧检查「测试全部」是否结束：结束了给汇总，太久没结果给超时提示。
+    pub(crate) fn poll_test_all(&mut self, snap: &Snapshot) {
+        let timeout =
+            std::time::Duration::from_secs(test_all_timeout_secs(self.cfg.health.timeout_secs));
+        let Some(run) = self.test_all.as_mut() else {
+            return;
+        };
+        if snap.testing_all {
+            run.seen_running = true;
+        }
+        // 先看是否已结束：窗口收在托盘里时不会逐帧轮询，回来时早过了超时线，
+        // 但这一轮其实已经测完——该给汇总，而不是超时
+        if test_all_finished(snap, run) {
+            let (msg, tone) = test_all_summary(snap, &run.baseline);
+            self.test_all = None;
+            self.notify((msg, palette(self.dark).tone(tone).fg));
+            return;
+        }
+        if run.started.elapsed() >= timeout {
+            self.test_all = None;
+            self.notify((
+                "等待测试结果超时，请到日志页查看各上游的测试记录".into(),
+                palette(self.dark).tone(Tone::Warning).fg,
+            ));
+        }
+    }
+
+    /// 首页启停开关：即改即存、即时生效，不重启引擎。
+    pub(crate) fn set_upstream_enabled(&mut self, i: usize, on: bool) {
+        if !self.upstream_toggle_ready(i) {
+            self.notify((
+                "上游列表有未保存的增删或改名，请先保存再使用启停开关".into(),
+                palette(self.dark).tone(Tone::Warning).fg,
+            ));
+            return;
+        }
+        let Some(name) = self.cfg.upstreams.get(i).map(|u| u.name.clone()) else {
+            return;
+        };
+        if self.persist_incidental(IncidentalChange::UpstreamEnabled { index: i, on }) {
+            let msg = if on {
+                format!("已启用上游 [{name}]，即时生效")
+            } else {
+                format!("已停用上游 [{name}]：新连接不再经过它，在途连接不受影响")
+            };
+            self.notify((msg, palette(self.dark).tone(Tone::Success).fg));
+        }
     }
 
     pub(crate) fn upstream_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot, i: usize) {
@@ -196,8 +305,16 @@ impl App {
         let is_active = st
             .map(|u| Some(u.name.as_str()) == snap.active.as_deref())
             .unwrap_or(false);
-        let testing = st.is_some_and(|u| u.testing);
-        let accent = row_accent(st.map(|u| u.status), testing);
+        // 引擎停了以后残留的 testing 标记不再当真（引擎线程被回收时可能来不及清）
+        let running = matches!(snap.phase, Phase::Running | Phase::Starting);
+        let testing = running && st.is_some_and(|u| u.testing);
+        let disabled = st.is_some_and(|u| u.disabled);
+        let accent = if disabled {
+            Tone::Neutral
+        } else {
+            row_accent(st.map(|u| u.status), testing)
+        };
+        let toggle_ready = self.upstream_toggle_ready(i);
         let variant = if is_active {
             CardVariant::Active
         } else {
@@ -209,6 +326,7 @@ impl App {
         let mut begin = false;
         let mut confirm = false;
         let mut cancel = false;
+        let mut toggle: Option<bool> = None;
         let resp = card(ui, &p, variant, |ui| {
             ui.set_min_width(ui.available_width());
             if editing {
@@ -280,6 +398,7 @@ impl App {
             } else {
                 let pri = self.cfg.upstreams[i].priority;
                 let name = self.cfg.upstreams[i].name.clone();
+                let enabled = self.cfg.upstreams[i].enabled;
                 let kind_label = self.cfg.upstreams[i].kind.label();
                 ui.horizontal(|ui| {
                     badge(ui, &format!("P{pri}"), Tone::Accent, self.dark);
@@ -291,12 +410,43 @@ impl App {
                         badge(ui, "待保存", Tone::Warning, self.dark);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // 启停开关：即改即存，不用点「保存并应用」
+                        let mut on = enabled;
+                        let resp = ui
+                            .add_enabled_ui(toggle_ready, |ui| {
+                                toggle_switch(ui, &mut on, self.dark)
+                            })
+                            .inner
+                            .on_hover_text(if toggle_ready {
+                                if enabled {
+                                    "临时停用：不参与选路、不做健康检查，即时生效"
+                                } else {
+                                    "重新启用，即时生效"
+                                }
+                            } else {
+                                "上游有未保存的增删或改名，保存后才能启停"
+                            });
+                        if resp.changed() && on != enabled {
+                            toggle = Some(on);
+                        }
+                        if disabled {
+                            badge(ui, "已停用", Tone::Neutral, self.dark);
+                            return;
+                        }
                         if testing {
                             ui.add(egui::Spinner::new().color(p.text));
                             ui.label(
                                 egui::RichText::new("测试中")
                                     .size(SZ_SMALL)
                                     .color(p.text_muted),
+                            );
+                        } else if st.is_some_and(|u| u.last_check_failed) {
+                            // 最近一次探测失败：明确说出来，而不是显示上一次成功时量到的延迟
+                            ui.label(
+                                egui::RichText::new("探测失败")
+                                    .monospace()
+                                    .size(SZ_SMALL)
+                                    .color(p.danger),
                             );
                         } else {
                             match st.and_then(|u| u.latency_ms) {
@@ -423,6 +573,9 @@ impl App {
 
         if begin {
             self.begin_row_edit(i);
+        }
+        if let Some(on) = toggle {
+            self.set_upstream_enabled(i, on);
         }
         if confirm {
             self.confirm_row_edit();
@@ -597,6 +750,7 @@ impl App {
             priority,
             username,
             password,
+            enabled: true,
         });
         crate::ui::renumber_priorities(&mut self.cfg.upstreams);
         self.new_name.clear();
@@ -686,12 +840,100 @@ pub(crate) enum RowAction {
     Del(usize),
 }
 
+/// 「测试全部」的等待状态：从点击到结果齐了（或超时）。
+pub(crate) struct TestAll {
+    /// 点击的时刻，用于超时兜底。
+    pub(crate) started: std::time::Instant,
+    /// 点击时各上游的 `(累计检查次数, 累计失败次数)`：分辨哪些结果属于这一轮。
+    baseline: Vec<(u64, u64)>,
+    /// 是否看到过引擎的「测试进行中」：看到过就以引擎收尾为准，不看计数。
+    seen_running: bool,
+}
+
+fn baseline_of(snap: &Snapshot) -> Vec<(u64, u64)> {
+    snap.upstreams
+        .iter()
+        .map(|u| (u.checks_total, u.checks_failed))
+        .collect()
+}
+
+/// 等待测试结果的上限：引擎单次探测最多 `timeout_secs * 2 + 2` 秒，再留出收尾的余量。
+pub(crate) fn test_all_timeout_secs(timeout_secs: u64) -> u64 {
+    timeout_secs.max(1) * 2 + 12
+}
+
+/// 这一轮测试是否已经结束。
+///
+/// 引擎说还在测就是没结束。引擎已收尾时：看到过进行中 → 结束；没看到过（整轮快到
+/// 推送跳过了那个瞬间，或触发根本没生效）→ 至少等到有这一轮的新结果才算结束，
+/// 否则继续等，由超时提示收场。
+fn test_all_finished(snap: &Snapshot, run: &TestAll) -> bool {
+    if snap.testing_all || snap.upstreams.iter().any(|u| u.testing) {
+        return false;
+    }
+    if run.seen_running {
+        return true;
+    }
+    run.started.elapsed() >= std::time::Duration::from_millis(300)
+        && snap.upstreams.iter().enumerate().any(|(i, u)| {
+            run.baseline
+                .get(i)
+                .is_some_and(|&(total, _)| u.checks_total > total)
+        })
+}
+
+/// 「测试全部」的汇总提示：对比点击时的计数，只统计这一轮真正测过的启用上游。
+/// 返回 `(提示文字, 语气)`；全成功是 Success，有失败是 Warning。
+pub(crate) fn test_all_summary(snap: &Snapshot, baseline: &[(u64, u64)]) -> (String, Tone) {
+    let mut ok = 0usize;
+    let mut skipped = 0usize;
+    let mut failed: Vec<&str> = Vec::new();
+    for (i, u) in snap.upstreams.iter().enumerate() {
+        if u.disabled {
+            continue;
+        }
+        match baseline.get(i) {
+            Some(&(total, failed_before)) if u.checks_total > total => {
+                if u.checks_failed > failed_before {
+                    failed.push(u.name.as_str());
+                } else {
+                    ok += 1;
+                }
+            }
+            // 没有新结果：这一轮没测到（如 TUN 环路保护跳过），原因在日志里
+            _ => skipped += 1,
+        }
+    }
+    let mut msg = format!("测试完成：{ok} 个可用");
+    if !failed.is_empty() {
+        msg.push_str(&format!(
+            "，{} 个失败（{}）",
+            failed.len(),
+            failed.join("、")
+        ));
+    }
+    if skipped > 0 {
+        msg.push_str(&format!("，{skipped} 个未测（原因见日志）"));
+    }
+    (
+        msg,
+        if failed.is_empty() {
+            Tone::Success
+        } else {
+            Tone::Warning
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::theme::Tone;
-    use super::{RowEdit, normalize_creds, row_accent};
+    use super::{
+        RowEdit, TestAll, baseline_of, normalize_creds, row_accent, test_all_finished,
+        test_all_summary, test_all_timeout_secs,
+    };
     use proxyone_core::config::UpstreamConfig;
-    use proxyone_core::engine::HealthStatus;
+    use proxyone_core::engine::{HealthStatus, Phase, Snapshot, UpstreamState};
 
     fn sample() -> UpstreamConfig {
         UpstreamConfig {
@@ -701,7 +943,121 @@ mod tests {
             priority: 1,
             username: None,
             password: None,
+            enabled: true,
         }
+    }
+
+    fn state(name: &str, checks: (u64, u64)) -> UpstreamState {
+        UpstreamState {
+            name: name.into(),
+            status: HealthStatus::Up,
+            detected: None,
+            latency_ms: Some(20),
+            last_check: None,
+            fail_streak: 0,
+            ok_streak: 0,
+            conns: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+            rate_up: 0,
+            rate_down: 0,
+            peak_up: 0,
+            peak_down: 0,
+            peak_at: None,
+            checks_total: checks.0,
+            checks_failed: checks.1,
+            testing: false,
+            last_check_failed: false,
+            disabled: false,
+        }
+    }
+
+    fn snap(upstreams: Vec<UpstreamState>, testing_all: bool) -> Snapshot {
+        Snapshot {
+            phase: Phase::Running,
+            listen: "127.0.0.1:8888".into(),
+            error: None,
+            upstreams,
+            active: None,
+            logs: Vec::new(),
+            pool: Default::default(),
+            rules: Vec::new(),
+            testing_all,
+        }
+    }
+
+    /// 点击时两个上游各有 5 次检查、0 次失败；之后 a 成功、b 失败。
+    fn run_and_result() -> (TestAll, Snapshot) {
+        let at_click = snap(vec![state("a", (5, 0)), state("b", (5, 0))], false);
+        let run = TestAll {
+            started: std::time::Instant::now(),
+            baseline: baseline_of(&at_click),
+            seen_running: true,
+        };
+        let after = snap(vec![state("a", (6, 0)), state("b", (6, 1))], false);
+        (run, after)
+    }
+
+    #[test]
+    fn summary_counts_only_results_of_this_round() {
+        let (run, after) = run_and_result();
+        let (msg, tone) = test_all_summary(&after, &run.baseline);
+        assert_eq!(msg, "测试完成：1 个可用，1 个失败（b）");
+        assert_eq!(tone, Tone::Warning);
+
+        // 全部成功
+        let all_ok = snap(vec![state("a", (6, 0)), state("b", (6, 0))], false);
+        assert_eq!(
+            test_all_summary(&all_ok, &run.baseline),
+            ("测试完成：2 个可用".to_string(), Tone::Success)
+        );
+
+        // 没有新结果的上游算未测；已停用的不参与
+        let partial = snap(
+            vec![state("a", (6, 0)), state("b", (5, 0)), state("c", (9, 9))],
+            false,
+        );
+        let mut partial = partial;
+        partial.upstreams[2].disabled = true;
+        assert_eq!(
+            test_all_summary(&partial, &run.baseline).0,
+            "测试完成：1 个可用，1 个未测（原因见日志）"
+        );
+    }
+
+    #[test]
+    fn finished_waits_for_the_engine_once_the_run_was_seen() {
+        let (mut run, after) = run_and_result();
+
+        // 引擎还在测（整体标记或任一上游）：没结束
+        assert!(!test_all_finished(
+            &snap(after.upstreams.clone(), true),
+            &run
+        ));
+        let mut one_testing = after.clone();
+        one_testing.upstreams[1].testing = true;
+        assert!(!test_all_finished(&one_testing, &run));
+
+        // 引擎已收尾：结束，哪怕计数还没来得及变
+        assert!(test_all_finished(&after, &run));
+
+        // 没看到过进行中：要等到有这一轮的新结果
+        run.seen_running = false;
+        let no_result = snap(vec![state("a", (5, 0)), state("b", (5, 0))], false);
+        assert!(!test_all_finished(&no_result, &run), "刚点击，结果还没来");
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        assert!(
+            !test_all_finished(&no_result, &run),
+            "等了一会还是没有新结果"
+        );
+        assert!(test_all_finished(&after, &run));
+    }
+
+    #[test]
+    fn timeout_covers_the_slowest_single_probe() {
+        assert_eq!(test_all_timeout_secs(5), 22);
+        assert_eq!(test_all_timeout_secs(0), 14);
+        assert_eq!(test_all_timeout_secs(30), 72);
     }
 
     #[test]

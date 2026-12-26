@@ -25,7 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use proxyone_core::IncidentalChange;
 use proxyone_core::config::{self, Config, RouteAction, RouteRule, SplitRouting};
 use proxyone_core::engine::{
-    EngineHandle, LogEntry, Phase, RoutePlan, Snapshot, plan_route_with_split,
+    EngineHandle, HealthStatus, LogEntry, Phase, RoutePlan, Snapshot, has_upstream,
+    plan_route_with_upstreams,
 };
 use proxyone_core::split::{SplitLoadReport, SplitMatcher, default_split_dir, update_split_data};
 use proxyone_core::store::{self, Boot, Updated};
@@ -155,6 +156,7 @@ impl Shared {
             logs: Vec::new(),
             pool: Default::default(),
             rules: Vec::new(),
+            testing_all: false,
         };
         let view = RuntimeView {
             proto_version: PROTO_VERSION,
@@ -291,6 +293,9 @@ struct ViewSig {
     autostart: bool,
     config_revision: u64,
     log_epoch: u64,
+    /// 各上游的 `(健康状态, 延迟, 测试中, 上次探测失败, 已停用)`：变了就立刻推，
+    /// 不等 1 Hz 的定时刷新——点「测试全部」后界面要马上看到测试中 / 结果。
+    upstreams: Vec<(HealthStatus, Option<u64>, bool, bool, bool)>,
 }
 
 fn overlap_len(old: &[LogEntry], new: &[LogEntry]) -> usize {
@@ -305,15 +310,20 @@ fn overlap_len(old: &[LogEntry], new: &[LogEntry]) -> usize {
 
 /// `RuleLookup` 的答复：这个域名命中哪条规则、引擎运行时会走哪条线路。
 /// 没有规则命中时，`action` 是引擎实际会走的线路（没有上游 → 直连，否则上游链）。
+///
+/// `live_upstream`：引擎运行中「是否还有启用的上游」（临时停用不写回配置，得看运行时状态）；
+/// `None` 或引擎没在运行时按配置本身判断。
 fn rule_lookup(
     cfg: &Config,
     split: Option<&SplitMatcher>,
+    live_upstream: Option<bool>,
     host: &str,
     port: u16,
     engine_running: bool,
 ) -> RuleLookupWire {
+    let has_upstream = live_upstream.unwrap_or_else(|| has_upstream(cfg));
     let (rule, action, source, detail) =
-        match plan_route_with_split(&cfg.routes, cfg, split, host, port) {
+        match plan_route_with_upstreams(&cfg.routes, cfg, split, has_upstream, host, port) {
             RoutePlan::Rule { index, action } => {
                 (Some(index), action, Some("manual".to_string()), None)
             }
@@ -1009,6 +1019,19 @@ impl DaemonCore {
         let split_wire = shared.split.lock().unwrap().status.clone();
         let sysproxy_active =
             proxyone_core::platform::sysproxy::is_active(&self.config.general.listen);
+        let upstreams = snapshot
+            .upstreams
+            .iter()
+            .map(|u| {
+                (
+                    u.status,
+                    u.latency_ms,
+                    u.testing,
+                    u.last_check_failed,
+                    u.disabled,
+                )
+            })
+            .collect();
         let sig = ViewSig {
             phase: snapshot.phase,
             error: snapshot.error.clone(),
@@ -1024,6 +1047,7 @@ impl DaemonCore {
             autostart: self.autostart,
             config_revision: self.config_revision,
             log_epoch: self.log_epoch,
+            upstreams,
         };
         let dirty = force_dirty || self.last_sig.as_ref() != Some(&sig);
         self.last_sig = Some(sig);
@@ -1440,7 +1464,15 @@ impl DaemonCore {
                     return Err(ProtocolError::failed("引擎未运行，无法测试上游"));
                 }
                 self.engine.test_all();
-                Ok((noop(self.config_revision), None))
+                Ok((
+                    ActionOutcomeWire {
+                        restarted: false,
+                        // 带一句话：扩展端点下去马上有提示，桌面端自行提示
+                        message: Some("已开始测试全部上游".into()),
+                        revision: self.config_revision,
+                    },
+                    None,
+                ))
             }
             Action::TestUpstream { .. } => Err(ProtocolError::new(
                 ErrorCode::BadRequest,
@@ -1490,6 +1522,36 @@ impl DaemonCore {
                         restarted: false,
                         message: None,
                         revision: rev,
+                    },
+                    None,
+                ))
+            }
+            Action::SetUpstreamEnabled { index, on } => {
+                let name = self.config.upstreams.get(index).map(|u| u.name.clone());
+                let Some(name) = name else {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "上游序号 {index} 不存在（当前共 {} 个），请重新读取后重试",
+                            self.config.upstreams.len()
+                        ),
+                    ));
+                };
+                // 落盘 + 即时生效：只有启停标记变了，引擎拨一下运行时开关，不重启
+                let outcome = self.persist_incidental(
+                    shared,
+                    &IncidentalChange::UpstreamEnabled { index, on },
+                    true,
+                )?;
+                Ok((
+                    ActionOutcomeWire {
+                        restarted: outcome.restarted,
+                        message: Some(if on {
+                            format!("已启用上游 [{name}]，即时生效")
+                        } else {
+                            format!("已停用上游 [{name}]，新连接不再经过它")
+                        }),
+                        revision: outcome.revision,
                     },
                     None,
                 ))
@@ -1818,7 +1880,7 @@ fn handle_connection(
                         proto_version: PROTO_VERSION,
                         daemon_version: update::CURRENT_VERSION.into(),
                         daemon_instance: shared.daemon_instance,
-                        capabilities: vec!["split_routing".into()],
+                        capabilities: vec!["split_routing".into(), "upstream_toggle".into()],
                     },
                 );
             }
@@ -1861,10 +1923,20 @@ fn handle_connection(
                         cache.runtime_view.snapshot.phase,
                         Phase::Running | Phase::Starting
                     );
+                    // 引擎运行中以运行时的启停状态为准（临时停用不写回配置）
+                    let live_upstream = engine_running.then(|| {
+                        cache
+                            .runtime_view
+                            .snapshot
+                            .upstreams
+                            .iter()
+                            .any(|u| !u.disabled)
+                    });
                     let matcher = shared.split.lock().unwrap().matcher.clone();
                     rule_lookup(
                         &cache.config,
                         Some(&matcher),
+                        live_upstream,
                         &host,
                         port.unwrap_or(443),
                         engine_running,
@@ -2187,7 +2259,7 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            rule_lookup(&cfg, None, "www.example.com", 443, true),
+            rule_lookup(&cfg, None, None, "www.example.com", 443, true),
             RuleLookupWire {
                 rule: Some(1),
                 action: RouteAction::Direct,
@@ -2198,7 +2270,7 @@ mod tests {
             "命中的规则：序号与动作都给界面"
         );
         assert_eq!(
-            rule_lookup(&cfg, None, "api.example.com", 8443, false),
+            rule_lookup(&cfg, None, None, "api.example.com", 8443, false),
             RuleLookupWire {
                 rule: Some(0),
                 action: RouteAction::Cf,
@@ -2208,7 +2280,7 @@ mod tests {
             }
         );
         assert_eq!(
-            rule_lookup(&cfg, None, "printer.lan", 8080, true),
+            rule_lookup(&cfg, None, None, "printer.lan", 8080, true),
             RuleLookupWire {
                 rule: None,
                 action: RouteAction::Proxy,
@@ -2219,23 +2291,23 @@ mod tests {
             "没有规则命中、有上游：走上游链"
         );
         assert_eq!(
-            rule_lookup(&cfg, None, "broken.example.com", 443, true).rule,
+            rule_lookup(&cfg, None, None, "broken.example.com", 443, true).rule,
             Some(1),
             "动作未知的规则被跳过，继续往后匹配"
         );
         assert_eq!(
-            rule_lookup(&cfg, None, "broken.test", 443, true).rule,
+            rule_lookup(&cfg, None, None, "broken.test", 443, true).rule,
             None,
             "只有动作未知的规则匹配时，等于没有规则命中"
         );
         cfg.upstreams.clear();
         assert_eq!(
-            rule_lookup(&cfg, None, "printer.lan", 8080, true).action,
+            rule_lookup(&cfg, None, None, "printer.lan", 8080, true).action,
             RouteAction::Direct,
             "没有上游：直连"
         );
         assert_eq!(
-            rule_lookup(&cfg, None, "localhost", 80, true).action,
+            rule_lookup(&cfg, None, None, "localhost", 80, true).action,
             RouteAction::Direct,
             "默认直连规则：直连"
         );

@@ -195,15 +195,31 @@ impl EngineHandle {
 
     /// 让引擎从 `old` 切换到 `new`；`restart` 为 true 且引擎在运行时才会动引擎。
     ///
-    /// 只有转发规则不同 → 热更新（[`Self::set_rules`]）；其余情况（或引擎没应答）→ 停/启。
+    /// 只有转发规则不同 → 热更新（[`Self::set_rules`]）；只有上游的启停标记不同 →
+    /// 拨动运行时开关（[`Self::apply_upstream_toggles`]）；其余情况（或引擎没应答）→ 停/启。
     /// 返回 `(是否重启了引擎, 是否即时生效)`；没动引擎时两者都是 false。
     pub fn apply_config(&mut self, old: &Config, new: &Config, restart: bool) -> (bool, bool) {
-        if !restart || !self.is_running() {
+        if !restart {
+            return (false, false);
+        }
+        let toggles = crate::config::upstream_enabled_toggles(old, new);
+        if !self.is_running() {
+            // 引擎没在运行：只把开关同步给状态（界面的「已停用」标记立刻跟上），
+            // 下次启动会按新配置重建状态
+            if let Some(toggles) = toggles {
+                self.apply_upstream_toggles(old, &toggles);
+            }
             return (false, false);
         }
         if crate::config::only_rules_differ(old, new)
             && self.set_rules(new.routes.clone()).is_some()
         {
+            return (false, true);
+        }
+        if let Some(toggles) = toggles
+            && !toggles.is_empty()
+        {
+            self.apply_upstream_toggles(old, &toggles);
             return (false, true);
         }
         if old.split_routing != new.split_routing {
@@ -212,6 +228,30 @@ impl EngineHandle {
         self.stop();
         self.start(new.clone());
         (true, false)
+    }
+
+    /// 上游启停即时生效：只拨运行时开关，不停监听、不断连接、不重置日志。
+    /// `toggles` 是相对 `old` 变化了的 `(序号, 是否启用)`，名称取自 `old`（启停不改名）。
+    fn apply_upstream_toggles(&self, old: &Config, toggles: &[(usize, bool)]) {
+        for &(idx, on) in toggles {
+            self.state.set_upstream_enabled(idx, on);
+            let name = old.upstreams.get(idx).map_or("?", |u| u.name.as_str());
+            if on {
+                self.state.log(
+                    LogLevel::Ok,
+                    format!("▶ 上游 [{name}] 已启用：新连接恢复经过它"),
+                );
+            } else {
+                self.state.log(
+                    LogLevel::Info,
+                    format!("⏸ 上游 [{name}] 已停用：新连接不再经过它，在途连接不受影响"),
+                );
+            }
+        }
+        if !self.state.any_enabled() {
+            self.state
+                .log(LogLevel::Warn, "全部上游已停用：未命中转发规则的连接将直连");
+        }
     }
 
     /// 停止引擎并等待线程退出；线程卡死时最多阻塞 8 秒后放弃等待。
@@ -381,8 +421,19 @@ async fn engine_main(
     ) {
         state.log(LogLevel::Warn, w);
     }
+    let disabled = cfg.upstreams.iter().filter(|u| !u.enabled).count();
     if cfg.upstreams.is_empty() {
         state.log(LogLevel::Warn, "未配置任何上游，请求将全部直连");
+    } else if disabled == cfg.upstreams.len() {
+        state.log(
+            LogLevel::Warn,
+            format!("全部 {disabled} 个上游已停用，未命中转发规则的请求将直连"),
+        );
+    } else if disabled > 0 {
+        state.log(
+            LogLevel::Info,
+            format!("已停用 {disabled} 个上游（首页开关可重新启用）"),
+        );
     }
     if rule_count > 0 {
         state.log(

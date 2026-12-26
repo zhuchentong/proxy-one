@@ -54,6 +54,7 @@ pub const ALLOWED_ACTION_NAMES: &[&str] = &[
     "set_tun",
     "clear_logs",
     "test_rule",
+    "set_upstream_enabled",
 ];
 
 /// 当前生效的扩展 ID。调试构建允许用 `PROXYONE_NMH_EXTENSION_ID` 覆盖（须为 32 位 a-p）。

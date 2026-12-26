@@ -182,10 +182,11 @@ Compact card layout, default window 440×700:
 
 - **Status card**: running state, listen address, active upstream, cumulative forwarded traffic and live rate.
 - **Upstream cards**: priority badge, inline name/address editing, type dropdown (auto/http/socks5), health state with latency coloring, highlight for the upstream in use; per-card traffic stats with live rate, reorder up/down, delete.
-- **Test all**: probes every upstream concurrently with a spinner; results are written to the log and latencies refreshed.
+- **Temporarily disable an upstream**: the switch on the right of each card is saved and applied instantly — the listener stays up, the engine is not restarted, in-flight connections are untouched; new connections stop going through that upstream and it is no longer probed. With every upstream disabled the gateway behaves as if none were configured: connections that match no forwarding rule go direct (the status card and the tray say so). A rule that names a disabled upstream treats it as missing and falls back to the priority chain.
+- **Test all**: probes every enabled upstream concurrently. Clicking gives an immediate notice and disables the button ("Testing…") while the cards show spinners; when done, the status card summarizes the outcome (N usable / M failed, naming the failures) and the same summary is written to the log. A failed probe no longer keeps the previous latency — the card shows "probe failed" instead. Upstreams skipped by the TUN loop guard are listed individually in the log.
 - **Add upstream**: the "＋ Add" button expands a form with an optional top-priority placement.
 - **Theme**: the "☀/🌙" button in the top bar toggles dark/light and persists immediately.
-- Every modification takes effect via "Save & apply", which writes the config database. A change that only touches routing rules is applied live to the running engine (only connections whose routing result changed are dropped); anything else restarts a running engine with the new configuration.
+- Every modification takes effect via "Save & apply", which writes the config database. A change that only touches routing rules is applied live to the running engine (only connections whose routing result changed are dropped); anything else restarts a running engine with the new configuration. The upstream on/off switches and the inline rule toggles are the exception: they are saved and applied on their own, without "Save & apply".
 
 ### Logs & statistics
 
@@ -197,7 +198,7 @@ Compact card layout, default window 440×700:
 
 - Three-state icon: green dot = running, gray dot = stopped, red dot = port bind failure; the tooltip shows current state and listen address.
 - **Left click**: show/hide the main window (hiding keeps the engine proxying in the background).
-- **Right-click menu**: show window / engine running (checked = started) / system proxy (checked = takeover) / TUN mode (Linux / Windows, checked = enabled; mutually exclusive with system proxy) / test all upstreams / upstream status (health, latency, traffic per upstream) / open config file / quit / stop proxy service (Linux, stops the background daemon only). Tray "Quit" exits only the GUI; background proxying continues.
+- **Right-click menu**: show window / engine running (checked = started) / system proxy (checked = takeover) / TUN mode (Linux / Windows, checked = enabled; mutually exclusive with system proxy) / test all upstreams / upstream status (health, latency, traffic per upstream, with separate marks for disabled and testing) / open config file / quit / stop proxy service (Linux, stops the background daemon only). Tray "Quit" exits only the GUI; background proxying continues.
 - Closing the window with ✕ hides to the tray; use the tray menu's "Quit" to exit fully.
 
 > The Linux tray uses KSNI (D-Bus StatusNotifierItem): left click shows/hides the main window, and the context menu is rendered by the tray host (waybar, KDE, etc.); tooltip presentation depends on the host. In minimal sessions without a tray host the app degrades to no tray with a log entry; proxying is unaffected.
@@ -221,8 +222,8 @@ ProxyOne ships a Chrome extension that opens a compact popup from the browser to
 
 - **Quick forwarding rule editing**: reads the active tab hostname when the toolbar icon is clicked via `activeTab` (falls back to manual input), shows the matched rule and effective path, and switches the current site to Direct / Proxy / CF optimization in one click. If the matched rule is for the same hostname it updates that rule; if a parent/wildcard/default rule matched it inserts a new rule for the current hostname at the top without touching broader rules.
 - **Full rule management**: add, edit, delete, reorder, enable/disable and test rules in both the popup and the options page. Actions include Direct / Proxy / CF optimization with upstream, CF strategy, candidate IPs and probe path fields, plus hit count, last used time, last CF IP and last test result. Rule changes use the daemon's live update path and stay in sync with the desktop app.
-- View the background service version, engine phase, listen address, system proxy / TUN switch state, and upstream health / latency.
-- Start / stop the engine, test all upstreams, toggle the system proxy and TUN mode, clear logs, and start the background service in one click.
+- View the background service version, engine phase, listen address, system proxy / TUN switch state, and upstream health / latency (disabled, testing and "probe failed" states are marked explicitly).
+- Start / stop the engine, test all upstreams (the button is disabled while a run is in progress and a usable/failed summary is shown when it ends), enable or disable individual upstreams, toggle the system proxy and TUN mode, clear logs, and start the background service in one click.
 - Change the daemon control endpoint in the "Settings" tab (an absolute Linux Unix socket path; leave empty for the default), which is handy for connecting to an isolated test instance; the current endpoint can be viewed and copied in the desktop GUI under "Settings → General".
 - Enable automatic split routing, adjust its auto-update interval, set custom HTTPS data sources, and inspect loaded data, last update time and errors in the "Settings" tab; site lookups show the matched source (manual rule / gfwlist / GeoSite / GeoIP, etc.).
 - Clear guidance plus retry / start actions when the background service is not running, the support host is missing, or versions are incompatible.
@@ -326,6 +327,7 @@ The settings-page switch, per user and without administrator rights:
 The "About & updates" card checks for, downloads, and applies updates manually; the "auto check" switch (on by default) silently checks at startup at most once every 24 hours.
 
 - **Source**: GitHub Releases (repository taken from the `repository` field in `Cargo.toml`); only the latest release is used — pre-releases are never offered.
+- **Rate-limit fallback**: the check goes through the GitHub API first. Unauthenticated calls are limited to 60 per hour per exit IP, which a shared proxy exit can exhaust (HTTP 403). In that case the latest version is read from the redirect target of the `releases/latest` page and the download URLs are derived from the version tag, so a rate limit no longer fails the check.
 - **Download channel**: while the engine is running, downloads are routed through the gateway itself, inheriting upstream failover; it falls back to a direct connection on failure.
 - **Integrity checks**: Content-Length, `sha256` checksum, and the executable header must all match before anything is written.
 - **Atomic replacement**: on Windows it uses "a running exe can be renamed" to perform the swap `current exe → .old`, `.new → current name`; on Linux it is a rename-over. On Linux the daemon restores the system proxy, stops the engine/TUN, replaces the binary and exits with a dedicated non-zero code so `proxyone.service` (`Restart=on-failure`) starts the new binary; manual mode keeps the `--updated` handoff. The desktop GUI detects the daemon version/instance change and offers a one-click GUI restart while preserving unsaved drafts.
@@ -359,6 +361,7 @@ type = "auto"            # auto | http | socks5
 priority = 1             # lower value = higher priority
 # username = "u"         # optional: upstream auth (SOCKS5 RFC 1929 / HTTP Basic)
 # password = "p"
+# enabled = true         # optional: false = temporarily disabled (kept in the config, excluded from routing and health checks; default is enabled)
 
 [[upstreams]]
 name = "clash"

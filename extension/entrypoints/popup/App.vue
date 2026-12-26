@@ -19,6 +19,7 @@ import {
   isEngineActive,
   sysproxyActionForState,
   tunActionForState,
+  upstreamEnabledAction,
   type PanelState,
 } from '@/utils/panel';
 import type {
@@ -415,6 +416,12 @@ function testAll(): void {
   void session.sendAction({ action: 'test_all' });
 }
 
+function toggleUpstream(index: number): void {
+  const current = view.value;
+  if (!current || !canAction.value || busy.value) return;
+  void session.sendAction(upstreamEnabledAction(current, index));
+}
+
 function clearLogs(): void {
   if (!canAction.value || busy.value || state.value.logs.length === 0) return;
   void session.sendAction({ action: 'clear_logs' });
@@ -485,6 +492,7 @@ onMounted(async () => {
                 @toggle-tun="toggleTun"
                 @toggle-engine="toggleEngine"
                 @test-all="testAll"
+                @toggle-upstream="toggleUpstream"
               />
             </section>
 

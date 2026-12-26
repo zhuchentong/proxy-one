@@ -288,6 +288,7 @@ impl RemoteBackend {
                 logs: d.logs.clone(),
                 pool: Default::default(),
                 rules: Vec::new(),
+                testing_all: false,
             }
         }
     }
@@ -630,7 +631,13 @@ impl RemoteBackend {
             IncidentalChange::Sysproxy(v) => Action::SetSysproxy { on: *v },
             IncidentalChange::Tun(v) => Action::SetTun { on: *v },
             IncidentalChange::CloseHintShown(v) => Action::SetCloseHintShown { shown: *v },
+            IncidentalChange::UpstreamEnabled { index, on } => Action::SetUpstreamEnabled {
+                index: *index,
+                on: *on,
+            },
         };
+        // 旧后台不认识 `SetUpstreamEnabled` 时会回「不支持的请求类型（后台服务版本过旧）」，
+        // 原样带给界面即可
         let outcome = self.action(action)?;
         {
             let mut d = self.shared.data.lock().unwrap();

@@ -71,37 +71,112 @@ pub async fn run(
     ctx.log(LogLevel::Info, "健康检查循环已退出");
 }
 
+/// 一次探测的结局：成功、失败（含原因），或根本没探测（含原因）。
+/// 耗时与原因的逐行日志在 `check_one` 里已经打过，这里只需要计数。
+enum Probe {
+    Ok,
+    Failed(String),
+    Skipped(String),
+}
+
+/// TUN 期间跳过本机上游探测的原因（手动测试的逐行日志与汇总里用）。
+const TUN_SKIP_REASON: &str = "TUN 模式下该本机上游尚未建立出站豁免，探测会形成环路";
+
+/// 手动「测试全部」：并发探测所有启用的上游，结束时给一行汇总。
+///
+/// 每个上游的成败已有逐行日志；汇总是给只看一眼界面的人一个结论。
 async fn handle_manual_all(ctx: Arc<EngineCtx>) {
-    let n = ctx.cfg.upstreams.len();
-    if n == 0 {
-        ctx.log(LogLevel::Warn, "没有可测试的上游");
+    let targets: Vec<usize> = (0..ctx.cfg.upstreams.len())
+        .filter(|&i| ctx.state.upstream_enabled(i))
+        .collect();
+    if targets.is_empty() {
+        ctx.log(
+            LogLevel::Warn,
+            if ctx.cfg.upstreams.is_empty() {
+                "没有可测试的上游"
+            } else {
+                "全部上游已停用，没有可测试的上游"
+            },
+        );
         return;
     }
     ctx.log(
         LogLevel::Info,
-        format!("🔍 开始手动测试全部上游（{n} 个）…"),
+        format!("🔍 开始手动测试全部上游（{} 个）…", targets.len()),
     );
-    for i in 0..n {
+    ctx.state.set_testing_all(true);
+    for &i in &targets {
         ctx.state.begin_testing(i);
     }
-    round(&ctx, true).await;
-    for i in 0..n {
+    let results = round(&ctx, true).await;
+    for &i in &targets {
         ctx.state.end_testing(i);
     }
+    ctx.state.set_testing_all(false);
+    log_manual_summary(&ctx, &results);
 }
 
-async fn round(ctx: &Arc<EngineCtx>, manual: bool) {
-    let n = ctx.cfg.upstreams.len();
-    if n == 0 {
-        return;
+/// 手动测试的汇总行：全成功是 Ok，有失败是 Warn；被跳过的（如 TUN 环路保护）单独计数。
+fn log_manual_summary(ctx: &EngineCtx, results: &[(usize, Probe)]) {
+    let mut ok = 0usize;
+    let mut skipped = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for &(i, ref probe) in results {
+        let name = &ctx.cfg.upstreams[i].name;
+        match probe {
+            Probe::Ok => ok += 1,
+            Probe::Failed(reason) => failed.push(format!("[{name}] {reason}")),
+            // 没探测的上游没有逐行日志，这里补一条说明原因，免得看起来像被忽略了
+            Probe::Skipped(reason) => {
+                skipped += 1;
+                ctx.log(
+                    LogLevel::Info,
+                    format!("🔍 手动测试 [{name}] 跳过：{reason}"),
+                );
+            }
+        }
     }
-    let mut handles = Vec::with_capacity(n);
-    for i in 0..n {
-        handles.push(tokio::spawn(check_one(ctx.clone(), i, manual)));
+    let mut msg = format!("🔍 手动测试完成：{ok} 个可用");
+    if !failed.is_empty() {
+        msg.push_str(&format!(
+            "，{} 个失败（{}）",
+            failed.len(),
+            failed.join("；")
+        ));
     }
-    for h in handles {
-        let _ = h.await;
+    if skipped > 0 {
+        msg.push_str(&format!("，{skipped} 个跳过"));
     }
+    ctx.log(
+        if failed.is_empty() {
+            LogLevel::Ok
+        } else {
+            LogLevel::Warn
+        },
+        msg,
+    );
+}
+
+/// 一轮探测：只探测启用的上游，并发执行；返回每个 `(序号, 结局)`。
+async fn round(ctx: &Arc<EngineCtx>, manual: bool) -> Vec<(usize, Probe)> {
+    let mut handles = Vec::with_capacity(ctx.cfg.upstreams.len());
+    for i in 0..ctx.cfg.upstreams.len() {
+        // 已停用的上游不探测：它的状态停留在停用那一刻
+        if !ctx.state.upstream_enabled(i) {
+            continue;
+        }
+        let ctx = ctx.clone();
+        handles.push((
+            i,
+            tokio::spawn(async move { check_one(ctx, i, manual).await }),
+        ));
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for (i, h) in handles {
+        // 任务 panic / 被取消：按「没探测到」记，汇总里体现为跳过
+        results.push((i, h.await.unwrap_or_else(|e| Probe::Skipped(e.to_string()))));
+    }
+    results
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +242,7 @@ fn failure_log_level(
     }
 }
 
-async fn check_one(ctx: Arc<EngineCtx>, idx: usize, manual: bool) {
+async fn check_one(ctx: Arc<EngineCtx>, idx: usize, manual: bool) -> Probe {
     let target = match parse_http_target(&ctx.cfg.health.test_url) {
         Ok(t) => t,
         Err(e) => {
@@ -183,14 +258,18 @@ async fn check_one(ctx: Arc<EngineCtx>, idx: usize, manual: bool) {
                     ),
                 );
             }
-            return;
+            return Probe::Skipped("test_url 无效".into());
         }
     };
     let (host, port, path) = target;
     let name = ctx.cfg.upstreams[idx].name.clone();
+    // 已停用的上游不探测（round 已过滤，这里兜底）
+    if !ctx.state.upstream_enabled(idx) {
+        return Probe::Skipped("已停用".into());
+    }
     // TUN 期间没有出站豁免的本机上游：探测它的流量同样会形成环路，跳过本轮
     if super::egress::upstream_blocked(&ctx.cfg.upstreams[idx].addr) {
-        return;
+        return Probe::Skipped(TUN_SKIP_REASON.into());
     }
     let timeout = Duration::from_secs(ctx.cfg.health.timeout_secs.max(1) * 2 + 2);
     let started = Instant::now();
@@ -260,6 +339,7 @@ async fn check_one(ctx: Arc<EngineCtx>, idx: usize, manual: bool) {
             let recovered = ctx.state.update(idx, |u| {
                 u.latency_ms = Some(ms);
                 u.last_check = Some(now);
+                u.last_check_failed = false;
                 transition(
                     true,
                     &mut u.ok_streak,
@@ -275,13 +355,17 @@ async fn check_one(ctx: Arc<EngineCtx>, idx: usize, manual: bool) {
                     format!("✅ 上游 [{name}] 恢复 UP（连续 {thr_ok} 次成功），延迟 {ms} ms"),
                 );
             }
+            Probe::Ok
         }
         Err(reason) => {
             // prev 是"本次失败前"的状态，必须在 transition() 之前捕获，
             // 顺序不可颠倒，否则 UP 下首败判定失效。
             let state_change = ctx.state.update(idx, |u| {
                 let prev = u.status;
+                // 失败的探测不留旧延迟：卡片显示「探测失败」，而不是上一次成功时量到的数字
+                u.latency_ms = None;
                 u.last_check = Some(now);
+                u.last_check_failed = true;
                 let t = transition(
                     false,
                     &mut u.ok_streak,
@@ -321,6 +405,7 @@ async fn check_one(ctx: Arc<EngineCtx>, idx: usize, manual: bool) {
                     _ => {}
                 }
             }
+            Probe::Failed(reason)
         }
     }
 }
@@ -328,6 +413,8 @@ async fn check_one(ctx: Arc<EngineCtx>, idx: usize, manual: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::engine::state::StateStore;
 
     const THR_OK: u32 = 2;
     const THR_FAIL: u32 = 2;
@@ -475,6 +562,7 @@ mod tests {
             priority: 1,
             username: Some("u".into()),
             password: Some("p".into()),
+            enabled: true,
         }];
         let state = Arc::new(StateStore::new(&cfg));
         let (health_tx, _health_rx) = mpsc::channel(1);
@@ -500,5 +588,114 @@ mod tests {
         }
         stop_tx.send(true).ok();
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    fn health_cfg(upstreams: Vec<crate::config::UpstreamConfig>) -> crate::config::Config {
+        let mut cfg = Config::default();
+        cfg.health.timeout_secs = 1;
+        cfg.health.fail_threshold = 2;
+        cfg.health.success_threshold = 1;
+        cfg.health.test_url = "http://health.bench/health".into();
+        cfg.upstreams = upstreams;
+        cfg
+    }
+
+    fn upstream(name: &str, addr: &str, enabled: bool) -> crate::config::UpstreamConfig {
+        crate::config::UpstreamConfig {
+            name: name.into(),
+            addr: addr.into(),
+            kind: crate::config::UpstreamKind::Http,
+            priority: 1,
+            username: None,
+            password: None,
+            enabled,
+        }
+    }
+
+    fn log_text(state: &StateStore) -> String {
+        state
+            .snapshot()
+            .logs
+            .iter()
+            .map(|l| l.msg.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 手动「测试全部」：停用的上游不探测；成功的留下延迟，失败的清掉旧延迟并标记，
+    /// 最后有一行汇总；整体进行中标记在结束时复位。
+    #[tokio::test]
+    async fn manual_test_skips_disabled_and_summarizes_results() {
+        let good = upstream::mock::http_proxy("dTpw").await; // Basic u:p
+        let mut good_up = upstream("good", &good, true);
+        good_up.username = Some("u".into());
+        good_up.password = Some("p".into());
+        let cfg = health_cfg(vec![
+            good_up,
+            upstream("bad", "127.0.0.1:9", true),
+            upstream("off", "127.0.0.1:9", false),
+        ]);
+        let state = Arc::new(StateStore::new(&cfg));
+        // 模拟 bad 之前成功过：失败后不应继续显示这个旧延迟
+        state.update(1, |u| u.latency_ms = Some(50));
+        let (health_tx, _health_rx) = mpsc::channel(1);
+        let ctx = EngineCtx::new(Arc::new(cfg), state.clone(), health_tx);
+
+        handle_manual_all(ctx).await;
+
+        let snap = state.snapshot();
+        assert!(!snap.testing_all, "结束后整体标记复位");
+        assert!(snap.upstreams.iter().all(|u| !u.testing));
+        assert!(
+            !snap.upstreams[0].last_check_failed,
+            "成功的上游不留失败标记"
+        );
+        assert!(snap.upstreams[0].latency_ms.is_some());
+        assert!(snap.upstreams[1].last_check_failed, "失败要留下标记");
+        assert_eq!(snap.upstreams[1].latency_ms, None, "失败后不留旧延迟");
+        assert_eq!(snap.upstreams[2].checks_total, 0, "停用的上游不探测");
+        assert!(!snap.upstreams[2].last_check_failed);
+        let logs = log_text(&state);
+        assert!(logs.contains("🔍 开始手动测试全部上游（2 个）…"), "{logs}");
+        assert!(logs.contains("🔍 手动测试 [good] 成功："), "{logs}");
+        assert!(logs.contains("🔍 手动测试 [bad] 失败："), "{logs}");
+        assert!(
+            logs.contains("🔍 手动测试完成：1 个可用，1 个失败（[bad] "),
+            "{logs}"
+        );
+        assert!(
+            !logs.contains("[off]"),
+            "停用的上游不该出现在测试日志里：{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_test_with_everything_disabled_does_nothing() {
+        let cfg = health_cfg(vec![upstream("off", "127.0.0.1:9", false)]);
+        let state = Arc::new(StateStore::new(&cfg));
+        let (health_tx, _health_rx) = mpsc::channel(1);
+        let ctx = EngineCtx::new(Arc::new(cfg), state.clone(), health_tx);
+
+        handle_manual_all(ctx).await;
+
+        let snap = state.snapshot();
+        assert!(!snap.testing_all);
+        assert_eq!(snap.upstreams[0].checks_total, 0);
+        let logs = log_text(&state);
+        assert!(logs.contains("全部上游已停用，没有可测试的上游"), "{logs}");
+    }
+
+    /// 周期性检查同样跳过停用的上游。
+    #[tokio::test]
+    async fn periodic_round_leaves_disabled_upstreams_alone() {
+        let cfg = health_cfg(vec![upstream("off", "127.0.0.1:9", false)]);
+        let state = Arc::new(StateStore::new(&cfg));
+        let (health_tx, _health_rx) = mpsc::channel(1);
+        let ctx = EngineCtx::new(Arc::new(cfg), state.clone(), health_tx);
+
+        let results = round(&ctx, false).await;
+
+        assert!(results.is_empty());
+        assert_eq!(state.snapshot().upstreams[0].checks_total, 0);
     }
 }

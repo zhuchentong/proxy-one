@@ -1127,6 +1127,7 @@ fn build_config(
             priority: (i + 1) as i32,
             username: None,
             password: None,
+            enabled: true,
         })
         .collect();
     cfg.health.test_url = args

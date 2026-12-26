@@ -87,6 +87,7 @@ mod win {
             priority: 1,
             username: None,
             password: None,
+            enabled: true,
         }];
         cfg.tun.enabled = true;
         let mut start_cfg = cfg.clone();

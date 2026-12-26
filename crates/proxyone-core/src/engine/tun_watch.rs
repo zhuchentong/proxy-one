@@ -135,12 +135,14 @@ pub async fn run(
             }
             continue;
         }
-        let all_down = !ctx.cfg.upstreams.is_empty()
-            && ctx
-                .state
-                .statuses()
+        // 已停用的上游不算：只要还有一个启用的上游没 DOWN，就不是「全部不可用」
+        let statuses = ctx.state.statuses();
+        let enabled = ctx.state.enabled_flags();
+        let all_down = enabled.iter().any(|&on| on)
+            && statuses
                 .iter()
-                .all(|s| matches!(s, HealthStatus::Down));
+                .zip(enabled.iter())
+                .all(|(s, on)| !on || matches!(s, HealthStatus::Down));
         if all_down {
             let _ = abort.send(
                 "同一目标在 1 秒内被重复请求 30 次以上，且全部上游不可用（疑似本机上游出站环路）"

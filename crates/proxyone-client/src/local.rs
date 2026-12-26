@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use proxyone_core::config;
 use proxyone_core::engine::{
-    EngineHandle, Phase, RoutePlan, Snapshot, TimelineCell, plan_route_with_split,
+    EngineHandle, Phase, RoutePlan, Snapshot, TimelineCell, has_upstream, plan_route_with_upstreams,
 };
 use proxyone_core::store::{Boot, STORE_UNAVAILABLE_HINT, Store};
 use proxyone_protocol::{NoticeWire, RuleLookupWire, SplitStatusWire, UpdateStatusWire};
@@ -177,10 +177,17 @@ impl LocalBackend {
     /// 本地回退模式的选路查询：按已保存配置和当前 matcher 快照判断。
     pub fn rule_lookup(&self, host: &str, port: Option<u16>) -> Result<RuleLookupWire, String> {
         let matcher = self.engine.split_matcher();
-        let plan = plan_route_with_split(
+        // 引擎运行中以运行时的启停状态为准（临时停用不写回配置）
+        let live_upstream = if self.engine.is_running() {
+            self.engine.snapshot().upstreams.iter().any(|u| !u.disabled)
+        } else {
+            has_upstream(&self.persisted_cfg)
+        };
+        let plan = plan_route_with_upstreams(
             &self.persisted_cfg.routes,
             &self.persisted_cfg,
             Some(&matcher),
+            live_upstream,
             host,
             port.unwrap_or(443),
         );
@@ -231,11 +238,26 @@ impl LocalBackend {
 
     pub fn persist_incidental(&mut self, change: &IncidentalChange) -> Result<u64, String> {
         let mut snapshot = self.persisted_cfg.clone();
+        // 启停开关按已保存配置的序号下发，落盘前先确认序号有效（apply_to 对越界是静默忽略的）
+        if let IncidentalChange::UpstreamEnabled { index, .. } = change
+            && snapshot.upstreams.get(*index).is_none()
+        {
+            return Err(format!(
+                "上游序号 {index} 不存在（当前共 {} 个）",
+                snapshot.upstreams.len()
+            ));
+        }
         change.apply_to(&mut snapshot);
-        self.write_config(&snapshot).map_err(|e| match e {
+        let old = self.persisted_cfg.clone();
+        let revision = self.write_config(&snapshot).map_err(|e| match e {
             SaveError::Message(m) => m,
             other => format!("{other:?}"),
-        })
+        })?;
+        // 只有上游启停需要动运行中的引擎（拨开关，不重启）；其余即改即存的字段与选路无关
+        if matches!(change, IncidentalChange::UpstreamEnabled { .. }) {
+            self.engine.apply_config(&old, &snapshot, true);
+        }
+        Ok(revision)
     }
 
     /// 本地模式只有一个写入者，当前配置就是已落盘的配置。

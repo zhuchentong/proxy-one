@@ -15,6 +15,7 @@ use super::cf::{PoolRuntime, PoolStatus};
 use super::filelog::{LogLine, LogSink};
 use super::limits::ConnectionLimiter;
 use super::log_agg::LogAggregator;
+use super::router::candidate_order;
 use super::upstream::ResolvedKind;
 use crate::split::SplitMatcher;
 
@@ -59,8 +60,13 @@ pub struct StateStore {
     log_sink: LogSink,
     /// 客户端预握手/认证超时次数
     handshake_timeouts: AtomicU64,
+    /// 手动「测试全部」整体进行中（比逐上游的 `testing` 计数多覆盖收尾阶段）
+    manual_testing: AtomicBool,
     /// 健康状态原子缓存：路由选路读取时不锁快照
     status_cache: Vec<AtomicU8>,
+    /// 每个上游的启停开关（首页「临时停用」）：同样供选路无锁读取；
+    /// 初值取自配置，之后由 [`EngineHandle::apply_config`] 热更新。
+    enabled: Vec<AtomicBool>,
 }
 
 fn status_code(s: HealthStatus) -> u8 {
@@ -103,6 +109,8 @@ impl StateStore {
                 checks_total: 0,
                 checks_failed: 0,
                 testing: false,
+                last_check_failed: false,
+                disabled: !u.enabled,
             })
             .collect();
         let stats = cfg
@@ -111,6 +119,11 @@ impl StateStore {
             .map(|_| UpstreamStats::default())
             .collect();
         let testing = cfg.upstreams.iter().map(|_| AtomicUsize::new(0)).collect();
+        let enabled = cfg
+            .upstreams
+            .iter()
+            .map(|u| AtomicBool::new(u.enabled))
+            .collect();
         let timeline = Mutex::new(
             cfg.upstreams
                 .iter()
@@ -136,6 +149,7 @@ impl StateStore {
                 logs: Vec::new(),
                 pool: PoolStatus::default(),
                 rules: Vec::new(),
+                testing_all: false,
             }),
             stats,
             testing,
@@ -145,12 +159,42 @@ impl StateStore {
             logs,
             log_sink,
             handshake_timeouts: AtomicU64::new(0),
+            manual_testing: AtomicBool::new(false),
             status_cache: cfg
                 .upstreams
                 .iter()
                 .map(|_| AtomicU8::new(status_code(HealthStatus::Unknown)))
                 .collect(),
+            enabled,
         }
+    }
+
+    /// 上游当前是否启用；序号越界按停用处理。
+    pub fn upstream_enabled(&self, idx: usize) -> bool {
+        self.enabled
+            .get(idx)
+            .is_some_and(|e| e.load(Ordering::Relaxed))
+    }
+
+    /// 各上游的启停标记（按配置顺序）。
+    pub fn enabled_flags(&self) -> Vec<bool> {
+        self.enabled
+            .iter()
+            .map(|e| e.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// 是否还有启用的上游。全部停用时路由按「零上游」处理：未命中规则的连接直连。
+    pub fn any_enabled(&self) -> bool {
+        self.enabled.iter().any(|e| e.load(Ordering::Relaxed))
+    }
+
+    /// 启停一个上游：之后的新连接立刻按新状态选路，在途连接不受影响。
+    pub fn set_upstream_enabled(&self, idx: usize, on: bool) {
+        if let Some(e) = self.enabled.get(idx) {
+            e.store(on, Ordering::Relaxed);
+        }
+        self.update(idx, |u| u.disabled = !on);
     }
 
     pub fn record_handshake_timeout(&self) {
@@ -342,6 +386,11 @@ impl StateStore {
         }
     }
 
+    /// 标记「测试全部」整体是否进行中。
+    pub fn set_testing_all(&self, on: bool) {
+        self.manual_testing.store(on, Ordering::Relaxed);
+    }
+
     pub fn log(&self, level: LogLevel, msg: impl Into<String>) {
         let msg = msg.into();
         let at = chrono::Local::now();
@@ -417,12 +466,14 @@ impl StateStore {
                 u.checks_total = s.checks_total.load(Ordering::Relaxed);
                 u.checks_failed = s.checks_failed.load(Ordering::Relaxed);
             }
+            u.disabled = !self.upstream_enabled(i);
             u.testing = self
                 .testing
                 .get(i)
                 .map(|t| t.load(Ordering::Relaxed) > 0)
                 .unwrap_or(false);
         }
+        snap.testing_all = self.manual_testing.load(Ordering::Relaxed);
         snap.pool = self.pool.lock().unwrap().clone();
         snap.rules = self.rule_runtime.lock().unwrap().clone();
         snap.logs = self.logs.lock().unwrap().iter().cloned().collect();
@@ -547,6 +598,17 @@ impl EngineCtx {
         }
         self.log(LogLevel::Info, msg);
         cut
+    }
+
+    /// 当前启用的候选上游顺序（见 [`candidate_order`]）：已停用的上游不在列表里，
+    /// 各转发路径（TCP / UDP / 规则测试）共用这一份。
+    pub fn candidates(&self) -> Vec<usize> {
+        let priorities: Vec<i32> = self.cfg.upstreams.iter().map(|u| u.priority).collect();
+        candidate_order(
+            &priorities,
+            &self.state.statuses(),
+            &self.state.enabled_flags(),
+        )
     }
 
     pub fn log(&self, level: LogLevel, msg: impl Into<String>) {

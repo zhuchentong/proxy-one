@@ -388,6 +388,32 @@ pub fn only_rules_differ(old: &Config, new: &Config) -> bool {
     rest == *old
 }
 
+/// 新旧配置是否只有上游的启停标记不同；是则返回变化了的 `(序号, 是否启用)`。
+///
+/// 为 `Some` 时运行中的引擎不必重启：拨动运行时开关即可（见
+/// [`crate::engine::EngineHandle::apply_config`]）。上游的其他字段（地址、优先级、
+/// 增删）或配置的任何其他部分变了都返回 `None`，照常走重启。
+pub fn upstream_enabled_toggles(old: &Config, new: &Config) -> Option<Vec<(usize, bool)>> {
+    let mut rest = new.clone();
+    rest.upstreams.clone_from(&old.upstreams);
+    if rest != *old || old.upstreams.len() != new.upstreams.len() {
+        return None;
+    }
+    let mut toggles = Vec::new();
+    for (i, (o, n)) in old.upstreams.iter().zip(&new.upstreams).enumerate() {
+        let (mut o, mut n) = (o.clone(), n.clone());
+        o.enabled = true;
+        n.enabled = true;
+        if o != n {
+            return None;
+        }
+        if old.upstreams[i].enabled != new.upstreams[i].enabled {
+            toggles.push((i, new.upstreams[i].enabled));
+        }
+    }
+    Some(toggles)
+}
+
 /// 即改即存的配置字段：由界面映射为 daemon action，或经 LocalBackend 直接落盘。
 /// daemon 与 GUI 客户端共用，故定义在 core 而非任一侧。
 #[derive(Debug, Clone)]
@@ -396,6 +422,11 @@ pub enum IncidentalChange {
     Sysproxy(bool),
     Tun(bool),
     CloseHintShown(bool),
+    /// 临时停用 / 重新启用第 `index` 个上游（首页开关）。序号按已保存的配置计。
+    UpstreamEnabled {
+        index: usize,
+        on: bool,
+    },
 }
 
 impl IncidentalChange {
@@ -405,6 +436,11 @@ impl IncidentalChange {
             IncidentalChange::Sysproxy(v) => cfg.general.sysproxy = *v,
             IncidentalChange::Tun(v) => cfg.tun.enabled = *v,
             IncidentalChange::CloseHintShown(v) => cfg.general.close_hint_shown = *v,
+            IncidentalChange::UpstreamEnabled { index, on } => {
+                if let Some(up) = cfg.upstreams.get_mut(*index) {
+                    up.enabled = *on;
+                }
+            }
         }
     }
 }
@@ -476,6 +512,79 @@ mod tests {
         let mut other = base.clone();
         other.general.theme = "light".into();
         assert!(!only_rules_differ(&base, &other));
+    }
+
+    #[test]
+    fn upstream_toggles_are_detected_only_when_nothing_else_changed() {
+        let base = Config::default();
+        assert_eq!(base.upstreams.len(), 2);
+
+        let mut toggled = base.clone();
+        toggled.upstreams[1].enabled = false;
+        assert_eq!(
+            upstream_enabled_toggles(&base, &toggled),
+            Some(vec![(1, false)])
+        );
+        assert_eq!(
+            upstream_enabled_toggles(&toggled, &base),
+            Some(vec![(1, true)]),
+            "反向比较也一样"
+        );
+
+        let mut both = toggled.clone();
+        both.upstreams[0].enabled = false;
+        assert_eq!(
+            upstream_enabled_toggles(&base, &both),
+            Some(vec![(0, false), (1, false)])
+        );
+
+        // 没有任何变化：空列表（调用方据此什么都不做）
+        assert_eq!(upstream_enabled_toggles(&base, &base), Some(vec![]));
+
+        // 上游的其他字段、增删、规则或别的设置变了：都要按「需要重启」处理
+        let mut addr = base.clone();
+        addr.upstreams[0].addr = "127.0.0.1:9".into();
+        addr.upstreams[0].enabled = false;
+        assert_eq!(upstream_enabled_toggles(&base, &addr), None);
+        let mut fewer = both.clone();
+        fewer.upstreams.pop();
+        assert_eq!(upstream_enabled_toggles(&base, &fewer), None);
+        let mut rules = toggled.clone();
+        rules.routes.clear();
+        assert_eq!(upstream_enabled_toggles(&base, &rules), None);
+        let mut theme = toggled.clone();
+        theme.general.theme = "light".into();
+        assert_eq!(upstream_enabled_toggles(&base, &theme), None);
+    }
+
+    #[test]
+    fn incidental_upstream_toggle_edits_only_that_flag() {
+        let mut cfg = Config::default();
+        assert!(cfg.upstreams.iter().all(|u| u.enabled));
+        IncidentalChange::UpstreamEnabled {
+            index: 1,
+            on: false,
+        }
+        .apply_to(&mut cfg);
+        assert!(cfg.upstreams[0].enabled);
+        assert!(!cfg.upstreams[1].enabled);
+        // 序号越界：什么都不改
+        let before = cfg.clone();
+        IncidentalChange::UpstreamEnabled { index: 9, on: true }.apply_to(&mut cfg);
+        assert_eq!(cfg, before);
+        // 默认值不写进 JSON，老版本读到的配置不变
+        let json = serde_json::to_value(Config::default()).unwrap();
+        assert!(json["upstreams"][0].get("enabled").is_none());
+        let off = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(off["upstreams"][1]["enabled"], false);
+        let parsed: Config = serde_json::from_value(off).unwrap();
+        assert_eq!(parsed, cfg);
+        let mut legacy = serde_json::to_value(Config::default()).unwrap();
+        for u in legacy["upstreams"].as_array_mut().unwrap() {
+            let _ = u.as_object_mut().unwrap().remove("enabled");
+        }
+        let parsed: Config = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.upstreams.iter().all(|u| u.enabled), "缺省按启用");
     }
     #[test]
     fn tun_sanitize_constrains_values() {

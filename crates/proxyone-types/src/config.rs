@@ -152,6 +152,9 @@ pub struct UpstreamConfig {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// 临时停用：保留配置但不参与选路、不做健康检查；首页开关即改即存，即时生效。
+    #[serde(default = "d_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -692,6 +695,7 @@ fn default_upstreams() -> Vec<UpstreamConfig> {
             priority: 1,
             username: None,
             password: None,
+            enabled: true,
         },
         UpstreamConfig {
             name: "clash".into(),
@@ -700,6 +704,7 @@ fn default_upstreams() -> Vec<UpstreamConfig> {
             priority: 2,
             username: None,
             password: None,
+            enabled: true,
         },
     ]
 }

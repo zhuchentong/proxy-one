@@ -387,6 +387,8 @@ pub struct App {
     pub(crate) confirm_action: Option<ConfirmAction>,
     /// 保存并应用后等待引擎启动结果（None 表示无进行中的应用）。
     pub(crate) apply_wait: Option<ApplyWait>,
+    /// 「测试全部」进行中：结果齐了（或超时）后给汇总提示。
+    pub(crate) test_all: Option<cards::TestAll>,
     /// 上游行编辑状态：一次只展开一行（None=全部处于展示态）
     pub(crate) row_edit: Option<cards::RowEdit>,
     /// 规则行编辑状态：一次只展开一行；排序/删除时关闭
@@ -521,6 +523,7 @@ impl App {
             pending_action: None,
             confirm_action: None,
             apply_wait: None,
+            test_all: None,
             row_edit: None,
             rule_edit: None,
             new_rule: rules::RuleEdit::blank(),
@@ -1026,6 +1029,15 @@ impl App {
         }
     }
 
+    /// 首页启停开关能否用于第 `i` 行：开关按「已保存配置」的序号下发，
+    /// 草稿里新增、删除或改过名的上游与已保存配置对不上，要先保存才能启停。
+    pub(crate) fn upstream_toggle_ready(&self, i: usize) -> bool {
+        matches!(
+            (self.cfg.upstreams.get(i), self.persisted_cfg.upstreams.get(i)),
+            (Some(draft), Some(saved)) if draft.name == saved.name
+        )
+    }
+
     /// 规则是否与已保存配置不同：按位置比较，新增/编辑/重排都算待保存。
     pub(crate) fn rule_pending(&self, i: usize) -> bool {
         self.cfg.routes.get(i) != self.persisted_cfg.routes.get(i)
@@ -1464,18 +1476,8 @@ impl eframe::App for App {
                     }
                 }
                 TrayMsg::TestAll => {
-                    if self.engine.is_running() {
-                        self.engine.test_all();
-                        self.notify((
-                            "已从托盘触发全部上游测试".into(),
-                            palette(self.dark).tone(theme::Tone::Success).fg,
-                        ));
-                    } else {
-                        self.notify((
-                            "引擎未运行，无法测试上游".into(),
-                            palette(self.dark).tone(theme::Tone::Warning).fg,
-                        ));
-                    }
+                    // 与首页按钮同一条路径：记基线、等结果、给汇总
+                    self.start_test_all();
                 }
                 TrayMsg::OpenConfig => {
                     if let Err(e) = proxyone_core::platform::desktop::reveal_path(&self.cfg_path) {
@@ -1599,8 +1601,11 @@ impl eframe::App for App {
                 self.notify((msg, palette(self.dark).tone(tone).fg));
             }
         }
+        // 「测试全部」：结果齐了给汇总提示，太久没结果给超时提示
+        self.poll_test_all(&busy_snap);
         crate::platform::window_control::set_gui_dirty(self.dirty);
         let spinning = self.apply_wait.is_some()
+            || self.test_all.is_some()
             || busy_snap.pool.busy
             || busy_snap.upstreams.iter().any(|u| u.testing)
             || self.update_ui == UpdateUi::Checking

@@ -42,6 +42,7 @@ fn main() {
             priority: 1,
             username: None,
             password: None,
+            enabled: true,
         }];
         c.health.timeout_secs = 3;
         c

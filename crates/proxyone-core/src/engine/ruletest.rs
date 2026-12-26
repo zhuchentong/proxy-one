@@ -83,10 +83,13 @@ async fn probe(ctx: &Arc<EngineCtx>, rule: &RouteRule) -> Result<String, String>
                         .map(|_| format!("经上游 [{name}] {target}（{}）", elapsed()))
                         .map_err(|e| format!("经上游 [{name}] 失败: {e}"))
                 }
-                None if ctx.cfg.upstreams.is_empty() => upstream::connect_timeout(&target, timeout)
-                    .await
-                    .map(|_| format!("无上游，直连 {target}（{}）", elapsed()))
-                    .map_err(|e| format!("直连 {target} 失败: {e}")),
+                // 全部上游停用（或没配上游）时与引擎一致：直连
+                None if !ctx.state.any_enabled() || ctx.cfg.upstreams.is_empty() => {
+                    upstream::connect_timeout(&target, timeout)
+                        .await
+                        .map(|_| format!("无可用上游，直连 {target}（{}）", elapsed()))
+                        .map_err(|e| format!("直连 {target} 失败: {e}"))
+                }
                 None => Err("无可用上游（全部标记 DOWN）".into()),
             }
         }
@@ -104,15 +107,16 @@ async fn probe(ctx: &Arc<EngineCtx>, rule: &RouteRule) -> Result<String, String>
     }
 }
 
-/// 测试用的上游选择：指定名优先；未指定取优先级链上第一个非 DOWN 上游。
+/// 测试用的上游选择：点名且启用的上游；点名了一个已停用的上游时，
+/// 与引擎一致回退到优先级链（取第一个可用上游）；没点名也取链上第一个。
 fn test_upstream_idx(ctx: &EngineCtx, name: &str) -> Option<usize> {
     if !name.is_empty() {
-        return ctx.cfg.upstreams.iter().position(|u| u.name == name);
+        let i = ctx.cfg.upstreams.iter().position(|u| u.name == name)?;
+        if ctx.state.upstream_enabled(i) {
+            return Some(i);
+        }
     }
-    let priorities: Vec<i32> = ctx.cfg.upstreams.iter().map(|u| u.priority).collect();
-    super::router::candidate_order(&priorities, &ctx.state.statuses())
-        .first()
-        .copied()
+    ctx.candidates().first().copied()
 }
 
 /// 探测用主机：剥掉前导 `*.` 得到具体域名；仍含通配则不可测。

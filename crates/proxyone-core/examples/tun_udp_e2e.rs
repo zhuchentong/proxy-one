@@ -109,6 +109,7 @@ mod win {
             priority: 1,
             username: None,
             password: None,
+            enabled: true,
         }];
         cfg.tun.enabled = true;
         // 引擎启动配置里清空转发规则（与 tun_e2e 先例一致）

@@ -36,12 +36,18 @@ pub(crate) fn is_stale_fake_ip(cfg: &crate::config::Config, host: &str) -> bool 
     })
 }
 
-/// 纯函数：给定按配置顺序排列的优先级与状态，产出本连接的候选尝试顺序。
+/// 纯函数：给定按配置顺序排列的优先级、状态与启停标记，产出本连接的候选尝试顺序。
 ///
-/// 规则：优先级数字小者优先（同优先级按配置顺序）；
+/// 已停用的上游不参与；其余规则：优先级数字小者优先（同优先级按配置顺序）；
 /// 状态为 DOWN 的候选仅在全部 DOWN 时才参与尝试（尽力拨号）。
-pub fn candidate_order(priorities: &[i32], statuses: &[HealthStatus]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..priorities.len()).collect();
+pub fn candidate_order(
+    priorities: &[i32],
+    statuses: &[HealthStatus],
+    enabled: &[bool],
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..priorities.len())
+        .filter(|&i| enabled.get(i).copied().unwrap_or(true))
+        .collect();
     order.sort_by_key(|&i| (priorities[i], i));
     let eligible: Vec<usize> = order
         .iter()
@@ -267,7 +273,12 @@ fn resolve_upstream(ctx: &Arc<EngineCtx>, name: &str) -> Option<usize> {
     if name.is_empty() {
         return None;
     }
-    ctx.cfg.upstreams.iter().position(|u| u.name == name)
+    // 已停用的上游视同不存在：规则回退到优先级链
+    ctx.cfg
+        .upstreams
+        .iter()
+        .enumerate()
+        .position(|(i, u)| u.name == name && ctx.state.upstream_enabled(i))
 }
 
 /// 尝试一个上游；失败时完成标记 DOWN / 触发健康检查并返回错误描述。
@@ -279,6 +290,10 @@ async fn try_upstream(
     i: usize,
 ) -> Result<PrefixedStream, String> {
     let name = ctx.cfg.upstreams[i].name.clone();
+    // 双保险：候选列表已不含停用的上游，这里兜住按名字直接指定的情况
+    if !ctx.state.upstream_enabled(i) {
+        return Err(format!("[{name}] 已停用"));
+    }
     // TUN 期间没有出站豁免的本机上游：转发过去必然形成环路，直接拒绝（不判为 DOWN）
     if super::egress::upstream_blocked(&ctx.cfg.upstreams[i].addr) {
         return Err(format!(
@@ -331,7 +346,7 @@ async fn try_upstream(
     }
 }
 
-/// 按优先级链拨号；零上游时退化为直连。
+/// 按优先级链拨号；零上游（或全部停用）时退化为直连。
 async fn connect_chain(
     ctx: &Arc<EngineCtx>,
     proto: &str,
@@ -339,13 +354,11 @@ async fn connect_chain(
     port: u16,
     skip: Option<usize>,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
-    if ctx.cfg.upstreams.is_empty() {
+    if !ctx.state.any_enabled() {
         return dial_direct(ctx, proto, host, port).await;
     }
-    let priorities: Vec<i32> = ctx.cfg.upstreams.iter().map(|u| u.priority).collect();
-    let statuses = ctx.state.statuses();
     let mut errs: Vec<String> = Vec::new();
-    for i in candidate_order(&priorities, &statuses) {
+    for i in ctx.candidates() {
         if Some(i) == skip {
             continue;
         }
@@ -429,7 +442,8 @@ fn select_route<'a>(
             },
         };
     }
-    let direct_without_rule = ctx.cfg.upstreams.is_empty();
+    // 全部上游被临时停用时与零上游同样处理：不查自动分流，直接直连
+    let direct_without_rule = !ctx.state.any_enabled();
     let split_decision =
         if !direct_without_rule && ctx.cfg.split_routing.enabled && !normalized_host.is_empty() {
             split.and_then(|s| s.decide(normalized_host.as_ref()))
@@ -660,10 +674,31 @@ pub fn plan_route_with(
 }
 
 /// 带自动分流快照的选路结论；`split = None` 时仅评估手动规则与旧回退路径。
+///
+/// 只看配置本身：配置里有上游就算有上游。运行中的引擎可能已把上游全部停用，
+/// 需要按运行时状态回答时用 [`plan_route_with_upstreams`]。
 pub fn plan_route_with_split(
     rules: &[RouteRule],
     cfg: &crate::config::Config,
     split: Option<&SplitMatcher>,
+    host: &str,
+    port: u16,
+) -> RoutePlan {
+    plan_route_with_upstreams(rules, cfg, split, has_upstream(cfg), host, port)
+}
+
+/// 配置里是否有启用的上游（全部 `enabled = false` 等同零上游）。
+pub fn has_upstream(cfg: &crate::config::Config) -> bool {
+    cfg.upstreams.iter().any(|u| u.enabled)
+}
+
+/// 同 [`plan_route_with_split`]，但「是否有上游」由调用方给出：运行中的引擎以
+/// [`StateStore::any_enabled`] 为准（临时停用不写回不可变的配置），没在运行时看配置。
+pub fn plan_route_with_upstreams(
+    rules: &[RouteRule],
+    cfg: &crate::config::Config,
+    split: Option<&SplitMatcher>,
+    has_upstream: bool,
     host: &str,
     port: u16,
 ) -> RoutePlan {
@@ -673,7 +708,7 @@ pub fn plan_route_with_split(
             action: rule.action,
         };
     }
-    if cfg.upstreams.is_empty() {
+    if !has_upstream {
         return RoutePlan::DirectWithoutRule;
     }
     if cfg.split_routing.enabled
@@ -770,21 +805,86 @@ mod tests {
     fn orders_by_priority_then_config_index() {
         let pri = [2, 1, 1];
         let st = statuses(&[UP, UP, UP]);
-        assert_eq!(candidate_order(&pri, &st), vec![1, 2, 0]);
+        assert_eq!(candidate_order(&pri, &st, &[true; 3]), vec![1, 2, 0]);
     }
 
     #[test]
     fn skips_down_but_keeps_priority_order() {
         let pri = [1, 2, 3];
         let st = statuses(&[DOWN, UP, UP]);
-        assert_eq!(candidate_order(&pri, &st), vec![1, 2]);
+        assert_eq!(candidate_order(&pri, &st, &[true; 3]), vec![1, 2]);
     }
 
     #[test]
     fn all_down_falls_back_to_all() {
         let pri = [1, 2];
         let st = statuses(&[DOWN, DOWN]);
-        assert_eq!(candidate_order(&pri, &st), vec![0, 1]);
+        assert_eq!(candidate_order(&pri, &st, &[true; 3]), vec![0, 1]);
+    }
+
+    #[test]
+    fn disabled_upstreams_never_enter_the_candidate_order() {
+        let pri = [1, 2, 3];
+        let st = statuses(&[DOWN, UP, UP]);
+        assert_eq!(candidate_order(&pri, &st, &[false, true, true]), vec![1, 2]);
+        // 全部停用：没有候选，调用方按零上游处理（直连）
+        assert!(candidate_order(&pri, &st, &[false; 3]).is_empty());
+        // 启用的全部 DOWN 时仍尽力拨号，停用的不参与
+        assert_eq!(
+            candidate_order(&pri, &[DOWN, DOWN, DOWN], &[true, false, true]),
+            vec![0, 2]
+        );
+    }
+
+    #[test]
+    fn all_upstreams_disabled_routes_like_zero_upstreams() {
+        let cfg = Config::default();
+        let mut off = cfg.clone();
+        for u in &mut off.upstreams {
+            u.enabled = false;
+        }
+        assert!(has_upstream(&cfg));
+        assert!(!has_upstream(&off));
+        assert_eq!(plan_route(&cfg, "www.example.com", 443), RoutePlan::Chain);
+        assert_eq!(
+            plan_route(&off, "www.example.com", 443),
+            RoutePlan::DirectWithoutRule
+        );
+        // 运行时停用：配置里仍有上游，由调用方把「已无可用上游」传进来
+        assert_eq!(
+            plan_route_with_upstreams(&cfg.routes, &cfg, None, false, "www.example.com", 443),
+            RoutePlan::DirectWithoutRule
+        );
+        // 命中规则时与启停无关
+        let mut with_rule = off.clone();
+        with_rule.routes = vec![rule("a.example.com", RouteAction::Proxy)];
+        assert_eq!(
+            plan_route(&with_rule, "a.example.com", 443),
+            RoutePlan::Rule {
+                index: 0,
+                action: RouteAction::Proxy
+            }
+        );
+    }
+
+    /// 停用的上游不出现在运行时候选里；重新启用后立即回到候选。
+    #[test]
+    fn engine_candidates_follow_the_enable_switches() {
+        let cfg = Config::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let ctx = EngineCtx::new(Arc::new(cfg.clone()), Arc::new(StateStore::new(&cfg)), tx);
+        let n = cfg.upstreams.len();
+        assert_eq!(ctx.candidates().len(), n);
+        for i in 0..n {
+            ctx.state.set_upstream_enabled(i, false);
+        }
+        assert!(ctx.candidates().is_empty());
+        assert!(!ctx.state.any_enabled());
+        let snap = ctx.state.snapshot();
+        assert!(snap.upstreams.iter().all(|u| u.disabled));
+        ctx.state.set_upstream_enabled(0, true);
+        assert_eq!(ctx.candidates(), vec![0]);
+        assert!(!ctx.state.snapshot().upstreams[0].disabled);
     }
 
     #[test]
@@ -818,7 +918,7 @@ mod tests {
     fn unknown_is_eligible() {
         let pri = [1, 2];
         let st = statuses(&[UNKNOWN, UNKNOWN]);
-        assert_eq!(candidate_order(&pri, &st), vec![0, 1]);
+        assert_eq!(candidate_order(&pri, &st, &[true; 3]), vec![0, 1]);
     }
 
     #[test]
@@ -902,6 +1002,42 @@ mod tests {
             .unwrap();
         assert_eq!(route, Route::Direct);
         let (_sock, _peer) = listener.accept().await.unwrap();
+    }
+
+    /// 配置里有上游、但全部被临时停用：与零上游一样直连；规则指定的上游停用时同样回退。
+    #[tokio::test]
+    async fn all_upstreams_disabled_fall_back_to_direct() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = ctx_with(&[], true);
+        let n = ctx.cfg.upstreams.len();
+        assert!(n > 0);
+        for i in 0..n {
+            ctx.state.set_upstream_enabled(i, false);
+        }
+
+        let (route, _up) = connect_target(&ctx, "CONNECT", &addr.ip().to_string(), addr.port())
+            .await
+            .unwrap();
+        assert_eq!(route, Route::Direct);
+        let (_sock, _peer) = listener.accept().await.unwrap();
+
+        // 规则点名一个已停用的上游：视同不存在，回退优先级链，而链已空 → 直连
+        let mut pinned_rule = rule("127.0.0.1", RouteAction::Proxy);
+        pinned_rule.upstream = ctx.cfg.upstreams[0].name.clone();
+        let ctx2 = ctx_routed(vec![pinned_rule], true);
+        for i in 0..n {
+            ctx2.state.set_upstream_enabled(i, false);
+        }
+        let (route, _up) = connect_target(&ctx2, "CONNECT", &addr.ip().to_string(), addr.port())
+            .await
+            .unwrap();
+        assert_eq!(route, Route::Direct);
+        let (_sock, _peer) = listener.accept().await.unwrap();
+
+        // 重新启用其中之一：候选里立刻有它
+        ctx.state.set_upstream_enabled(0, true);
+        assert_eq!(ctx.candidates(), vec![0]);
     }
 
     #[tokio::test]

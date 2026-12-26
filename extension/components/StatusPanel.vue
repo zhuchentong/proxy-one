@@ -4,6 +4,7 @@ import { computed } from 'vue';
 import { COPY } from '@/utils/copy';
 import {
   isEngineActive,
+  isTestingAll,
   isTunEnabled,
   upstreamLatencyText,
   upstreamStatusText,
@@ -28,6 +29,7 @@ const emit = defineEmits<{
   'toggle-tun': [];
   'toggle-engine': [];
   'test-all': [];
+  'toggle-upstream': [index: number];
 }>();
 
 const runtime = computed(() => props.view?.runtime_view);
@@ -53,6 +55,10 @@ const tunEnabled = computed(() => isTunEnabled(props.view?.config));
 const tunCap = computed(() => runtime.value?.tun_cap ?? false);
 const upstreams = computed(() => snapshot.value?.upstreams ?? []);
 const ready = computed(() => Boolean(props.view && snapshot.value && runtime.value));
+// 测试进行中（这里点的，或桌面端/托盘触发的）：按钮禁用并改文案，避免重复触发
+const testingAll = computed(() => isTestingAll(props.view));
+const enabledCount = computed(() => upstreams.value.filter((u) => !u.disabled).length);
+const allOff = computed(() => upstreams.value.length > 0 && enabledCount.value === 0);
 </script>
 
 <template>
@@ -117,8 +123,13 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
               : COPY.panel.startEngine
         }}
       </button>
-      <button class="btn btn-primary" type="button" :disabled="busy" @click="emit('test-all')">
-        {{ COPY.panel.testAll }}
+      <button
+        class="btn btn-primary"
+        type="button"
+        :disabled="busy || testingAll"
+        @click="emit('test-all')"
+      >
+        {{ testingAll ? COPY.panel.testAllRunning : COPY.panel.testAll }}
       </button>
     </div>
 
@@ -132,18 +143,38 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
           v-for="(upstream, index) in upstreams"
           :key="`${upstream.name}-${index}`"
           class="upstream"
+          :class="{ off: upstream.disabled }"
         >
           <span class="upstream-name">
-            <i class="dot" :class="`dot-${upstream.status.toLowerCase()}`"></i>
+            <i
+              class="dot"
+              :class="`dot-${upstream.disabled ? 'off' : upstream.status.toLowerCase()}`"
+            ></i>
             {{ upstream.name }}
           </span>
-          <span class="upstream-status" :class="`status-${upstream.status.toLowerCase()}`">
+          <span
+            class="upstream-status"
+            :class="`status-${upstream.disabled ? 'off' : upstream.status.toLowerCase()}`"
+          >
             {{ upstreamStatusText(upstream) }}
           </span>
           <span class="upstream-latency">{{ upstreamLatencyText(upstream) }}</span>
+          <button
+            v-if="canAction"
+            class="upstream-switch"
+            type="button"
+            :class="{ on: !upstream.disabled }"
+            :aria-pressed="!upstream.disabled"
+            :disabled="busy"
+            :title="upstream.disabled ? COPY.panel.enableUpstream : COPY.panel.disableUpstream"
+            @click="emit('toggle-upstream', index)"
+          >
+            <span class="switch" :class="{ on: !upstream.disabled }"></span>
+          </button>
         </li>
       </ul>
       <p v-else class="empty">{{ COPY.panel.emptyUpstreams }}</p>
+      <p v-if="allOff" class="alloff">{{ COPY.panel.allOff }}</p>
     </section>
   </div>
 
@@ -457,7 +488,7 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
 
 .upstream {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 52px;
+  grid-template-columns: minmax(0, 1fr) auto 52px 22px;
   align-items: center;
   gap: 8px;
   padding: 8px 10px;
@@ -467,6 +498,49 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
 
 .upstream:last-child {
   border-bottom: 0;
+}
+
+.upstream.off .upstream-name {
+  color: var(--muted);
+}
+
+.upstream-switch {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.upstream-switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.upstream-switch .switch {
+  width: 22px;
+  height: 13px;
+}
+
+.upstream-switch .switch::after {
+  width: 9px;
+  height: 9px;
+}
+
+.upstream-switch .switch.on::after {
+  left: 11px;
+}
+
+.alloff {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--warning-soft, var(--neutral-soft));
+  color: var(--warning);
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
 .upstream-name {
@@ -496,6 +570,10 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
   background: var(--danger);
 }
 
+.dot-off {
+  background: var(--border-strong);
+}
+
 .upstream-status {
   color: var(--muted);
   font-size: 11px;
@@ -508,6 +586,10 @@ const ready = computed(() => Boolean(props.view && snapshot.value && runtime.val
 
 .status-down {
   color: var(--danger);
+}
+
+.status-off {
+  color: var(--muted);
 }
 
 .upstream-latency {

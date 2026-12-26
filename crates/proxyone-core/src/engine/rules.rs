@@ -543,6 +543,7 @@ mod tests {
                 priority: 1,
                 username: None,
                 password: None,
+                enabled: true,
             });
         }
         cfg
@@ -835,5 +836,68 @@ mod tests {
         let (engine, outcome) = stopped;
         assert_eq!(outcome, (false, false));
         assert!(!engine.is_running());
+    }
+
+    /// 只有上游的启停标记变了：拨运行时开关，不重启——监听不变、在途连接不断。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn apply_config_toggles_upstream_switches_without_restart() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        tokio::spawn(serve_echo(echo));
+
+        // 带一个上游（探测会失败，但本测试只走直连规则，不经上游）
+        let mut cfg = engine_config(Some("127.0.0.1:9".into()));
+        cfg.routes = vec![rule_to(port, RouteAction::Direct)];
+        let mut engine = EngineHandle::new(&cfg);
+        engine.start(cfg.clone());
+        let listen = wait_listening(&engine).await;
+        let mut conn = connect_via(listen, port).await;
+        round_trip(&mut conn, "1").await;
+
+        let mut off = cfg.clone();
+        assert!(!off.upstreams.is_empty());
+        for u in &mut off.upstreams {
+            u.enabled = false;
+        }
+        let old = cfg.clone();
+        let disabled_cfg = off.clone();
+        let (e, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = engine.apply_config(&old, &off, true);
+            (engine, outcome)
+        })
+        .await
+        .unwrap();
+        let mut engine = e;
+        assert_eq!(outcome, (false, true));
+        assert_eq!(engine.snapshot().listen, listen.to_string(), "监听没有重启");
+        round_trip(&mut conn, "2").await;
+        let snap = engine.snapshot();
+        assert!(
+            snap.upstreams.iter().all(|u| u.disabled),
+            "快照立刻反映停用状态"
+        );
+        assert!(
+            snap.logs
+                .iter()
+                .any(|entry| entry.msg.contains("全部上游已停用")),
+            "{:?}",
+            snap.logs.iter().map(|l| &l.msg).collect::<Vec<_>>()
+        );
+
+        // 重新启用：同样不重启
+        let (e, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = engine.apply_config(&disabled_cfg, &cfg, true);
+            (engine, outcome)
+        })
+        .await
+        .unwrap();
+        let mut engine = e;
+        assert_eq!(outcome, (false, true));
+        assert_eq!(engine.snapshot().listen, listen.to_string());
+        assert!(!engine.snapshot().upstreams.iter().any(|u| u.disabled));
+        round_trip(&mut conn, "3").await;
+
+        drop(conn);
+        engine.stop();
     }
 }

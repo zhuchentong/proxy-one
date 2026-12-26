@@ -869,6 +869,7 @@ mod tests {
                 priority: 1,
                 username: Some("user".into()),
                 password: Some("secret".into()),
+                enabled: true,
             },
             UpstreamConfig {
                 name: "b".into(),
@@ -877,6 +878,7 @@ mod tests {
                 priority: 2,
                 username: None,
                 password: None,
+                enabled: true,
             },
         ];
         config.split_routing.enabled = true;

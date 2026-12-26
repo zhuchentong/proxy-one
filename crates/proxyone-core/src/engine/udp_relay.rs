@@ -589,7 +589,14 @@ async fn establish(
     let host = dst.host();
     let port = dst.port();
     let (rules, _) = ctx.rules.snapshot();
-    let plan = router::plan_route_with_split(&rules, &ctx.cfg, Some(&ctx.split), &host, port);
+    let plan = router::plan_route_with_upstreams(
+        &rules,
+        &ctx.cfg,
+        Some(&ctx.split),
+        ctx.state.any_enabled(),
+        &host,
+        port,
+    );
     if let Some(tag) = direct_tag(&plan) {
         let sa = resolve_v4(dst).await?;
         let std_sock = egress::udp_socket_bound(sa).map_err(|e| format!("旁路 UDP socket: {e}"))?;
@@ -604,10 +611,8 @@ async fn establish(
         return Ok((Outbound::Direct { sock }, guard, on_write, on_read));
     }
 
-    let priorities: Vec<i32> = ctx.cfg.upstreams.iter().map(|u| u.priority).collect();
-    let statuses = ctx.state.statuses();
     let mut last = String::from("无候选上游");
-    for i in router::candidate_order(&priorities, &statuses) {
+    for i in ctx.candidates() {
         let name = ctx.cfg.upstreams[i].name.clone();
         let addr = ctx.cfg.upstreams[i].addr.clone();
         if egress::upstream_blocked(&addr) {
@@ -996,6 +1001,7 @@ mod tests {
                 priority: 1,
                 username: None,
                 password: None,
+                enabled: true,
             }],
         )
         .await;

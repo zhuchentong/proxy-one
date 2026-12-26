@@ -164,7 +164,8 @@ fn status_line(snap: &Snapshot) -> String {
             let downs = snap
                 .upstreams
                 .iter()
-                .filter(|u| u.status == HealthStatus::Down)
+                // 已停用的上游不算故障：它没在服务，也不该让托盘变黄
+                .filter(|u| !u.disabled && u.status == HealthStatus::Down)
                 .count();
             let extra = if downs > 0 {
                 format!(" · {downs} 个上游故障")
@@ -190,16 +191,24 @@ fn active_line(snap: &Snapshot) -> String {
 
 /// 上游子菜单中单条上游的信息行。
 fn upstream_menu_text(u: &UpstreamState) -> String {
-    let (dot, state) = match u.status {
-        HealthStatus::Up => (
-            "●",
-            match u.latency_ms {
-                Some(ms) => format!("健康 {ms}ms"),
-                None => "健康".to_string(),
-            },
-        ),
-        HealthStatus::Down => ("×", "故障".to_string()),
-        HealthStatus::Unknown => ("○", "未知".to_string()),
+    let (dot, state) = if u.disabled {
+        ("⏸", "已停用".to_string())
+    } else if u.testing {
+        ("◌", "测试中…".to_string())
+    } else if u.last_check_failed {
+        ("!", "探测失败".to_string())
+    } else {
+        match u.status {
+            HealthStatus::Up => (
+                "●",
+                match u.latency_ms {
+                    Some(ms) => format!("健康 {ms}ms"),
+                    None => "健康".to_string(),
+                },
+            ),
+            HealthStatus::Down => ("×", "故障".to_string()),
+            HealthStatus::Unknown => ("○", "未知".to_string()),
+        }
     };
     let mut s = format!("{dot} {} · {}", u.name, state);
     if u.conns > 0 {
@@ -217,8 +226,16 @@ fn menu_signature(snap: &Snapshot) -> String {
     let mut key = format!("{:?}|{}|{:?}", snap.phase, snap.listen, snap.active);
     for u in &snap.upstreams {
         key.push_str(&format!(
-            "|{}|{:?}|{:?}|{}|{}|{}",
-            u.name, u.status, u.latency_ms, u.conns, u.bytes_up, u.bytes_down
+            "|{}|{:?}|{:?}|{}|{}|{}|{}{}{}",
+            u.name,
+            u.status,
+            u.latency_ms,
+            u.conns,
+            u.bytes_up,
+            u.bytes_down,
+            u.disabled as u8,
+            u.testing as u8,
+            u.last_check_failed as u8
         ));
     }
     key
@@ -445,7 +462,7 @@ impl TrayHandle {
         let has_down = snap
             .upstreams
             .iter()
-            .any(|u| u.status == HealthStatus::Down);
+            .any(|u| !u.disabled && u.status == HealthStatus::Down);
         let kind = pick_icon_kind(snap.phase, has_down);
         let icon = match kind {
             IconKind::Running => &self.icon_running,
@@ -526,7 +543,32 @@ mod tests {
             checks_total: 0,
             checks_failed: 0,
             testing: false,
+            last_check_failed: false,
+            disabled: false,
         }
+    }
+
+    #[test]
+    fn upstream_line_shows_disabled_testing_and_failed_probe() {
+        let mut u = upstream("a", HealthStatus::Up, Some(30));
+        assert!(upstream_menu_text(&u).contains("健康 30ms"));
+
+        u.testing = true;
+        assert!(upstream_menu_text(&u).contains("测试中…"));
+
+        u.testing = false;
+        u.last_check_failed = true;
+        u.latency_ms = None;
+        assert!(upstream_menu_text(&u).contains("探测失败"));
+
+        u.disabled = true;
+        assert!(upstream_menu_text(&u).contains("已停用"));
+
+        // 停用的上游不算故障
+        let mut down = upstream("b", HealthStatus::Down, None);
+        down.disabled = true;
+        let snap = snapshot(Phase::Running, vec![down], None);
+        assert!(!status_line(&snap).contains("故障"));
     }
 
     fn snapshot(phase: Phase, upstreams: Vec<UpstreamState>, active: Option<&str>) -> Snapshot {
@@ -539,6 +581,7 @@ mod tests {
             logs: Vec::new(),
             pool: Default::default(),
             rules: Vec::new(),
+            testing_all: false,
         }
     }
 

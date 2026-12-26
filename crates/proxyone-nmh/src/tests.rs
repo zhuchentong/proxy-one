@@ -113,6 +113,7 @@ fn action_whitelist_allows_only_v1_actions() {
         json!({"action":"set_tun","on":false}),
         json!({"action":"clear_logs"}),
         json!({"action":"test_rule","idx":2}),
+        json!({"action":"set_upstream_enabled","index":0,"on":false}),
     ] {
         assert!(
             matches!(classify_action(Some(&payload)), ActionDecision::Allowed(_)),
@@ -140,6 +141,11 @@ fn action_whitelist_allows_only_v1_actions() {
     ));
     assert!(matches!(
         classify_action(Some(&json!({"action":"set_sysproxy"}))),
+        ActionDecision::Invalid(_)
+    ));
+    // 名字在白名单里但参数不全：是无效而不是禁止
+    assert!(matches!(
+        classify_action(Some(&json!({"action":"set_upstream_enabled","index":0}))),
         ActionDecision::Invalid(_)
     ));
 }

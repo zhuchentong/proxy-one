@@ -408,29 +408,58 @@ impl App {
                         .strong()
                         .size(SZ_SECTION),
                 );
+                if st.is_some_and(|u| u.disabled) {
+                    badge(ui, "已停用", Tone::Neutral, self.dark);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match st.and_then(|u| u.latency_ms) {
-                        Some(ms) => {
-                            let c = latency_color(ms, self.dark);
-                            ui.label(
-                                egui::RichText::new(format!("{ms} ms"))
-                                    .size(SZ_SMALL)
-                                    .color(c),
-                            );
-                        }
-                        None => {
-                            ui.label(
-                                egui::RichText::new("— ms")
-                                    .size(SZ_SMALL)
-                                    .color(p.text_muted),
-                            );
+                    let testing = st.is_some_and(|u| u.testing);
+                    if testing {
+                        ui.add(egui::Spinner::new().color(p.text));
+                        ui.label(
+                            egui::RichText::new("测试中")
+                                .size(SZ_SMALL)
+                                .color(p.text_muted),
+                        );
+                    } else if st.is_some_and(|u| u.last_check_failed) {
+                        // 与首页一致：最近一次探测失败就直说，不显示上一次的延迟
+                        ui.label(
+                            egui::RichText::new("探测失败")
+                                .size(SZ_SMALL)
+                                .color(p.danger),
+                        );
+                    } else {
+                        match st.and_then(|u| u.latency_ms) {
+                            Some(ms) => {
+                                let c = latency_color(ms, self.dark);
+                                ui.label(
+                                    egui::RichText::new(format!("{ms} ms"))
+                                        .size(SZ_SMALL)
+                                        .color(c),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new("— ms")
+                                        .size(SZ_SMALL)
+                                        .color(p.text_muted),
+                                );
+                            }
                         }
                     }
                     let status = st.map(|u| u.status).unwrap_or(HealthStatus::Unknown);
+                    let off = st.is_some_and(|u| u.disabled);
                     status_indicator(
                         ui,
-                        status_tone(status),
-                        st.map(|u| u.status.label()).unwrap_or("未知"),
+                        if off {
+                            Tone::Neutral
+                        } else {
+                            status_tone(status)
+                        },
+                        if off {
+                            "已停用"
+                        } else {
+                            st.map(|u| u.status.label()).unwrap_or("未知")
+                        },
                         self.dark,
                         SZ_SMALL,
                     );

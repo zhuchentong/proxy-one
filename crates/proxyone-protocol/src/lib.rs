@@ -24,6 +24,11 @@
 //!   `RuleDelete`、`RuleMove`、`RuleSetEnabled`；
 //! - 新增 `ImportConfig`（供 `--import-config` 在后台运行时使用）；
 //! - `ReloadConfig` 的含义改为「取后台当前配置」（不再读磁盘）。
+//!
+//! 版本 2 内的兼容新增（旧客户端不会发、旧后台可按 capabilities 识别，不改版本号）：
+//! - `Action::SetUpstreamEnabled`（上游临时停用，握手 capabilities 含 `upstream_toggle`）；
+//! - `UpstreamConfig.enabled`（缺省为启用）、`UpstreamState.disabled` /
+//!   `last_check_failed`（缺省为 false）。
 
 use serde::{Deserialize, Serialize};
 
@@ -181,17 +186,40 @@ pub enum Action {
     EngineStart,
     EngineStop,
     TestAll,
-    TestUpstream { idx: usize },
-    TestRule { idx: usize },
+    TestUpstream {
+        idx: usize,
+    },
+    TestRule {
+        idx: usize,
+    },
     RefreshPool,
-    SetSysproxy { on: bool },
-    SetTun { on: bool },
-    SetAutostart { on: bool },
-    SetTheme { theme: String },
-    SetCloseHintShown { shown: bool },
+    SetSysproxy {
+        on: bool,
+    },
+    SetTun {
+        on: bool,
+    },
+    SetAutostart {
+        on: bool,
+    },
+    SetTheme {
+        theme: String,
+    },
+    SetCloseHintShown {
+        shown: bool,
+    },
+    /// 临时停用 / 重新启用第 `index` 个上游（按后台当前配置的序号）。
+    /// 即改即存、即时生效，不重启引擎；旧后台不认识这个动作（握手 capabilities
+    /// 里的 `upstream_toggle` 标明支持）。
+    SetUpstreamEnabled {
+        index: usize,
+        on: bool,
+    },
     ClearLogs,
     ResetStats,
-    CheckUpdate { manual: bool },
+    CheckUpdate {
+        manual: bool,
+    },
     DownloadUpdate,
     InstallUpdate,
     RestartDaemon,
@@ -587,6 +615,32 @@ mod tests {
             }
         ));
 
+        // 上游启停是版本 2 内的兼容新增：动作按 snake_case 上线
+        let req = ClientMessage::Action {
+            id: 9,
+            action: Action::SetUpstreamEnabled {
+                index: 1,
+                on: false,
+            },
+        };
+        let line = serde_json::to_string(&req).unwrap();
+        assert!(
+            line.contains(r#""action":"set_upstream_enabled""#),
+            "{line}"
+        );
+        let back: ClientMessage = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.id(), 9);
+        assert!(matches!(
+            back,
+            ClientMessage::Action {
+                action: Action::SetUpstreamEnabled {
+                    index: 1,
+                    on: false
+                },
+                ..
+            }
+        ));
+
         let resp = ServerMessage::Error {
             id: 7,
             error: ProtocolError::new(ErrorCode::Conflict, "stale revision"),
@@ -600,6 +654,29 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+    }
+
+    /// 旧后台下发的快照没有 `last_check_failed` / `disabled` / `testing_all`：
+    /// 新客户端按缺省（false）解析，不会在缺字段上出错。
+    #[test]
+    fn snapshot_from_an_older_daemon_still_parses() {
+        let pool = serde_json::to_value(proxyone_types::engine::cf::PoolStatus::default()).unwrap();
+        let legacy = serde_json::json!({
+            "phase": "Running", "listen": "127.0.0.1:8888", "error": null,
+            "upstreams": [{
+                "name": "a", "status": "Up", "detected": null, "latency_ms": 12,
+                "last_check": "12:00:00", "fail_streak": 0, "ok_streak": 1, "conns": 0,
+                "bytes_up": 0, "bytes_down": 0, "rate_up": 0, "rate_down": 0,
+                "peak_up": 0, "peak_down": 0, "peak_at": null,
+                "checks_total": 1, "checks_failed": 0, "testing": false
+            }],
+            "active": "a", "logs": [], "pool": pool, "rules": []
+        });
+        let parsed: Snapshot = serde_json::from_value(legacy).unwrap();
+        let u = &parsed.upstreams[0];
+        assert!(!u.last_check_failed);
+        assert!(!u.disabled);
+        assert!(!parsed.testing_all);
     }
 
     #[test]
@@ -713,6 +790,7 @@ mod tests {
             logs: Vec::new(),
             pool: Default::default(),
             rules: Vec::new(),
+            testing_all: false,
         }
     }
 

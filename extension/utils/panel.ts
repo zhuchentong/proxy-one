@@ -198,7 +198,10 @@ function applyEvent(state: PanelState, event: ServerEvent): PanelState {
     case 'state_event': {
       const view = (event as StateEvent).view;
       if (!state.state || !isRecord(view)) return state;
-      return { ...state, state: { ...state.state, runtime_view: view } };
+      return withTestAllToast(
+        state.state,
+        { ...state, state: { ...state.state, runtime_view: view } },
+      );
     }
     case 'log_delta': {
       const delta = event as LogDeltaEvent;
@@ -264,7 +267,7 @@ export function applyHostMessage(state: PanelState, message: HostMessage | Event
     }
     case 'state': {
       const stateMessage = message as Extract<HostMessage, { kind: 'state' }>;
-      return { ...state, state: stateMessage.state };
+      return withTestAllToast(state.state, { ...state, state: stateMessage.state });
     }
     case 'logs_snapshot': {
       const snapshot = message as Extract<HostMessage, { kind: 'logs_snapshot' }>;
@@ -361,16 +364,62 @@ export function tunActionForState(state: StateResponse): Action {
 }
 
 export function upstreamStatusText(upstream: UpstreamState): string {
+  if (upstream.disabled) return COPY.panel.disabled;
   if (upstream.testing) return COPY.panel.testing;
   if (upstream.status === 'Down' && upstream.fail_streak > 0) {
     return COPY.panel.failStreak(upstream.fail_streak);
   }
+  // 最近一次探测失败（还没累计到 DOWN）：直说，不显示过期的延迟
+  if (upstream.last_check_failed) return COPY.panel.probeFailed;
   return COPY.panel.health[upstream.status] ?? COPY.panel.health.Unknown ?? '';
 }
 
 export function upstreamLatencyText(upstream: UpstreamState): string {
-  if (upstream.testing || upstream.latency_ms === null) return COPY.panel.latencyUnknown;
+  if (upstream.disabled) return '';
+  if (upstream.testing || upstream.latency_ms === null || upstream.last_check_failed) {
+    return COPY.panel.latencyUnknown;
+  }
   return COPY.panel.latency(upstream.latency_ms);
+}
+
+/** 手动「测试全部」是否整体进行中：引擎的标记，或任一上游还在测。 */
+export function isTestingAll(state: StateResponse | undefined): boolean {
+  const snapshot = state?.runtime_view?.snapshot;
+  if (!snapshot) return false;
+  return snapshot.testing_all === true || snapshot.upstreams.some((upstream) => upstream.testing);
+}
+
+/**
+ * 「测试全部」从进行中变为结束：给出汇总提示；其余情况返回 null。
+ * 按各启用上游「最近一次探测是否失败」统计，旧后台没有该字段时按成功计。
+ */
+export function testAllFinishedToast(
+  previous: StateResponse | undefined,
+  next: StateResponse,
+): { tone: ToastTone; message: string } | null {
+  if (!isTestingAll(previous) || isTestingAll(next)) return null;
+  const enabled = next.runtime_view.snapshot.upstreams.filter((upstream) => !upstream.disabled);
+  const failed = enabled.filter((upstream) => upstream.last_check_failed === true).length;
+  return {
+    tone: failed === 0 ? 'ok' : 'warn',
+    message: COPY.panel.testDone(enabled.length - failed, failed),
+  };
+}
+
+/** 应用一份新状态；如果这一下正好是「测试全部」结束，顺带给出汇总提示。 */
+function withTestAllToast(previous: StateResponse | undefined, next: PanelState): PanelState {
+  const done = next.state ? testAllFinishedToast(previous, next.state) : null;
+  return done ? pushToast(next, done.tone, done.message) : next;
+}
+
+/** 第 `index` 个上游是否启用：配置里没写按启用算（与桌面端缺省一致）。 */
+export function isUpstreamEnabled(state: StateResponse, index: number): boolean {
+  const upstream = state.config?.upstreams?.[index];
+  return !isRecord(upstream) || upstream.enabled !== false;
+}
+
+export function upstreamEnabledAction(state: StateResponse, index: number): Action {
+  return { action: 'set_upstream_enabled', index, on: !isUpstreamEnabled(state, index) };
 }
 
 export function logLevelText(level: string): string {

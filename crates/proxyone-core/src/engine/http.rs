@@ -301,6 +301,7 @@ mod tests {
                 priority: 1,
                 username: None,
                 password: None,
+                enabled: true,
             }],
             ..Config::default()
         };
