@@ -154,6 +154,8 @@ cargo build --release
 | `--no-browser` / `-NoBrowser` | 安装脚本选项：跳过 Chrome 插件支持组件（`proxyone-nmh`）与 Chrome Host 注册 |
 | `-Mirror PREFIX` / `-DownloadBase URL` / `-Proxy URL` | `install.ps1` 选项：显式指定 ghproxy 类镜像 / 完整资产基地址 / 代理；默认直连 GitHub，不使用第三方镜像 |
 | `-PreferMirror` / `-NoMirror` / `-NoLaunch` | `install.ps1` 选项：显式启用内置公共镜像列表 / 禁止第三方镜像 / 安装后不启动 GUI |
+| `-DownloadOnly` | `install.ps1` 选项：只下载并校验到缓存目录（`%LOCALAPPDATA%\proxyone\downloads`），不停止进程、不安装。再次运行安装时，缓存里校验一致的文件不会重复下载；安装目录里已是最新版本的文件不覆盖、也不为此停止进程 |
+| `-NoUac` | `install.ps1` 选项：检测到以管理员身份运行的后台服务（开启 TUN 时就是这样）时不请求管理员权限，只提示手动结束并等待。默认会弹出一次 UAC，同意后由脚本结束它 |
 
 ### 后台服务与桌面界面拆分（Linux / Windows）
 

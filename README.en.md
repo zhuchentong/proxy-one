@@ -149,6 +149,8 @@ cargo build --release
 | `--no-browser` / `-NoBrowser` | `install.ps1` option: skip the Chrome extension support host (`proxyone-nmh`) and Chrome Host registration |
 | `-Mirror PREFIX` / `-DownloadBase URL` / `-Proxy URL` | `install.ps1` options: explicit ghproxy-style mirror / full asset base URL / proxy; direct GitHub by default, no third-party mirror |
 | `-PreferMirror` / `-NoMirror` / `-NoLaunch` | `install.ps1` options: explicitly enable the built-in public mirror list / disallow third-party mirrors / do not launch the GUI after install |
+| `-DownloadOnly` | `install.ps1` option: download and verify into the cache directory (`%LOCALAPPDATA%\proxyone\downloads`) without stopping processes or installing. On the next install run, cached files that still match the published sha256 are not downloaded again; files in the install directory that are already up to date are neither overwritten nor cause running processes to be stopped |
+| `-NoUac` | `install.ps1` option: do not request administrator rights when the background service runs elevated (as it does with TUN enabled); only print how to stop it manually and wait. By default the script shows one UAC prompt and ends the service itself once approved |
 
 ### Linux daemon / desktop GUI split
 
