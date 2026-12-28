@@ -2343,7 +2343,7 @@ mod tests {
 
     #[test]
     fn save_config_candidate_rejects_invalid_tun_bypass_with_invalid_config() {
-        for bad in ["10.0.0.0/8", "2001:db8::1/128", "not-an-ip", "10.0.0.0/33"] {
+        let check = |bad: &str| {
             let mut cfg = Config::default();
             cfg.tun.bypass_cidrs = vec![bad.into()];
 
@@ -2359,7 +2359,12 @@ mod tests {
                 "错误应指向具体字段：{}",
                 err.message
             );
+        };
+        for bad in ["2001:db8::1/128", "not-an-ip", "10.0.0.0/33", "0.0.0.0/0"] {
+            check(bad);
         }
+        #[cfg(target_os = "windows")]
+        check("10.0.0.0/8");
     }
 
     #[test]
@@ -2378,5 +2383,19 @@ mod tests {
             normalized.tun.bypass_cidrs,
             vec!["39.107.90.188/32", "1.2.3.4/32"]
         );
+        #[cfg(target_os = "linux")]
+        {
+            let mut cfg = Config::default();
+            cfg.tun.bypass_cidrs = vec![
+                "10.66.0.5/24".into(),
+                "10.66.0.0/24".into(),
+                "10.0.0.0/8".into(),
+            ];
+            let normalized = normalize_config_for_save(cfg).unwrap();
+            assert_eq!(
+                normalized.tun.bypass_cidrs,
+                vec!["10.66.0.0/24", "10.0.0.0/8"]
+            );
+        }
     }
 }

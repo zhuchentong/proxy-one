@@ -1115,6 +1115,8 @@ mod tests {
             fwmark: 0,
             table: 0,
             bypass_hosts: vec![],
+            bypass_prefixes: vec![],
+            auto_bypass_direct: false,
             prio: 0,
             onlink_prefix: 24,
             fake_ip_pool: "198.18.0.0/15".parse().unwrap(),

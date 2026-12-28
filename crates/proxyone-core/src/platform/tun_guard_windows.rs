@@ -421,6 +421,8 @@ mod tests {
             fwmark: 0,
             table: 0,
             bypass_hosts: Vec::new(),
+            bypass_prefixes: Vec::new(),
+            auto_bypass_direct: false,
             prio: 0,
             onlink_prefix: 0,
             fake_ip_pool: "198.18.0.0/15".parse().unwrap(),

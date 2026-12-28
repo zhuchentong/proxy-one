@@ -546,6 +546,9 @@ pub struct TunConfig {
     /// 以更具体的 host 路由指向原网关。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bypass_cidrs: Vec<String>,
+    /// 自动把 main 表中非物理出口的直连/子网路由同步到 TUN 旁路表（仅 Linux 生效）。
+    #[serde(default = "d_true")]
+    pub auto_bypass_direct: bool,
     /// TUN 关闭/退出时的连接排水窗口（秒）。
     #[serde(default = "d_tun_drain")]
     pub drain_secs: u64,
@@ -577,6 +580,7 @@ impl Default for TunConfig {
             fwmark: d_tun_fwmark(),
             route_table: d_tun_table(),
             bypass_cidrs: Vec::new(),
+            auto_bypass_direct: true,
             drain_secs: d_tun_drain(),
             max_sessions: d_tun_max_sessions(),
             tcp_timeout_secs: d_tun_tcp_timeout(),
@@ -876,17 +880,30 @@ mod tests {
         assert_eq!(parsed.tun.fwmark, 777);
         assert_eq!(parsed.tun.route_table, 101);
         assert_eq!(parsed.tun.bypass_cidrs, vec!["39.107.90.188/32"]);
+        assert!(parsed.tun.auto_bypass_direct, "旧配置缺省自动旁路");
         assert_eq!(parsed.tun.drain_secs, 5);
         let round = toml::to_string_pretty(&parsed).unwrap();
         assert!(round.contains("[tun]"));
+        assert!(round.contains("auto_bypass_direct = true"));
         let re: Config = toml::from_str(&round).unwrap();
         assert_eq!(re, parsed);
+    }
+
+    #[test]
+    fn auto_bypass_direct_defaults_true_for_old_configs() {
+        let parsed: Config = toml::from_str("[tun]\nenabled = true\n").unwrap();
+        assert!(parsed.tun.auto_bypass_direct);
+        let off: Config = toml::from_str("[tun]\nauto_bypass_direct = false\n").unwrap();
+        assert!(!off.tun.auto_bypass_direct);
+        let round = toml::to_string_pretty(&off).unwrap();
+        assert!(round.contains("auto_bypass_direct = false"));
     }
 
     #[test]
     fn old_configs_without_tun_section_still_parse() {
         let parsed: Config = toml::from_str("[general]\nlisten = \"127.0.0.1:9000\"\n").unwrap();
         assert!(!parsed.tun.enabled);
+        assert!(parsed.tun.auto_bypass_direct);
         assert_eq!(parsed.tun.tun_name, "proxyone");
         assert_eq!(parsed.general.listen, "127.0.0.1:9000");
     }

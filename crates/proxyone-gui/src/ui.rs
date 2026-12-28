@@ -267,6 +267,12 @@ fn merge_config(draft: &mut config::Config, old: &config::Config, new: &config::
         &mut conflict,
     );
     merge_val(
+        &mut draft.tun.auto_bypass_direct,
+        &old.tun.auto_bypass_direct,
+        &new.tun.auto_bypass_direct,
+        &mut conflict,
+    );
+    merge_val(
         &mut draft.tun.drain_secs,
         &old.tun.drain_secs,
         &new.tun.drain_secs,
@@ -2237,6 +2243,7 @@ mod tests {
             fwmark: _,
             route_table: _,
             bypass_cidrs: _,
+            auto_bypass_direct: _,
             drain_secs: _,
             max_sessions: _,
             tcp_timeout_secs: _,
@@ -2292,7 +2299,7 @@ mod tests {
     #[test]
     fn save_normalization_rejects_invalid_tun_bypass_without_mutating_draft() {
         let mut cfg = Config::default();
-        cfg.tun.bypass_cidrs = vec!["10.0.0.0/8".into(), "not-an-ip".into()];
+        cfg.tun.bypass_cidrs = vec!["10.0.0.0/33".into(), "not-an-ip".into()];
         let before = cfg.tun.bypass_cidrs.clone();
 
         let err = normalize_tun_bypass_for_save(&mut cfg).unwrap_err();
@@ -2313,6 +2320,17 @@ mod tests {
         normalize_tun_bypass_for_save(&mut cfg).unwrap();
 
         assert_eq!(cfg.tun.bypass_cidrs, vec!["39.107.90.188/32", "1.2.3.4/32"]);
+        #[cfg(target_os = "linux")]
+        {
+            let mut cfg = Config::default();
+            cfg.tun.bypass_cidrs = vec![
+                "10.66.0.5/24".into(),
+                "10.66.0.0/24".into(),
+                "10.0.0.0/8".into(),
+            ];
+            normalize_tun_bypass_for_save(&mut cfg).unwrap();
+            assert_eq!(cfg.tun.bypass_cidrs, vec!["10.66.0.0/24", "10.0.0.0/8"]);
+        }
     }
 
     #[test]

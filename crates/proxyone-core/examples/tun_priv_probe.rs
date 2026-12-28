@@ -66,6 +66,8 @@ mod win {
             fwmark: 0,
             table: 0,
             bypass_hosts: vec![],
+            bypass_prefixes: vec![],
+            auto_bypass_direct: false,
             prio: 0,
             onlink_prefix: plen,
             fake_ip_pool: tun_routes_spec::fake_ip_pool_from_config("198.18.0.0/15"),

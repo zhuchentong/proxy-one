@@ -40,6 +40,15 @@ pub mod daemon_launch;
 // （S1），数据面与引擎接线（tun_setup 去 gate）在 S2。跨平台纯逻辑模块在其余
 // 平台没有调用方，这里对非 Linux 豁免 dead_code 以通过 `clippy -D warnings`；
 // Linux 侧保持严格，未使用项必须清理。
+/// TUN 旁路表周期同步：Linux 实现对照 main 表同步策略表；Windows 为空壳（行为不变）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
+#[path = "tun_bypass_linux.rs"]
+pub mod tun_bypass;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(not(target_os = "linux"))]
+#[path = "tun_bypass_stub.rs"]
+pub mod tun_bypass;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 /// TUN 启用前置检查：与其他 TUN / VPN 的冲突判定（跨平台纯逻辑）。
 pub mod tun_conflict;

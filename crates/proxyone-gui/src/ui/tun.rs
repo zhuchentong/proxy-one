@@ -275,10 +275,33 @@ impl App {
     }
 
     fn tun_bypass_card(&mut self, ui: &mut egui::Ui, p: &super::theme::Palette) {
+        let linux = cfg!(target_os = "linux");
         card(ui, p, CardVariant::Default, |ui| {
             ui.set_min_width(ui.available_width());
             section_header(ui, self.dark, "绕过 TUN 的地址", None, |_| {});
             ui.add_space(SPACE_SM);
+            if linux {
+                let mut auto = self.cfg.tun.auto_bypass_direct;
+                if switch_row(
+                    ui,
+                    self.dark,
+                    "自动绕过直连/子网路由（Linux）",
+                    "把 main 表中非物理出口的路由（如 WireGuard 的 wg0 网段）自动同步到 TUN 旁路表；只增删本程序安装的项",
+                    &mut auto,
+                ) {
+                    self.cfg.tun.auto_bypass_direct = auto;
+                    self.dirty = true;
+                    self.tun_error = None;
+                }
+                ui.add_space(SPACE_SM);
+            } else {
+                ui.label(
+                    egui::RichText::new("自动同步直连/子网路由仅 Linux 生效；当前平台仍仅在 main 表添加 /32 绕过路由。")
+                        .size(SZ_SMALL)
+                        .color(p.text_muted),
+                );
+                ui.add_space(SPACE_SM);
+            }
             let mut remove_idx = None;
             for i in 0..self.cfg.tun.bypass_cidrs.len() {
                 let mut value = self.cfg.tun.bypass_cidrs[i].clone();
@@ -286,7 +309,12 @@ impl App {
                 let mut remove = false;
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 40.0).max(120.0);
-                    changed = text_input(ui, &mut value, w, "例如 39.107.90.188", true).changed();
+                    let placeholder = if linux {
+                        "例如 39.107.90.188 或 10.66.0.0/24"
+                    } else {
+                        "例如 39.107.90.188"
+                    };
+                    changed = text_input(ui, &mut value, w, placeholder, true).changed();
                     remove =
                         icon_button_svg(ui, icons::trash(), "删除地址", Tone::Danger, self.dark)
                             .clicked();
@@ -324,9 +352,11 @@ impl App {
             }
             ui.add_space(SPACE_XS);
             ui.label(
-                egui::RichText::new(
-                    "仅支持 IPv4 单地址（/32），例如 WireGuard 服务端 39.107.90.188；保存时自动规范化为 IP/32 并去重。",
-                )
+                egui::RichText::new(if linux {
+                    "支持 IPv4 地址或 CIDR 网段（如 WireGuard 服务端 39.107.90.188 或对端网段 10.66.0.0/24）；保存时规范化网络地址并去重。若命中 main 表中更具体的路由会直接复制到旁路表，不覆盖系统路由。"
+                } else {
+                    "当前平台仅支持 IPv4 单地址（/32），例如 WireGuard 服务端 39.107.90.188；保存时自动规范化为 IP/32 并去重。"
+                })
                 .size(SZ_SMALL)
                 .color(p.text_muted),
             );

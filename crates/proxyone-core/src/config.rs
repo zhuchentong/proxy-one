@@ -11,26 +11,53 @@ pub use proxyone_types::config::{
     TunConfig, UpstreamConfig, UpstreamKind, candidate_paths, default_config_path,
 };
 
-/// 规范化单个 TUN bypass 目标：仅接受 IPv4 单地址，统一返回 `a.b.c.d/32`。
+/// 解析单个 TUN bypass 目标为 IPv4 CIDR（跨平台纯解析，不做平台限制）。
 ///
-/// 裸 IPv4 地址按主机地址处理；IPv6、非 `/32` 网段和非法项返回可展示给用户的错误。
-pub fn normalize_tun_bypass_cidr(raw: &str) -> Result<String, String> {
+/// 接受裸 IPv4 地址、`a.b.c.d/32` 与任意 IPv4 CIDR；CIDR 允许带主机位，
+/// 统一按网络地址规范化（如 `10.66.0.5/24` → `10.66.0.0/24`）。
+/// IPv6、越界前缀长度与非法项返回可展示给用户的错误。
+pub fn parse_tun_bypass_cidr(raw: &str) -> Result<cidr::Ipv4Cidr, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("TUN bypass 地址不能为空".into());
     }
     if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
-        return Ok(format!("{ip}/32"));
+        return Ok(cidr::Ipv4Cidr::new_host(ip));
     }
-    match s.parse::<cidr::AnyIpCidr>() {
-        Ok(c) if c.is_host_address() => match c.first_address() {
-            Some(std::net::IpAddr::V4(ip)) => Ok(format!("{ip}/32")),
-            Some(std::net::IpAddr::V6(_)) => Err(format!("TUN bypass 地址 {s} 仅支持 IPv4")),
-            None => Err(format!("TUN bypass 地址 {s} 非法")),
-        },
-        Ok(_) => Err(format!("TUN bypass 地址 {s} 仅支持 IPv4 单地址（/32）")),
-        Err(_) => Err(format!("TUN bypass 地址 {s} 非法")),
+    if s.parse::<std::net::Ipv6Addr>().is_ok() || s.contains(':') {
+        return Err(format!("TUN bypass 地址 {s} 仅支持 IPv4"));
     }
+    let Some((addr, len)) = s.split_once('/') else {
+        return Err(format!("TUN bypass 地址 {s} 非法"));
+    };
+    let Ok(ip) = addr.parse::<std::net::Ipv4Addr>() else {
+        return Err(format!("TUN bypass 地址 {s} 非法"));
+    };
+    let Ok(prefix) = len.parse::<u8>() else {
+        return Err(format!("TUN bypass 地址 {s} 前缀长度非法（应为 0–32）"));
+    };
+    if prefix == 0 || prefix > 32 {
+        return Err(format!("TUN bypass 地址 {s} 前缀长度非法（应为 1–32）"));
+    }
+    let mask = u32::MAX << (32 - prefix);
+    let net = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+    cidr::Ipv4Cidr::new(net, prefix).map_err(|_| format!("TUN bypass 地址 {s} 非法"))
+}
+
+/// 规范化单个 TUN bypass 目标，统一返回 `a.b.c.d/32` 或 `a.b.c.d/len`。
+///
+/// Linux 接受 IPv4 单地址或 CIDR 网段（网络地址规范化）；Windows 本期仅支持
+/// `/32` 单地址，CIDR 网段会被拒绝并提示暂仅 Linux 支持。
+pub fn normalize_tun_bypass_cidr(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let c = parse_tun_bypass_cidr(s)?;
+    #[cfg(target_os = "windows")]
+    if !c.is_host_address() {
+        return Err(format!(
+            "TUN bypass 地址 {s} 仅支持 IPv4 单地址（/32）；CIDR 网段暂仅 Linux 支持"
+        ));
+    }
+    Ok(format!("{c:#}"))
 }
 
 /// 规范化并去重一组 TUN bypass 目标；空行忽略，任何非法项返回错误。
@@ -613,7 +640,16 @@ mod tests {
         assert_eq!(cfg.tun.fwmark, 666);
         assert_eq!(cfg.tun.route_table, 100);
         assert_eq!(cfg.tun.fake_ip_pool, "198.18.0.0/15");
-        assert_eq!(cfg.tun.bypass_cidrs, vec!["39.107.90.188/32"]);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(cfg.tun.bypass_cidrs, vec!["39.107.90.188/32", "10.0.0.0/8"]);
+            assert!(!warnings.iter().any(|w| w.contains("仅支持 IPv4 单地址")));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(cfg.tun.bypass_cidrs, vec!["39.107.90.188/32"]);
+            assert!(warnings.iter().any(|w| w.contains("仅支持 IPv4 单地址")));
+        }
         assert_eq!(cfg.tun.drain_secs, 60);
         assert_eq!(cfg.tun.udp_timeout, 3, "UDP 空闲超时下限 3s");
         assert_eq!(cfg.tun.max_sessions, 4096);
@@ -624,12 +660,11 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("fwmark")));
         assert!(warnings.iter().any(|w| w.contains("保留表")));
         assert!(warnings.iter().any(|w| w.contains("fake_ip_pool")));
-        assert!(warnings.iter().any(|w| w.contains("仅支持 IPv4 单地址")));
         assert!(warnings.iter().any(|w| w.contains("非法")));
     }
 
     #[test]
-    fn normalize_tun_bypass_cidrs_accepts_hosts_and_rejects_non_hosts() {
+    fn normalize_tun_bypass_cidrs_accepts_hosts_and_cidrs() {
         assert_eq!(
             normalize_tun_bypass_cidr(" 39.107.90.188 ").unwrap(),
             "39.107.90.188/32"
@@ -638,7 +673,28 @@ mod tests {
             normalize_tun_bypass_cidr("39.107.90.188/32").unwrap(),
             "39.107.90.188/32"
         );
-        assert!(normalize_tun_bypass_cidr("10.0.0.0/8").is_err());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                normalize_tun_bypass_cidr("10.0.0.0/8").unwrap(),
+                "10.0.0.0/8"
+            );
+            assert_eq!(
+                normalize_tun_bypass_cidr("10.66.0.5/24").unwrap(),
+                "10.66.0.0/24"
+            );
+            assert_eq!(
+                normalize_tun_bypass_cidr("10.66.0.1/32").unwrap(),
+                "10.66.0.1/32"
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let err = normalize_tun_bypass_cidr("10.0.0.0/8").unwrap_err();
+            assert!(err.contains("暂仅 Linux 支持"), "{err}");
+        }
+        assert!(normalize_tun_bypass_cidr("0.0.0.0/0").is_err());
+        assert!(normalize_tun_bypass_cidr("10.0.0.0/33").is_err());
         assert!(normalize_tun_bypass_cidr("2001:db8::1/128").is_err());
         assert!(normalize_tun_bypass_cidr("bogus").is_err());
         assert!(normalize_tun_bypass_cidr("  ").is_err());
@@ -651,8 +707,18 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(list, vec!["39.107.90.188/32", "1.2.3.4/32"]);
-        let err = normalize_tun_bypass_cidrs(&["10.0.0.0/8".into()]).unwrap_err();
+        let err = normalize_tun_bypass_cidrs(&["10.0.0.0/33".into()]).unwrap_err();
         assert!(err.contains("第 1 项"), "错误应包含位置：{err}");
+        #[cfg(target_os = "linux")]
+        {
+            let list = normalize_tun_bypass_cidrs(&[
+                "10.66.0.5/24".into(),
+                "10.66.0.0/24".into(),
+                "10.0.0.0/8".into(),
+            ])
+            .unwrap();
+            assert_eq!(list, vec!["10.66.0.0/24", "10.0.0.0/8"]);
+        }
     }
 
     #[test]

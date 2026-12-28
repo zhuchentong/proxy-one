@@ -14,6 +14,10 @@ pub struct TunRouteSpec {
     pub table: u32,
     /// 需要旁路 TUN 的 /32 主机路由目标（如 WireGuard endpoint）。
     pub bypass_hosts: Vec<Ipv4Addr>,
+    /// 显式旁路前缀（Linux：原始配置支持的 IPv4 地址或 CIDR；Windows 仍仅 /32）。
+    pub bypass_prefixes: Vec<cidr::Ipv4Cidr>,
+    /// 自动把 main 表中非物理出口的直连/子网路由同步到 TUN 旁路表（仅 Linux 生效）。
+    pub auto_bypass_direct: bool,
     /// fwmark 规则优先级。
     pub prio: u32,
     /// 网关所在 on-link 网段前缀长度（从 /proc/net/route 的 Mask 解析）。
@@ -41,8 +45,8 @@ pub fn fake_ip_pool_from_config(raw: &str) -> cidr::Ipv4Cidr {
 impl TunRouteSpec {
     /// 从配置构建；返回 (spec, warnings)。
     ///
-    /// 物理出口/网关取自本机默认路由；`bypass_cidrs` 中仅接受 IPv4 单地址
-    /// （P1 数据面仅 IPv4），IPv6、非法项、网段与落在 fake-IP 池内的项丢弃并记入告警。
+    /// 物理出口/网关取自本机默认路由；`bypass_cidrs` 接受 IPv4 单地址或 CIDR
+    /// （Linux；Windows 仅 /32），IPv6、非法项与落在 fake-IP 池内的项丢弃并记入告警。
     pub fn from_config(
         t: &crate::config::TunConfig,
         default_route: Option<(Ipv4Addr, String, u8)>,
@@ -54,26 +58,38 @@ impl TunRouteSpec {
         };
         let fake_ip_pool = fake_ip_pool_from_config(&t.fake_ip_pool);
         let mut bypass_hosts = Vec::new();
+        let mut bypass_prefixes: Vec<cidr::Ipv4Cidr> = Vec::new();
         for raw in &t.bypass_cidrs {
-            match raw.parse::<cidr::AnyIpCidr>() {
-                Ok(c) => match c.first_address() {
-                    Some(std::net::IpAddr::V4(ip)) if c.is_host_address() => {
-                        // 池内地址旁路后，一旦被 virtual DNS 分配给某个域名，
-                        // 该域名的连接就全部落进黑洞
-                        if fake_ip_pool.contains(&ip) {
-                            warnings.push(format!(
-                                "TUN bypass {raw} 落在 fake-IP 池 {} 内，已忽略",
-                                t.fake_ip_pool
-                            ));
-                        } else if !bypass_hosts.contains(&ip) {
-                            bypass_hosts.push(ip);
+            let s = raw.trim();
+            if s.is_empty() {
+                continue;
+            }
+            match crate::config::parse_tun_bypass_cidr(s) {
+                Ok(c) => {
+                    // 池内（或与池相交）地址旁路后，一旦被 virtual DNS 分配给某个域名，
+                    // 该域名的连接就全部落进黑洞
+                    if cidrs_overlap(c, fake_ip_pool) {
+                        warnings.push(format!(
+                            "TUN bypass {raw} 与 fake-IP 池 {} 相交，已忽略",
+                            t.fake_ip_pool
+                        ));
+                    } else if cfg!(target_os = "windows") && !c.is_host_address() {
+                        warnings.push(format!(
+                            "TUN bypass {raw} 非 IPv4 单地址（Windows 仅支持 /32；CIDR 网段暂仅 Linux 支持），已忽略"
+                        ));
+                    } else {
+                        if c.is_host_address() {
+                            let ip = c.first_address();
+                            if !bypass_hosts.contains(&ip) {
+                                bypass_hosts.push(ip);
+                            }
+                        }
+                        if !bypass_prefixes.contains(&c) {
+                            bypass_prefixes.push(c);
                         }
                     }
-                    _ => warnings.push(format!(
-                        "TUN bypass {raw} 非 IPv4 单地址（P1 仅 IPv4），已忽略"
-                    )),
-                },
-                Err(_) => warnings.push(format!("TUN bypass {raw} 非法，已忽略")),
+                }
+                Err(e) => warnings.push(format!("{e}，已忽略")),
             }
         }
         (
@@ -84,6 +100,8 @@ impl TunRouteSpec {
                 fwmark: t.fwmark,
                 table: t.route_table,
                 bypass_hosts,
+                bypass_prefixes,
+                auto_bypass_direct: t.auto_bypass_direct,
                 prio: RULE_PRIO,
                 onlink_prefix,
                 fake_ip_pool,
@@ -96,6 +114,11 @@ impl TunRouteSpec {
     pub fn is_fake_ip(&self, ip: &Ipv4Addr) -> bool {
         self.fake_ip_pool.contains(ip)
     }
+}
+
+/// 两个 IPv4 CIDR 是否存在地址重叠。
+pub fn cidrs_overlap(a: cidr::Ipv4Cidr, b: cidr::Ipv4Cidr) -> bool {
+    a.contains(&b.first_address()) || b.contains(&a.first_address())
 }
 
 /// 从 `/proc/net/route` 文本提取 IPv4 默认路由与其出口的 on-link 前缀长度
@@ -219,8 +242,70 @@ mod tests {
         assert_eq!(spec.onlink_prefix, 23);
         assert_eq!(spec.dev, "enp3s0");
         assert_eq!(spec.bypass_hosts, vec![Ipv4Addr::new(39, 107, 90, 188)]);
-        // IPv6 / 非法 / 网段各 1 条告警；重复地址去重不告警
-        assert_eq!(warnings.len(), 3);
+        assert!(
+            spec.bypass_prefixes
+                .contains(&"39.107.90.188/32".parse().unwrap())
+        );
+        assert!(spec.auto_bypass_direct, "默认开启自动旁路");
+        // IPv6 / 非法各 1 条告警；重复地址去重不告警
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                spec.bypass_prefixes
+                    .contains(&"10.0.0.0/8".parse().unwrap())
+            );
+            assert_eq!(warnings.len(), 2);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                !spec
+                    .bypass_prefixes
+                    .contains(&"10.0.0.0/8".parse().unwrap())
+            );
+            assert_eq!(warnings.len(), 3);
+        }
+    }
+
+    #[test]
+    fn from_config_normalizes_cidr_and_filters_intersecting_fake_ip_pool() {
+        let t = TunConfig {
+            enabled: true,
+            bypass_cidrs: vec![
+                "10.66.0.5/24".into(),
+                "198.18.0.0/16".into(),
+                "198.19.0.0/16".into(),
+                "198.20.0.0/16".into(),
+                "198.18.0.1/32".into(),
+            ],
+            auto_bypass_direct: false,
+            ..Default::default()
+        };
+        let (spec, warnings) = TunRouteSpec::from_config(
+            &t,
+            Some((Ipv4Addr::new(192, 168, 10, 1), "enp3s0".into(), 23)),
+        );
+        let spec = spec.unwrap();
+        assert!(!spec.auto_bypass_direct);
+        assert!(
+            spec.bypass_prefixes
+                .contains(&"10.66.0.0/24".parse().unwrap())
+        );
+        assert!(
+            !spec
+                .bypass_prefixes
+                .contains(&"198.18.0.0/16".parse().unwrap())
+        );
+        // 紧邻默认池外沿的 /16 与 198.18.0.0/15 不相交，保留
+        assert!(
+            spec.bypass_prefixes
+                .contains(&"198.20.0.0/16".parse().unwrap())
+        );
+        assert!(spec.is_fake_ip(&Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(warnings.iter().any(|w| w.contains("fake-IP 池")));
+        assert!(warnings.iter().any(|w| w.contains("198.18.0.0/16")));
+        #[cfg(target_os = "windows")]
+        assert!(spec.bypass_prefixes.is_empty());
     }
 
     #[test]

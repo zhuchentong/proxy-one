@@ -273,6 +273,7 @@ struct TunRuntime {
     embed: TunEmbedHandle,
     spec: TunRouteSpec,
     exempt: Arc<ExemptWatcher>,
+    bypass: Arc<crate::platform::tun_bypass::BypassWatcher>,
 }
 
 /// TUN 收尾：停数据面（含排水窗口）→ 出站 mark 清零 → 清上游出站豁免 → 路由逆序还原。
@@ -327,6 +328,8 @@ fn purge_fake_ip_routes(spec: &TunRouteSpec, state: &Arc<StateStore>) {
 }
 
 async fn tun_teardown(rt: TunRuntime, drain_secs: u64, state: &Arc<StateStore>) {
+    // 先停旁路同步，避免 watcher 的 tick 与 revert 竞争
+    rt.bypass.teardown().await;
     tun_release(
         Some(rt.embed),
         &rt.spec,
@@ -635,6 +638,8 @@ async fn engine_main(
                         ));
                         // 上游豁免周期刷新（上游重启后规则自动重装）+ 环路看门狗
                         tokio::spawn(rt.exempt.clone().run(stop_rx.clone()));
+                        // 旁路表周期同步（对照 main 表 reassert/清理；Windows 为空壳）
+                        tokio::spawn(rt.bypass.clone().run(stop_rx.clone()));
                         tokio::spawn(super::tun_watch::run(
                             ctx.clone(),
                             tun_abort_tx.clone(),
@@ -757,6 +762,14 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
     if let Err(e) = tun_routes::pre_apply(&spec).await {
         tun_release(None, &spec, None, 0, state).await;
         return Err(e);
+    }
+    // 旁路表已建：立即做首次同步（同步失败只记告警，不阻断启用）
+    #[cfg(target_os = "linux")]
+    {
+        let report = tun_routes::sync_bypass_initial(&spec).await;
+        if !report.is_empty() {
+            state.log(LogLevel::Info, report.summary());
+        }
     }
     // 上次会话（异常退出后归属账本丢失）残留在 fake-IP 池内的 bypass 路由是黑洞：
     // 先清掉，再起数据面
@@ -884,10 +897,19 @@ async fn tun_setup(cfg: &Arc<Config>, state: &Arc<StateStore>) -> std::io::Resul
     if let Some(reason) = handle.exited() {
         return Err(undo_setup_on_data_plane_exit(handle, &spec, &exempt, reason, state).await);
     }
+    let bypass_logger: Arc<dyn Fn(&str) + Send + Sync> = {
+        let s = state.clone();
+        Arc::new(move |m: &str| s.log(LogLevel::Info, m.to_string()))
+    };
+    let bypass = Arc::new(crate::platform::tun_bypass::BypassWatcher::new(
+        &spec,
+        bypass_logger,
+    ));
     Ok(TunRuntime {
         embed: handle,
         spec,
         exempt,
+        bypass,
     })
 }
 
