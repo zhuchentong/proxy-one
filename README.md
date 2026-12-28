@@ -93,14 +93,15 @@
 curl -fsSL https://raw.githubusercontent.com/zhuchentong/proxy-one/main/install.sh | bash
 ```
 
-- 默认安装到 `~/.local/bin/proxyone`；`--system` 安装到 `/usr/local/bin`（需 sudo），`--prefix DIR` 自定义位置；
+- 默认安装到 `~/.local/bin/proxyone`；`--system` 安装到 `/usr/local/bin`，`--prefix DIR` 自定义位置；请以普通用户运行（`--system` 会在需要时自动调用 sudo，勿用 `sudo` 运行整个脚本）；
 - 同时写入桌面项（`~/.local/share/applications/proxyone.desktop`），安装后即可在应用启动器（KRunner / rofi / wofi 等，如 Alt+Space 呼出）中搜索 `proxyone`；
-- 检测到可用的 systemd 用户实例时，安装脚本会生成并启用 `~/.config/systemd/user/proxyone.service`（`--no-service` 可跳过），让 `proxyone --daemon` 随用户管理器常驻（不依赖桌面登录）；启用 `Linger` 后未登录桌面也可代理，未启用时脚本会提示 `loginctl enable-linger`；检测到旧 `proxyone-headless.service` 时不会擅自停止，会打印迁移命令；
+- 检测到可用的 systemd 用户实例时，安装脚本会生成并启用 `~/.config/systemd/user/proxyone.service`（`--no-service` 可跳过），让 `proxyone --daemon` 随用户管理器常驻（不依赖桌面登录）；启用 `Linger` 后未登录桌面也可代理，未启用时脚本会提示 `loginctl enable-linger`；升级时保留用户主动禁用/屏蔽的服务状态；检测到旧 `proxyone-headless.service` 时不会擅自停止，会提示迁移且本次不重启后台服务；
 - 默认同时安装 Chrome 插件支持组件 `proxyone-nmh` 并写入用户级 Chrome Host 清单（`--no-browser` 可跳过；支持 Beta / Dev 通道目录）；
-- 安装后自动尝试 `setcap cap_net_admin,cap_net_raw+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；更新后需重新授权（应用内「TUN 模式」页可一键授权并重启后台服务）；
+- 安装后自动尝试 `setcap cap_net_admin,cap_net_raw+eip` 授予 TUN 模式所需权限（`--no-setcap` 可跳过；失败会提示手动命令），可用 `proxyone --check-tun-cap` 检查；升级替换后会自动重新授权，若跳过或授权失败会明确提示旧 TUN 权限已清除；
 - 自动下载 GitHub Releases 最新版并校验 sha256；下载遵循 `https_proxy` 环境变量，网络受限时设置代理后重试即可；
+- 重复运行即覆盖升级：二进制先写同目录临时文件再原子改名替换（不打断正在运行的旧进程），后台 daemon 会被 systemd 重启为新版；桌面 GUI 不会被脚本结束，安装结束会提示完全退出后重新打开；`--no-service` 跳过服务更新时若旧服务仍在运行会提示手动 `systemctl --user restart proxyone.service`；
 - 需较新发行版（glibc ≥ 2.35、OpenSSL 3），安装后自动检查缺失动态库并提示；
-- 卸载：`systemctl --user disable --now proxyone.service`，删除安装的可执行文件、桌面项与 `~/.config/systemd/user/proxyone.service`；若安装过 Chrome 插件支持组件，同时删除 `proxyone-nmh` 与对应的 Chrome Host 清单。
+- 卸载：`./install.sh --uninstall`（系统级安装加 `--system`；`--purge` 同时删除用户数据目录），按安装记录清理可执行文件、桌面项、systemd unit 与 Chrome Host 清单，默认保留配置库与日志；安装记录位于 `~/.local/state/proxyone/install-record`（系统级为 `/usr/local/share/proxyone/install-record`）。
 
 **方式一（Windows）：一行命令安装（仅支持 PowerShell 7+，用户级，无需管理员）**
 
@@ -151,6 +152,7 @@ cargo build --release
 | `--export-config <文件>` | 把当前配置导出为 TOML 文本（只读，不改动配置库）；还没有配置库时退出码 1 |
 | `--import-config <文件>` | 从 TOML 文本导入配置（导入前自动备份配置库）；文件有误时退出码 1 且不改动任何内容 |
 | `--no-service` | `install.sh` 选项：跳过 systemd 用户服务安装与启用 |
+| `--uninstall` / `--purge` | `install.sh` 选项：按安装记录卸载已安装组件（系统级安装配合 `--system`）；`--purge` 仅与 `--uninstall` 连用，同时删除用户数据目录（配置库与日志） |
 | `--no-browser` / `-NoBrowser` | 安装脚本选项：跳过 Chrome 插件支持组件（`proxyone-nmh`）与 Chrome Host 注册 |
 | `-Mirror PREFIX` / `-DownloadBase URL` / `-Proxy URL` | `install.ps1` 选项：显式指定 ghproxy 类镜像 / 完整资产基地址 / 代理；默认直连 GitHub，不使用第三方镜像 |
 | `-PreferMirror` / `-NoMirror` / `-NoLaunch` | `install.ps1` 选项：显式启用内置公共镜像列表 / 禁止第三方镜像 / 安装后不启动 GUI |
@@ -164,6 +166,7 @@ cargo build --release
 - **单实例与唤起**：GUI 使用独立锁 `proxyone-gui` 与激活通道 `%t/proxyone-gui.sock`（独立于 daemon 的 `RuntimeDirectory`）；再次启动只唤起已有窗口。守护进程未运行时 GUI 会显示可见的「后台服务未连接」页面（即使带 `--minimized`），可重试或启动服务。
 - **托盘退出语义**：托盘「退出」仅关闭 GUI，守护进程继续运行；需要停止代理时使用托盘「停止代理服务」（daemon 优雅停止引擎、恢复系统代理/TUN 路由后退出 0，`Restart=on-failure` 不会拉起）。
 - **配置与日志**：配置保存在 SQLite 配置库 `config.db` 中（位置与迁移见「配置存放位置」），daemon 是唯一写入者；GUI 保存带 `base_revision`，版本过期时提示重新加载。日志按 `log_epoch` 增量同步，引擎重启/清空日志/daemon 重启后自动重置。
+- **双系统 / WSL 隔离**：Linux、Windows 与 WSL 各自独立安装、独立后台托管与独立配置/数据目录，互不共享二进制、服务或 Chrome Host 清单；请在每个环境内分别运行对应安装脚本。
 - **Windows**：同样的拆分，差异在承载方式与传输层——
   - 后台进程 `proxyone.exe --daemon` 作为**每用户**后台进程运行（无窗口、无需管理员），由桌面 GUI 启动时自动拉起并等待就绪（安装脚本默认在安装完成后启动 GUI；可用 `-Autostart` 写入登录启动项；后台进程本身不由计划任务或服务托管）；不需要 Windows 服务（系统代理、开机启动、配置库都是用户级 HKCU / `%LOCALAPPDATA%`，LocalSystem 服务不适用）；
   - 控制通道为命名管道 `\\.\pipe\proxyone-<用户 SID>`，DACL 仅授予当前用户，拒绝远程客户端；overlapped I/O 支持读写并发与写超时；
@@ -478,7 +481,7 @@ strategy = "latency"       # 全局默认排序：latency | throughput
 - **查找顺序**：exe 同目录（便携模式）→ 用户配置目录 → 数据目录 → 工作目录；都不存在时在用户配置目录（Windows 为数据目录）新建。
 - exe 同目录存在 `config.db` 时始终优先使用，便于便携携带；exe 位于只读目录时依然可用。
 - **从旧版升级**：首次启动时若没有 `config.db` 而找到了旧版 `config.toml`，就在它所在目录建库并导入其中的内容。原 `config.toml` 保留不动、之后不再读取（权限收紧为仅本人可读写），界面会提示导入来源。旧文件有语法错误时按默认配置运行，并提示用导入命令修复。
-- **升级后重启后台和界面**：升级后重启后台服务（安装脚本会自动执行；用软件包升级时手动执行 `systemctl --user restart proxyone.service`），并退出后重新打开界面。升级前就在运行的旧版界面、或尚未重启的旧版后台，会因协议版本不一致被限制为只读（界面有提示），直到重启。
+- **升级后重启后台和界面**：升级后重启后台服务（安装脚本会自动重启；若服务此前被用户禁用则保持禁用，需手动启动；用软件包升级时手动执行 `systemctl --user restart proxyone.service`），并退出后重新打开界面。升级前就在运行的旧版界面、或尚未重启的旧版后台，会因协议版本不一致被限制为只读（界面有提示），直到重启。
 - **降级到旧版**：旧版读取的仍是保留下来的 `config.toml`，看不到升级后的改动；降级前先用 `--export-config` 导出，需要时用它覆盖保留的 `config.toml`。
 - **用户配置目录**：Windows 为 `%LOCALAPPDATA%\proxyone`，Linux 为 `$XDG_CONFIG_HOME/proxyone`（默认 `~/.config/proxyone`）。
 - **数据目录**（状态文件、日志）：Windows 同配置目录，Linux 为 `$XDG_DATA_HOME/proxyone`（默认 `~/.local/share/proxyone`）。

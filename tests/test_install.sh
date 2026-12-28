@@ -11,8 +11,9 @@ trap 'rm -rf "$WORK"' EXIT
 export HOME="$WORK/home"
 export XDG_CONFIG_HOME="$WORK/xdg-config"
 export XDG_DATA_HOME="$WORK/xdg"
+export XDG_STATE_HOME="$WORK/xdg-state"
 export XDG_RUNTIME_DIR="$WORK/runtime"
-mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
 export FAKE_SYSTEMCTL_LOG="$WORK/systemctl.log"
 : > "$FAKE_SYSTEMCTL_LOG"
 common_bin="$WORK/common-bin"
@@ -22,6 +23,14 @@ cat > "$common_bin/systemctl" <<'FAKE'
 printf '%s\n' "$*" >> "${FAKE_SYSTEMCTL_LOG:-/dev/null}"
 case " $* " in
   *" is-enabled proxyone-headless.service "*) exit 1 ;;
+  *" is-enabled proxyone.service "*)
+    enabled_state="${FAKE_SERVICE_ENABLED:-enabled}"
+    printf '%s\n' "$enabled_state"
+    [ "$enabled_state" = "enabled" ] && exit 0 || exit 1
+    ;;
+  *" is-active --quiet proxyone.service "*)
+    [ "${FAKE_SERVICE_ACTIVE:-1}" = "1" ] && exit 0 || exit 3
+    ;;
 esac
 exit 0
 FAKE
@@ -116,8 +125,15 @@ check "清单目录权限 0700" test "$(stat -c %a "$(dirname "$manifest_default
 check "清单文件权限 0644" test "$(stat -c %a "$manifest_default")" = "644"
 check "输出包含插件支持组件路径" grep -qF "插件支持组件: $dest/bin/proxyone-nmh" "$WORK/out1"
 check "输出包含 Chrome Host 清单路径" grep -qF "Chrome Host 清单: $manifest_default" "$WORK/out1"
-check "卸载提示包含 proxyone-nmh" grep -qF "rm -f $dest/bin/proxyone-nmh" "$WORK/out1"
-check "卸载提示包含 Chrome Host 清单路径" grep -qF "rm -f $manifest_default" "$WORK/out1"
+check "输出包含 --uninstall 卸载提示" grep -qF "install.sh --uninstall" "$WORK/out1"
+check "输出包含安装记录路径" grep -qF "安装记录: $XDG_STATE_HOME/proxyone/install-record" "$WORK/out1"
+record_default="$XDG_STATE_HOME/proxyone/install-record"
+check "已写入用户级安装记录" test -f "$record_default"
+check "安装记录包含安装目录" grep -qF "INSTALL_DIR=$dest/bin" "$record_default"
+check "安装记录包含 PREFIX" grep -qF "PREFIX=$dest" "$record_default"
+check "安装记录包含桌面项路径" grep -qF "DESKTOP_FILE=$XDG_DATA_HOME/applications/proxyone.desktop" "$record_default"
+check "安装记录包含 systemd unit 路径" grep -qF "UNIT_FILE=$XDG_CONFIG_HOME/systemd/user/proxyone.service" "$record_default"
+check "安装记录包含 Chrome Host 清单路径" grep -qF "MANIFEST=$manifest_default" "$record_default"
 
 # ---------------------------------------------------------------- 用例 1b: 桌面项（launcher 可搜索）
 desktop="$WORK/xdg/applications/proxyone.desktop"
@@ -185,6 +201,10 @@ check "--help 说明 --prefix" grep -q -- "--prefix" "$WORK/out6"
 check "--help 说明 --no-setcap" grep -q -- "--no-setcap" "$WORK/out6"
 check "--help 说明 --no-service" grep -q -- "--no-service" "$WORK/out6"
 check "--help 说明 --no-browser" grep -q -- "--no-browser" "$WORK/out6"
+check "--help 说明 --uninstall" grep -q -- "--uninstall" "$WORK/out6"
+check "--help 说明 --purge" grep -q -- "--purge" "$WORK/out6"
+bash "$SCRIPT" --purge > "$WORK/out6p" 2>&1
+check "--purge 未配合 --uninstall 时退出码非 0" test $? -ne 0
 
 # ---------------------------------------------------------------- 用例 4a: 相对 --prefix 仍写绝对 path + CHROME_CONFIG_HOME 生效
 dir="$WORK/fixture1"
@@ -276,6 +296,7 @@ PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" --no-setcap
 rc=$?
 check "检测旧服务时安装仍退出 0" test "$rc" -eq 0
 check "输出提示旧 proxyone-headless.service 迁移" grep -q "proxyone-headless.service" "$WORK/out5c"
+check "旧服务存在时提示本次升级未重启后台服务" grep -q "本次升级未重启后台服务" "$WORK/out5c"
 check "旧服务存在时不自动 enable 新服务" bash -c "! grep -q 'enable proxyone.service' '$FAKE_SYSTEMCTL_LOG'"
 check "旧服务存在时不自动 restart 新服务" bash -c "! grep -q 'restart proxyone.service' '$FAKE_SYSTEMCTL_LOG'"
 check "旧服务存在时仍生成新 unit" grep -qF "ExecStart=\"$dest/bin/proxyone\" --daemon" "$XDG_CONFIG_HOME/systemd/user/proxyone.service"
@@ -287,7 +308,143 @@ dir="$WORK/fixture1"; dest="$WORK/dest5d"
 FAKE_LINGER="Linger=no" PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest" --no-setcap > "$WORK/out5d" 2>&1
 check "Linger=no 时输出 enable-linger 提示" grep -q "enable-linger" "$WORK/out5d"
 
-# ---------------------------------------------------------------- 用例 6: 真实 GitHub latest 下载（可达时执行）
+# ---------------------------------------------------------------- 用例 6: 覆盖升级、运行中 GUI 提示与原子替换
+dir_v2="$WORK/fixture-v2"; make_fixture "$dir_v2"
+printf '#!/bin/sh\necho fixture-v2\n' > "$dir_v2/proxyone-linux-x64"
+chmod +x "$dir_v2/proxyone-linux-x64"
+(cd "$dir_v2" && sha256sum proxyone-linux-x64 > proxyone-linux-x64.sha256)
+dest_up="$WORK/dest-upgrade"; env_up="$WORK/env-upgrade"
+mkdir -p "$env_up/config" "$env_up/data" "$env_up/state" "$env_up/chrome"
+XDG_CONFIG_HOME="$env_up/config" XDG_DATA_HOME="$env_up/data" XDG_STATE_HOME="$env_up/state" \
+  CHROME_CONFIG_HOME="$env_up/chrome" PROXYONE_DOWNLOAD_BASE="file://$dir" \
+  bash "$SCRIPT" --prefix "$dest_up" --no-setcap --no-service > "$WORK/out6-1" 2>&1
+check "升级前首次安装退出码 0" test $? -eq 0
+# 用一个真实 ELF 进程模拟正在运行的旧 GUI（脚本假件是 shell 脚本，/proc/exe 指向解释器）。
+cp "$(command -v sleep)" "$dest_up/bin/proxyone"
+"$dest_up/bin/proxyone" 30 &
+gui_pid=$!
+sleep 0.2
+XDG_CONFIG_HOME="$env_up/config" XDG_DATA_HOME="$env_up/data" XDG_STATE_HOME="$env_up/state" \
+  CHROME_CONFIG_HOME="$env_up/chrome" PROXYONE_DOWNLOAD_BASE="file://$dir_v2" \
+  bash "$SCRIPT" --prefix "$dest_up" --no-setcap --no-service > "$WORK/out6-2" 2>&1
+rc=$?
+kill "$gui_pid" 2>/dev/null || true
+wait "$gui_pid" 2>/dev/null || true
+check "覆盖升级退出码 0" test "$rc" -eq 0
+check "升级后二进制内容为新版本" test "$("$dest_up/bin/proxyone")" = "fixture-v2"
+check "升级检测到运行中的旧 GUI 并提示手动重启" grep -q "桌面界面仍在运行" "$WORK/out6-2"
+check "升级提示完全退出后重新打开" grep -q "请完全退出后重新打开" "$WORK/out6-2"
+check "原子替换后无临时文件残留" bash -c "! find '$dest_up/bin' -maxdepth 1 -name '.proxyone.new.*' | grep -q ."
+
+# ---------------------------------------------------------------- 用例 6b: --no-setcap 升级旧带 TUN 能力文件给出丢失警告
+cap_bin="$WORK/cap-bin"; mkdir -p "$cap_bin"
+cat > "$cap_bin/getcap" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s cap_net_admin,cap_net_raw=eip\n' "${1:-}"
+FAKE
+chmod +x "$cap_bin/getcap"
+dest_cap="$WORK/dest-cap"; env_cap="$WORK/env-cap"
+mkdir -p "$dest_cap/bin" "$env_cap/config" "$env_cap/data" "$env_cap/state"
+printf '#!/bin/sh\necho old\n' > "$dest_cap/bin/proxyone"; chmod +x "$dest_cap/bin/proxyone"
+PATH="$cap_bin:$PATH" XDG_CONFIG_HOME="$env_cap/config" XDG_DATA_HOME="$env_cap/data" \
+  XDG_STATE_HOME="$env_cap/state" PROXYONE_DOWNLOAD_BASE="file://$dir" \
+  bash "$SCRIPT" --prefix "$dest_cap" --no-setcap --no-service --no-browser > "$WORK/out6b" 2>&1
+rc=$?
+check "--no-setcap 覆盖旧带 cap 文件退出码 0" test "$rc" -eq 0
+check "--no-setcap 升级提示旧 TUN 能力已清除" grep -q "旧文件原有的 TUN 能力已随替换清除" "$WORK/out6b"
+
+# ---------------------------------------------------------------- 用例 6c: 已禁用服务升级时保持禁用
+dest_dis="$WORK/dest-disabled"; env_dis="$WORK/env-disabled"
+mkdir -p "$env_dis/config/systemd/user" "$env_dis/data" "$env_dis/state"
+printf '[Unit]\nDescription=old\n' > "$env_dis/config/systemd/user/proxyone.service"
+: > "$FAKE_SYSTEMCTL_LOG"
+FAKE_SERVICE_ENABLED=disabled FAKE_SERVICE_ACTIVE=0 \
+  XDG_CONFIG_HOME="$env_dis/config" XDG_DATA_HOME="$env_dis/data" XDG_STATE_HOME="$env_dis/state" \
+  PROXYONE_DOWNLOAD_BASE="file://$dir" bash "$SCRIPT" --prefix "$dest_dis" --no-setcap --no-browser > "$WORK/out6c" 2>&1
+rc=$?
+check "已禁用服务升级退出码 0" test "$rc" -eq 0
+check "已禁用服务升级后不自动 enable" bash -c "! grep -q -- '--user enable proxyone.service' '$FAKE_SYSTEMCTL_LOG'"
+check "已禁用且未运行的升级不自动 restart" bash -c "! grep -q -- '--user restart proxyone.service' '$FAKE_SYSTEMCTL_LOG'"
+check "保持禁用时 unit 已更新 ExecStart" grep -qF "ExecStart=\"$dest_dis/bin/proxyone\" --daemon" "$env_dis/config/systemd/user/proxyone.service"
+check "输出说明服务保持禁用" grep -q "禁用" "$WORK/out6c"
+
+# ---------------------------------------------------------------- 用例 6d: --no-service 升级时提示手动重启正在运行的服务
+dest_ns="$WORK/dest-nosvc"; env_ns="$WORK/env-nosvc"
+mkdir -p "$env_ns/config/systemd/user" "$env_ns/data" "$env_ns/state"
+printf '[Unit]\nDescription=old\n' > "$env_ns/config/systemd/user/proxyone.service"
+: > "$FAKE_SYSTEMCTL_LOG"
+FAKE_SERVICE_ACTIVE=1 XDG_CONFIG_HOME="$env_ns/config" XDG_DATA_HOME="$env_ns/data" \
+  XDG_STATE_HOME="$env_ns/state" PROXYONE_DOWNLOAD_BASE="file://$dir" \
+  bash "$SCRIPT" --prefix "$dest_ns" --no-setcap --no-service --no-browser > "$WORK/out6d" 2>&1
+rc=$?
+check "--no-service 升级退出码 0" test "$rc" -eq 0
+check "--no-service 检测到运行中旧服务并提示手动重启" grep -q "正在运行旧版本" "$WORK/out6d"
+check "--no-service 提示 restart 命令" grep -q "systemctl --user restart proxyone.service" "$WORK/out6d"
+
+# ---------------------------------------------------------------- 用例 6e: 拒绝 sudo 整体运行（用户边界隔离）
+fake_id_bin="$WORK/fake-id-bin"; mkdir -p "$fake_id_bin"
+cat > "$fake_id_bin/id" <<'FAKE'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-u" ]; then printf '0\n'; exit 0; fi
+exec /usr/bin/id "$@"
+FAKE
+chmod +x "$fake_id_bin/id"
+dest_sudo="$WORK/dest-sudo"
+PATH="$fake_id_bin:$PATH" SUDO_USER=alice PROXYONE_DOWNLOAD_BASE="file://$dir" \
+  bash "$SCRIPT" --system > "$WORK/out6e" 2>&1
+rc=$?
+check "sudo 整体运行被拒绝（退出码非 0）" test "$rc" -ne 0
+check "sudo 拒绝提示以普通用户运行" grep -q "请勿使用 sudo 运行整个安装脚本" "$WORK/out6e"
+check "sudo 拒绝时不落盘二进制" test ! -e "$dest_sudo/bin/proxyone"
+
+# ---------------------------------------------------------------- 用例 7: 按安装记录卸载（保留用户数据）
+dest_un="$WORK/dest-uninstall"; env_un="$WORK/env-uninstall"
+mkdir -p "$env_un/config" "$env_un/data" "$env_un/state" "$env_un/chrome"
+XDG_CONFIG_HOME="$env_un/config" XDG_DATA_HOME="$env_un/data" XDG_STATE_HOME="$env_un/state" \
+  CHROME_CONFIG_HOME="$env_un/chrome" PROXYONE_DOWNLOAD_BASE="file://$dir" \
+  bash "$SCRIPT" --prefix "$dest_un" --no-setcap > "$WORK/out7-1" 2>&1
+check "卸载用例安装退出码 0" test $? -eq 0
+manifest_un="$env_un/chrome/google-chrome/NativeMessagingHosts/com.zhuchentong.proxyone.json"
+unit_un="$env_un/config/systemd/user/proxyone.service"
+desktop_un="$env_un/data/applications/proxyone.desktop"
+record_un="$env_un/state/proxyone/install-record"
+mkdir -p "$env_un/data/proxyone"
+printf 'keep-me\n' > "$env_un/data/proxyone/config.db"
+: > "$FAKE_SYSTEMCTL_LOG"
+XDG_CONFIG_HOME="$env_un/config" XDG_DATA_HOME="$env_un/data" XDG_STATE_HOME="$env_un/state" \
+  CHROME_CONFIG_HOME="$env_un/chrome" bash "$SCRIPT" --uninstall > "$WORK/out7-2" 2>&1
+rc=$?
+check "按安装记录卸载退出码 0" test "$rc" -eq 0
+check "卸载删除主程序" test ! -e "$dest_un/bin/proxyone"
+check "卸载删除插件支持组件" test ! -e "$dest_un/bin/proxyone-nmh"
+check "卸载删除桌面项" test ! -e "$desktop_un"
+check "卸载删除 systemd unit" test ! -e "$unit_un"
+check "卸载删除 Chrome Host 清单" test ! -e "$manifest_un"
+check "卸载删除安装记录" test ! -e "$record_un"
+check "卸载保留用户数据目录" test -f "$env_un/data/proxyone/config.db"
+check "卸载输出说明保留用户数据" grep -q "已保留用户数据目录" "$WORK/out7-2"
+check "卸载停止并禁用 systemd 用户服务" grep -q -- "--user disable --now proxyone.service" "$FAKE_SYSTEMCTL_LOG"
+
+# ---------------------------------------------------------------- 用例 7b: --uninstall --purge 删除用户数据
+dest_pg="$WORK/dest-purge"; env_pg="$WORK/env-purge"
+mkdir -p "$env_pg/config" "$env_pg/data" "$env_pg/state"
+XDG_CONFIG_HOME="$env_pg/config" XDG_DATA_HOME="$env_pg/data" XDG_STATE_HOME="$env_pg/state" \
+  PROXYONE_DOWNLOAD_BASE="file://$dir" \
+  bash "$SCRIPT" --prefix "$dest_pg" --no-setcap --no-service --no-browser > "$WORK/out7b-1" 2>&1
+check "purge 用例安装退出码 0" test $? -eq 0
+mkdir -p "$env_pg/data/proxyone" "$env_pg/config/proxyone"
+printf 'db\n' > "$env_pg/data/proxyone/config.db"
+printf 'legacy\n' > "$env_pg/config/proxyone/config.toml"
+XDG_CONFIG_HOME="$env_pg/config" XDG_DATA_HOME="$env_pg/data" XDG_STATE_HOME="$env_pg/state" \
+  bash "$SCRIPT" --uninstall --purge > "$WORK/out7b-2" 2>&1
+rc=$?
+check "--uninstall --purge 退出码 0" test "$rc" -eq 0
+check "purge 删除用户数据目录" test ! -e "$env_pg/data/proxyone"
+check "purge 删除用户配置目录" test ! -e "$env_pg/config/proxyone"
+check "purge 仍删除主程序" test ! -e "$dest_pg/bin/proxyone"
+check "purge 删除安装记录" test ! -e "$env_pg/state/proxyone/install-record"
+
+# ---------------------------------------------------------------- 用例 8: 真实 GitHub latest 下载（可达时执行）
 if [ "${SKIP_NETWORK:-0}" = "1" ]; then
   printf 'skip - 真实下载用例（SKIP_NETWORK=1）\n'
 elif curl -fsS -m 10 -o /dev/null https://github.com >/dev/null 2>&1; then
