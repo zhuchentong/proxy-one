@@ -288,24 +288,30 @@ mod tests {
         let spec = spec.unwrap();
         assert!(!spec.auto_bypass_direct);
         assert!(
-            spec.bypass_prefixes
-                .contains(&"10.66.0.0/24".parse().unwrap())
-        );
-        assert!(
             !spec
                 .bypass_prefixes
                 .contains(&"198.18.0.0/16".parse().unwrap())
         );
-        // 紧邻默认池外沿的 /16 与 198.18.0.0/15 不相交，保留
-        assert!(
-            spec.bypass_prefixes
-                .contains(&"198.20.0.0/16".parse().unwrap())
-        );
         assert!(spec.is_fake_ip(&Ipv4Addr::new(198, 18, 0, 1)));
         assert!(warnings.iter().any(|w| w.contains("fake-IP 池")));
         assert!(warnings.iter().any(|w| w.contains("198.18.0.0/16")));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                spec.bypass_prefixes
+                    .contains(&"10.66.0.0/24".parse().unwrap())
+            );
+            // 紧邻默认池外沿的 /16 与 198.18.0.0/15 不相交，保留
+            assert!(
+                spec.bypass_prefixes
+                    .contains(&"198.20.0.0/16".parse().unwrap())
+            );
+        }
         #[cfg(target_os = "windows")]
-        assert!(spec.bypass_prefixes.is_empty());
+        assert!(
+            spec.bypass_prefixes.is_empty(),
+            "Windows 仅接受 /32，非 /32 CIDR 应被告警忽略"
+        );
     }
 
     #[test]
