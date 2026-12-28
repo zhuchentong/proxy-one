@@ -1,6 +1,7 @@
 //! 出站路由：转发规则（代理/直连/CF 优选）→ gfwlist → GeoData → 上游优先级链。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,11 +30,146 @@ pub enum ConnectError {
 ///
 /// TUN 的 virtual DNS 给每个域名分配一个池内假地址，映射只保留一段时间。应用
 /// 用到超过保留期的缓存时，连接以字面 fake-IP 到达引擎，真实域名已无从得知。
+/// 热路径使用预解析的池，避免每条连接重新解析配置里的 CIDR。
+pub(crate) fn is_stale_fake_ip_in_pool(host: &str, pool: &cidr::Ipv4Cidr) -> bool {
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| pool.contains(&ip))
+}
+
+#[cfg(test)]
 pub(crate) fn is_stale_fake_ip(cfg: &crate::config::Config, host: &str) -> bool {
-    host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
-        crate::platform::tun_routes_spec::fake_ip_pool_from_config(&cfg.tun.fake_ip_pool)
-            .contains(&ip)
-    })
+    let pool = crate::platform::tun_routes_spec::fake_ip_pool_from_config(&cfg.tun.fake_ip_pool);
+    is_stale_fake_ip_in_pool(host, &pool)
+}
+
+/// 编译后的规则表与版本号一起使用的快照。
+///
+/// `rules` 保留完整规则（含禁用项），`index` 只记录启用规则的匹配桶。两者
+/// 在构建后不可变；规则热更新时整体替换，因此查询不需要额外加锁或校验版本。
+#[derive(Debug, Clone)]
+pub struct RuleSet {
+    rules: Arc<Vec<RouteRule>>,
+    index: RuleIndex,
+}
+
+impl RuleSet {
+    pub fn new(rules: Vec<RouteRule>) -> Self {
+        Self::from_arc(Arc::new(rules))
+    }
+
+    pub fn from_arc(rules: Arc<Vec<RouteRule>>) -> Self {
+        let index = RuleIndex::compile(&rules);
+        Self { rules, index }
+    }
+
+    pub fn rules(&self) -> &[RouteRule] {
+        &self.rules
+    }
+
+    pub fn rules_arc(&self) -> &Arc<Vec<RouteRule>> {
+        &self.rules
+    }
+
+    /// host 必须已由 [`normalize_host`] 归一化。
+    pub(crate) fn match_rule_normalized(&self, host: &str, port: u16) -> Option<usize> {
+        self.index.match_rule(host, port, &self.rules)
+    }
+}
+
+/// 规则匹配索引：按模式形态分桶，查询时只检查可能命中的规则。
+///
+/// - 普通模式（精确匹配或裸域后缀）放入 `suffix`；
+/// - `*.domain` 单独放入 `star_suffix`，只匹配真子域、不匹配 apex；
+/// - 尾部 `*` 模式放入 `prefix`，按规则顺序保留，查询时检查 `starts_with`。
+///
+/// 桶内下标升序，查询取所有命中桶中的最小下标，保持 first-match 语义。
+#[derive(Debug, Default, Clone)]
+struct RuleIndex {
+    suffix: HashMap<String, Vec<usize>>,
+    star_suffix: HashMap<String, Vec<usize>>,
+    prefix: Vec<(String, usize)>,
+}
+
+impl RuleIndex {
+    fn compile(rules: &[RouteRule]) -> Self {
+        let mut index = Self::default();
+        for (idx, rule) in rules.iter().enumerate() {
+            if !rule.enabled {
+                continue;
+            }
+            let pattern = normalize_host(&rule.host);
+            let pattern = pattern.as_ref();
+            if pattern.is_empty() {
+                continue;
+            }
+            if let Some(domain) = pattern.strip_prefix("*.") {
+                index
+                    .star_suffix
+                    .entry(domain.to_string())
+                    .or_default()
+                    .push(idx);
+            } else if let Some(prefix) = pattern.strip_suffix('*') {
+                index.prefix.push((prefix.to_string(), idx));
+            } else {
+                index
+                    .suffix
+                    .entry(pattern.to_string())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        index
+    }
+
+    fn match_rule(&self, host: &str, port: u16, rules: &[RouteRule]) -> Option<usize> {
+        if host.is_empty() {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        if let Some(bucket) = self.suffix.get(host) {
+            consider_bucket(bucket, port, rules, &mut best);
+        }
+        // 枚举每个 '.' 之后的真后缀：普通后缀模式与 *.domain 都只看这些后缀
+        // （*.domain 不看完整 host，因此不会命中 apex）。
+        for (dot, _) in host.match_indices('.') {
+            let suffix = &host[dot + 1..];
+            if let Some(bucket) = self.suffix.get(suffix) {
+                consider_bucket(bucket, port, rules, &mut best);
+            }
+            if let Some(bucket) = self.star_suffix.get(suffix) {
+                consider_bucket(bucket, port, rules, &mut best);
+            }
+        }
+        // prefix 按下标升序存放；一旦下标不优于当前答案即可停止。
+        for (prefix, idx) in &self.prefix {
+            if best.is_some_and(|b| *idx >= b) {
+                break;
+            }
+            if host.starts_with(prefix) && port_matches(rules, *idx, port) {
+                best = Some(*idx);
+                break;
+            }
+        }
+        best
+    }
+}
+
+fn consider_bucket(bucket: &[usize], port: u16, rules: &[RouteRule], best: &mut Option<usize>) {
+    for &idx in bucket {
+        if best.is_some_and(|b| idx >= b) {
+            break;
+        }
+        if port_matches(rules, idx, port) {
+            *best = Some(idx);
+            break;
+        }
+    }
+}
+
+fn port_matches(rules: &[RouteRule], idx: usize, port: u16) -> bool {
+    rules
+        .get(idx)
+        .is_some_and(|rule| rule.port.is_none_or(|p| p == port))
 }
 
 /// 纯函数：给定按配置顺序排列的优先级、状态与启停标记，产出本连接的候选尝试顺序。
@@ -274,11 +410,12 @@ fn resolve_upstream(ctx: &Arc<EngineCtx>, name: &str) -> Option<usize> {
         return None;
     }
     // 已停用的上游视同不存在：规则回退到优先级链
-    ctx.cfg
-        .upstreams
-        .iter()
-        .enumerate()
-        .position(|(i, u)| u.name == name && ctx.state.upstream_enabled(i))
+    ctx.upstream_by_name
+        .get(name)
+        .into_iter()
+        .flatten()
+        .copied()
+        .find(|&i| ctx.state.upstream_enabled(i))
 }
 
 /// 尝试一个上游；失败时完成标记 DOWN / 触发健康检查并返回错误描述。
@@ -303,7 +440,7 @@ async fn try_upstream(
     match upstream::dial(ctx, i, host, port).await {
         Ok(s) => {
             ctx.state.record_conn(i);
-            if ctx.state.set_active(&name) {
+            if ctx.state.set_active_idx(i) {
                 ctx.log(
                     LogLevel::Ok,
                     format!("🔀 使用上游 [{name}] 服务 {host}:{port}"),
@@ -358,7 +495,7 @@ async fn connect_chain(
         return dial_direct(ctx, proto, host, port).await;
     }
     let mut errs: Vec<String> = Vec::new();
-    for i in ctx.candidates() {
+    for i in ctx.candidates().iter().copied() {
         if Some(i) == skip {
             continue;
         }
@@ -410,14 +547,14 @@ struct Selection<'a> {
     normalized_host: Cow<'a, str>,
     rule_idx: Option<usize>,
     direct_without_rule: bool,
-    split: Option<SplitDecision>,
+    split: Option<Arc<SplitDecision>>,
     verdict: Verdict,
 }
 
 /// 用一份规则快照完成一次完整选路判定（规则 → 零上游 → 自动分流）。
 fn select_route<'a>(
     ctx: &EngineCtx,
-    rules: &[RouteRule],
+    rules: &RuleSet,
     host: &'a str,
     port: u16,
     split: Option<&SplitMatcher>,
@@ -426,11 +563,12 @@ fn select_route<'a>(
     let rule_idx = if normalized_host.is_empty() {
         None
     } else {
-        match_rule_normalized(normalized_host.as_ref(), port, rules)
-            .filter(|&i| rules[i].action != RouteAction::Unknown)
+        rules
+            .match_rule_normalized(normalized_host.as_ref(), port)
+            .filter(|&i| rules.rules()[i].action != RouteAction::Unknown)
     };
     if let Some(ri) = rule_idx {
-        let rule = &rules[ri];
+        let rule = &rules.rules()[ri];
         return Selection {
             normalized_host,
             rule_idx: Some(ri),
@@ -482,7 +620,7 @@ pub async fn connect_target(
     host: &str,
     port: u16,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
-    let (rules, _) = ctx.rules.snapshot();
+    let (rules, _) = ctx.rules.snapshot_set();
     let selection = select_route(ctx, &rules, host, port, Some(&ctx.split));
     connect_target_with(ctx, proto, host, port, &rules, &selection).await
 }
@@ -493,13 +631,14 @@ async fn connect_target_with(
     proto: &str,
     host: &str,
     port: u16,
-    rules: &[RouteRule],
+    rules: &RuleSet,
     selection: &Selection<'_>,
 ) -> Result<(Route, PrefixedStream), ConnectError> {
+    let rule_slice = rules.rules();
     // TUN 期间以字面 fake-IP 到达 = virtual DNS 的映射已过期：真实域名已无从得知。
     // 直连会连到一个不存在的地址；转给上游则上游替我们去连它，再被逐流拦截
     // 误判成上游出站、豁免成黑洞路由。立即拒绝，应用随之重新解析。
-    if super::egress::bypass_active() && is_stale_fake_ip(&ctx.cfg, host) {
+    if super::egress::bypass_active() && is_stale_fake_ip_in_pool(host, &ctx.fake_ip_pool) {
         return Err(ConnectError::Rejected(format!(
             "fake-IP {host} 无域名映射（应用缓存了过期的解析结果）"
         )));
@@ -516,7 +655,7 @@ async fn connect_target_with(
     }
     let _ = &selection.normalized_host;
     if let Some(ri) = selection.rule_idx {
-        let rule = &rules[ri];
+        let rule = &rule_slice[ri];
         if rule.action != RouteAction::Unknown {
             ctx.state.record_rule_hit(ri);
         }
@@ -632,7 +771,7 @@ pub async fn connect_tracked(
     host: &str,
     port: u16,
 ) -> Result<Connected, ConnectError> {
-    let (rules, version) = ctx.rules.snapshot();
+    let (rules, version) = ctx.rules.snapshot_set();
     let selection = select_route(ctx, &rules, host, port, Some(&ctx.split));
     let verdict = selection.verdict.clone();
     let (route, stream) = connect_target_with(ctx, proto, host, port, &rules, &selection).await?;
@@ -661,6 +800,22 @@ pub(super) fn effective_rule<'a>(
     match_rule(host, port, rules)
         .filter(|&i| rules[i].action != RouteAction::Unknown)
         .map(|i| (i, &rules[i]))
+}
+
+/// 使用已编译索引的 [`effective_rule`]；host 在内部只归一化一次。
+pub(super) fn effective_rule_set<'a>(
+    rules: &'a RuleSet,
+    host: &str,
+    port: u16,
+) -> Option<(usize, &'a RouteRule)> {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return None;
+    }
+    rules
+        .match_rule_normalized(host.as_ref(), port)
+        .filter(|&i| rules.rules()[i].action != RouteAction::Unknown)
+        .map(|i| (i, &rules.rules()[i]))
 }
 
 /// 与 [`plan_route`] 相同，但按给定的一份规则表判定（规则表可以热更新）。
@@ -718,7 +873,38 @@ pub fn plan_route_with_upstreams(
         return RoutePlan::Split {
             action: decision.action,
             source: decision.source,
-            detail: decision.detail,
+            detail: decision.detail.clone(),
+        };
+    }
+    RoutePlan::Chain
+}
+
+/// 同 [`plan_route_with_upstreams`]，但使用已编译规则索引的 [`RuleSet`]。
+pub fn plan_route_with_set(
+    rules: &RuleSet,
+    cfg: &crate::config::Config,
+    split: Option<&SplitMatcher>,
+    has_upstream: bool,
+    host: &str,
+    port: u16,
+) -> RoutePlan {
+    if let Some((index, rule)) = effective_rule_set(rules, host, port) {
+        return RoutePlan::Rule {
+            index,
+            action: rule.action,
+        };
+    }
+    if !has_upstream {
+        return RoutePlan::DirectWithoutRule;
+    }
+    if cfg.split_routing.enabled
+        && let Some(split) = split
+        && let Some(decision) = split.decide(host)
+    {
+        return RoutePlan::Split {
+            action: decision.action,
+            source: decision.source,
+            detail: decision.detail.clone(),
         };
     }
     RoutePlan::Chain
@@ -883,7 +1069,7 @@ mod tests {
         let snap = ctx.state.snapshot();
         assert!(snap.upstreams.iter().all(|u| u.disabled));
         ctx.state.set_upstream_enabled(0, true);
-        assert_eq!(ctx.candidates(), vec![0]);
+        assert_eq!(ctx.candidates().as_ref(), &[0]);
         assert!(!ctx.state.snapshot().upstreams[0].disabled);
     }
 
@@ -941,6 +1127,113 @@ mod tests {
         off.enabled = false;
         let on = rule("a.com", RouteAction::Cf);
         assert_eq!(match_rule("a.com", 443, &[off, on]), Some(1));
+    }
+
+    #[test]
+    fn compiled_rule_index_matches_linear_matcher_on_edge_cases() {
+        let patterns = [
+            "example.com",
+            "*.example.com",
+            "*.test",
+            "a.b.test",
+            "Example.COM.",
+            "*.UPPER.test",
+            "foo*",
+            "*",
+            "x*y",
+            "127.*",
+            "1.2.3.4",
+            "*.",
+            "*..",
+            ".com",
+            "a..com",
+            "",
+        ];
+        let mut rules: Vec<RouteRule> = patterns
+            .iter()
+            .enumerate()
+            .map(|(i, pattern)| {
+                let mut r = rule(pattern, RouteAction::Direct);
+                r.port = match i % 4 {
+                    0 => None,
+                    1 => Some(443),
+                    2 => Some(8443),
+                    _ => Some(80),
+                };
+                r.enabled = i % 7 != 5;
+                r
+            })
+            .collect();
+        // 重复 pattern 与禁用规则混排，验证取最小下标而不是桶内任意一条。
+        let mut dup = rule("example.com", RouteAction::Proxy);
+        dup.port = Some(80);
+        rules.push(dup);
+        let mut off = rule("example.com", RouteAction::Cf);
+        off.enabled = false;
+        rules.push(off);
+
+        let hosts = [
+            "example.com",
+            "EXAMPLE.COM.",
+            "a.example.com",
+            "a.b.example.com",
+            "example.com.",
+            "example.com..",
+            "a.test",
+            "test",
+            "A.B.TEST",
+            "x.y.test",
+            "foo",
+            "foo.bar",
+            "xyz",
+            "anything",
+            "127.0.0.1",
+            "127.0.0.1:443",
+            "1.2.3.4",
+            ".com",
+            "a..com",
+            "",
+            "   ",
+            "[2001:db8::1]",
+        ];
+        let set = RuleSet::new(rules.clone());
+        for port in [22, 80, 443, 8443] {
+            for host in hosts {
+                let expected = match_rule(host, port, &rules);
+                let normalized = normalize_host(host);
+                let got = if normalized.is_empty() {
+                    None
+                } else {
+                    set.match_rule_normalized(normalized.as_ref(), port)
+                };
+                assert_eq!(got, expected, "host={host:?} port={port}");
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_cache_invalidates_on_status_and_enable_changes() {
+        let cfg = Config::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let store = Arc::new(StateStore::new(&cfg));
+        let ctx = EngineCtx::new(Arc::new(cfg.clone()), store.clone(), tx);
+        let before = ctx.candidates();
+
+        // 状态变化使该上游退到候选末尾，下一次读取必须重算。
+        store.update(0, |u| u.status = HealthStatus::Down);
+        let after = ctx.candidates();
+        assert_ne!(before, after);
+
+        // 停用/启用同样改变候选集合；重复设置不产生错误计数。
+        let epoch = store.route_epoch();
+        store.set_upstream_enabled(0, false);
+        let epoch_after = store.route_epoch();
+        assert!(epoch_after > epoch);
+        assert!(!ctx.candidates().contains(&0));
+        store.set_upstream_enabled(0, false);
+        assert_eq!(store.route_epoch(), epoch_after);
+        store.set_upstream_enabled(0, true);
+        assert_eq!(ctx.candidates().as_ref(), after.as_ref());
     }
 
     #[test]
@@ -1037,7 +1330,7 @@ mod tests {
 
         // 重新启用其中之一：候选里立刻有它
         ctx.state.set_upstream_enabled(0, true);
-        assert_eq!(ctx.candidates(), vec![0]);
+        assert_eq!(ctx.candidates().as_ref(), &[0]);
     }
 
     #[tokio::test]

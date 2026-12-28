@@ -3,7 +3,6 @@
 //! 数据面只做一次内存环写入和 `try_send`，文件 IO、控制台输出与格式化都在
 //! 独立写线程完成；队列满时丢弃并计数，绝不阻塞转发任务。
 
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -13,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::state::{LogEntry, LogLevel};
+use super::state::{LogEntry, LogLevel, LogsInner};
 
 /// 日志文件轮转阈值：超过后 `proxyone.log` 改名为 `proxyone.log.1` 重新开始。
 const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
@@ -36,7 +35,7 @@ pub(super) struct LogSink {
 }
 
 impl LogSink {
-    pub(super) fn new(dir: Option<PathBuf>, ring: Arc<Mutex<VecDeque<LogEntry>>>) -> Self {
+    pub(super) fn new(dir: Option<PathBuf>, ring: Arc<Mutex<LogsInner>>) -> Self {
         let (tx, rx) = sync_channel::<LogLine>(LOG_QUEUE_CAP);
         let dropped = Arc::new(AtomicU64::new(0));
         let dropped_thread = dropped.clone();
@@ -90,7 +89,7 @@ impl Drop for LogSink {
 fn writer_loop(
     rx: std::sync::mpsc::Receiver<LogLine>,
     dir: Option<PathBuf>,
-    ring: Arc<Mutex<VecDeque<LogEntry>>>,
+    ring: Arc<Mutex<LogsInner>>,
     dropped: Arc<AtomicU64>,
     console: bool,
 ) {
@@ -152,7 +151,7 @@ fn write_batch(writer: &mut FileWriter, batch: &[LogLine], console: bool) {
 
 fn flush_dropped(
     writer: &mut FileWriter,
-    ring: &Arc<Mutex<VecDeque<LogEntry>>>,
+    ring: &Arc<Mutex<LogsInner>>,
     dropped: &AtomicU64,
     console: bool,
 ) {
@@ -164,14 +163,11 @@ fn flush_dropped(
     let time = at.format("%H:%M:%S").to_string();
     let msg = format!("日志队列已满，丢弃 {n} 条日志（不影响转发）");
     if let Ok(mut ring) = ring.lock() {
-        ring.push_back(LogEntry {
+        ring.push(LogEntry {
             time: time.clone(),
             level: LogLevel::Warn,
             msg: msg.clone(),
         });
-        while ring.len() > super::state::LOG_CAP {
-            ring.pop_front();
-        }
     }
     let text = format!(
         "{} [{}] [{}] {}",
@@ -267,7 +263,6 @@ impl FileWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     #[test]
@@ -281,7 +276,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let ring = Arc::new(Mutex::new(VecDeque::new()));
+        let ring = Arc::new(Mutex::new(LogsInner::new(super::super::state::LOG_CAP)));
         let sink = LogSink::new(Some(dir.clone()), ring.clone());
         assert!(sink.try_send(LogLine {
             at: chrono::Local::now(),

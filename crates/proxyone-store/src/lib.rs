@@ -294,9 +294,9 @@ impl Store {
         write_settings(&tx, config)?;
         write_values(&tx, "upstreams", &json_upstreams(&config.upstreams)?)?;
         write_rules(&tx, &config.routes)?;
-        bump_revision(&tx)?;
+        let revision = bump_revision(&tx)?;
         tx.commit().map_err(sql)?;
-        self.revision()
+        Ok(revision)
     }
 
     /// 改设置段（主题、系统代理开关这类小改动）。规则与上游另有入口，不会被这里动到。
@@ -314,9 +314,9 @@ impl Store {
         config.routes = routes;
         config.upstreams = upstreams;
         write_settings(&tx, &config)?;
-        bump_revision(&tx)?;
+        let revision = bump_revision(&tx)?;
         tx.commit().map_err(sql)?;
-        Ok((config, self.revision()?))
+        Ok((config, revision))
     }
 
     pub fn rules(&mut self) -> Result<Vec<RouteRule>, StoreError> {
@@ -345,7 +345,7 @@ impl Store {
         base: u64,
     ) -> Result<Updated, StoreError> {
         let rule = rule.clone();
-        self.edit_rules(base, move |rules| {
+        self.edit_single_rule(base, index, move |rules| {
             check_index(rules, index)?;
             rules[index] = rule;
             Ok(())
@@ -377,11 +377,32 @@ impl Store {
         on: bool,
         base: u64,
     ) -> Result<Updated, StoreError> {
-        self.edit_rules(base, move |rules| {
+        self.edit_single_rule(base, index, move |rules| {
             check_index(rules, index)?;
             rules[index].enabled = on;
             Ok(())
         })
+    }
+
+    /// 只更新一条规则的行（启用切换、单条编辑），避免整表 DELETE/重插。
+    fn edit_single_rule(
+        &mut self,
+        base: u64,
+        index: usize,
+        edit: impl FnOnce(&mut Vec<RouteRule>) -> Result<(), StoreError>,
+    ) -> Result<Updated, StoreError> {
+        let tx = self.write_tx(Some(base))?;
+        let mut rules = read_rules(&tx)?;
+        edit(&mut rules)?;
+        let value = encode_rule(&rules[index])?;
+        tx.execute(
+            "UPDATE rules SET value = ?1 WHERE position = ?2",
+            params![value, index as i64],
+        )
+        .map_err(sql)?;
+        let revision = bump_revision(&tx)?;
+        tx.commit().map_err(sql)?;
+        Ok(Updated { rules, revision })
     }
 
     fn edit_rules(
@@ -393,12 +414,9 @@ impl Store {
         let mut rules = read_rules(&tx)?;
         edit(&mut rules)?;
         write_rules(&tx, &rules)?;
-        bump_revision(&tx)?;
+        let revision = bump_revision(&tx)?;
         tx.commit().map_err(sql)?;
-        Ok(Updated {
-            rules,
-            revision: self.revision()?,
-        })
+        Ok(Updated { rules, revision })
     }
 
     pub fn notices(&self) -> Result<Vec<Notice>, StoreError> {
@@ -620,38 +638,52 @@ fn read_revision(tx: &Transaction<'_>) -> Result<u64, StoreError> {
     .map(|v| v.unwrap_or(0))
 }
 
-fn bump_revision(tx: &Transaction<'_>) -> Result<(), StoreError> {
+fn bump_revision(tx: &Transaction<'_>) -> Result<u64, StoreError> {
+    let current = read_revision(tx)?;
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| StoreError::BadData("配置版本号已溢出".into()))?;
     let used = tx
         .execute(
-            "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE name = 'revision'",
-            [],
+            "UPDATE meta SET value = ?1 WHERE name = 'revision'",
+            params![next.to_string()],
         )
         .map_err(sql)?;
     if used == 0 {
         return Err(StoreError::BadData("库里缺少配置版本号".into()));
     }
-    Ok(())
+    Ok(next)
 }
 
 fn write_settings(tx: &Transaction<'_>, config: &Config) -> Result<(), StoreError> {
-    for section in SETTINGS_SECTIONS {
-        tx.execute(
+    let existing: std::collections::HashMap<String, String> =
+        read_pairs(tx, "SELECT section, value FROM settings")?
+            .into_iter()
+            .collect();
+    let mut stmt = tx
+        .prepare(
             "INSERT INTO settings(section, value) VALUES(?1, ?2)
              ON CONFLICT(section) DO UPDATE SET value = excluded.value",
-            params![section, section_json(config, section)?],
         )
         .map_err(sql)?;
+    for section in SETTINGS_SECTIONS {
+        let value = section_json(config, section)?;
+        if existing.get(section) == Some(&value) {
+            continue;
+        }
+        stmt.execute(params![section, value]).map_err(sql)?;
     }
     Ok(())
+}
+
+fn encode_rule(rule: &RouteRule) -> Result<String, StoreError> {
+    serde_json::to_string(rule).map_err(|e| StoreError::BadData(format!("规则无法编码：{e}")))
 }
 
 fn write_rules(tx: &Transaction<'_>, rules: &[RouteRule]) -> Result<(), StoreError> {
     let values = rules
         .iter()
-        .map(|rule| {
-            serde_json::to_string(rule)
-                .map_err(|e| StoreError::BadData(format!("规则无法编码：{e}")))
-        })
+        .map(encode_rule)
         .collect::<Result<Vec<_>, _>>()?;
     write_values(tx, "rules", &values)
 }
@@ -670,9 +702,9 @@ fn write_values(tx: &Transaction<'_>, table: &str, values: &[String]) -> Result<
     let clear = format!("DELETE FROM {table}");
     tx.execute(&clear, []).map_err(sql)?;
     let insert = format!("INSERT INTO {table}(position, value) VALUES(?1, ?2)");
+    let mut stmt = tx.prepare(&insert).map_err(sql)?;
     for (position, value) in values.iter().enumerate() {
-        tx.execute(&insert, params![position as i64, value])
-            .map_err(sql)?;
+        stmt.execute(params![position as i64, value]).map_err(sql)?;
     }
     Ok(())
 }

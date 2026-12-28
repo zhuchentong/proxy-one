@@ -25,8 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use proxyone_core::IncidentalChange;
 use proxyone_core::config::{self, Config, RouteAction, RouteRule, SplitRouting};
 use proxyone_core::engine::{
-    EngineHandle, HealthStatus, LogEntry, Phase, RoutePlan, Snapshot, has_upstream,
-    plan_route_with_upstreams,
+    EngineHandle, HealthStatus, LogEntry, Phase, RoutePlan, RuleSet, Snapshot, has_upstream,
+    plan_route_with_set,
 };
 use proxyone_core::split::{SplitLoadReport, SplitMatcher, default_split_dir, update_split_data};
 use proxyone_core::store::{self, Boot, Updated};
@@ -130,22 +130,20 @@ struct Subscriber {
     writer: Arc<Mutex<LocalStream>>,
 }
 
-struct Shared {
-    daemon_instance: u64,
-    cache: Mutex<StateResponse>,
-    logs_cache: Mutex<LogsCache>,
-    timeline: Mutex<Vec<Vec<proxyone_protocol::TimelineCellWire>>>,
-    subscribers: Mutex<Vec<Subscriber>>,
-    update: Mutex<UpdateRuntime>,
-    split: Mutex<SplitRuntime>,
-    state_dirty: AtomicBool,
-    exit_requested: AtomicBool,
-    exit_code: AtomicI32,
-    shutdown_requested: AtomicBool,
-    next_sub_id: AtomicU64,
+/// 共享状态缓存：各字段按变化频率独立复用，GetState 只在锁内 clone Arc。
+struct CachedState {
+    initialized: bool,
+    runtime_view: Arc<RuntimeView>,
+    config: Arc<Config>,
+    rule_set: Arc<RuleSet>,
+    cfg_path: Arc<str>,
+    warnings: Arc<Vec<String>>,
+    notices: Arc<Vec<NoticeWire>>,
+    config_revision: u64,
+    log_epoch: u64,
 }
 
-impl Shared {
+impl CachedState {
     fn new(daemon_instance: u64, db_path: &Path) -> Self {
         let snapshot = Snapshot {
             phase: Phase::Stopped,
@@ -173,18 +171,40 @@ impl Shared {
             update: UpdateStatusWire::default(),
             split: SplitStatusWire::default(),
         };
-        let state = StateResponse {
-            runtime_view: view,
-            config: Config::default(),
-            cfg_path: db_path.to_string_lossy().into_owned(),
-            warnings: Vec::new(),
-            notices: Vec::new(),
+        Self {
+            initialized: false,
+            runtime_view: Arc::new(view),
+            config: Arc::new(Config::default()),
+            rule_set: Arc::new(RuleSet::new(Vec::new())),
+            cfg_path: Arc::from(db_path.to_string_lossy().into_owned()),
+            warnings: Arc::new(Vec::new()),
+            notices: Arc::new(Vec::new()),
             config_revision: 0,
             log_epoch: 1,
-        };
+        }
+    }
+}
+
+struct Shared {
+    daemon_instance: u64,
+    cache: Mutex<CachedState>,
+    logs_cache: Mutex<LogsCache>,
+    timeline: Mutex<Vec<Vec<proxyone_protocol::TimelineCellWire>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
+    update: Mutex<UpdateRuntime>,
+    split: Mutex<SplitRuntime>,
+    state_dirty: AtomicBool,
+    exit_requested: AtomicBool,
+    exit_code: AtomicI32,
+    shutdown_requested: AtomicBool,
+    next_sub_id: AtomicU64,
+}
+
+impl Shared {
+    fn new(daemon_instance: u64, db_path: &Path) -> Self {
         Self {
             daemon_instance,
-            cache: Mutex::new(state),
+            cache: Mutex::new(CachedState::new(daemon_instance, db_path)),
             logs_cache: Mutex::new(LogsCache::default()),
             timeline: Mutex::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
@@ -234,6 +254,9 @@ impl Shared {
     }
 
     fn broadcast(&self, msg: ServerMessage) {
+        if self.subscribers.lock().unwrap().is_empty() {
+            return;
+        }
         let Ok(mut line) = serde_json::to_string(&msg) else {
             return;
         };
@@ -315,6 +338,7 @@ fn overlap_len(old: &[LogEntry], new: &[LogEntry]) -> usize {
 /// `None` 或引擎没在运行时按配置本身判断。
 fn rule_lookup(
     cfg: &Config,
+    rules: &RuleSet,
     split: Option<&SplitMatcher>,
     live_upstream: Option<bool>,
     host: &str,
@@ -323,7 +347,7 @@ fn rule_lookup(
 ) -> RuleLookupWire {
     let has_upstream = live_upstream.unwrap_or_else(|| has_upstream(cfg));
     let (rule, action, source, detail) =
-        match plan_route_with_upstreams(&cfg.routes, cfg, split, has_upstream, host, port) {
+        match plan_route_with_set(rules, cfg, split, has_upstream, host, port) {
             RoutePlan::Rule { index, action } => {
                 (Some(index), action, Some("manual".to_string()), None)
             }
@@ -389,6 +413,7 @@ pub struct DaemonCore {
     logs_tracker: Vec<LogEntry>,
     log_seq: u64,
     logs_pending_reset: bool,
+    last_logs_revision: u64,
     sysproxy_on: bool,
     autostart: bool,
     tun_cap: bool,
@@ -468,6 +493,7 @@ impl DaemonCore {
             logs_tracker: Vec::new(),
             log_seq: 0,
             logs_pending_reset: true,
+            last_logs_revision: 0,
             sysproxy_on,
             autostart,
             tun_cap,
@@ -994,9 +1020,23 @@ impl DaemonCore {
 
     fn flush(&mut self, shared: &Shared, force_dirty: bool) {
         let now = Instant::now();
-        let raw = self.engine.snapshot();
-        let current_logs = raw.logs.clone();
-        self.sync_logs(shared, &current_logs);
+        let mut snapshot = self.engine.snapshot_without_logs();
+        // 日志仅在 revision 变化或强制重置时复制并同步，空闲 flush 不再克隆日志环。
+        let logs = if self.logs_pending_reset {
+            let (revision, entries) = self.engine.logs_snapshot();
+            self.last_logs_revision = revision;
+            Some(entries)
+        } else {
+            self.engine
+                .logs_snapshot_if_changed(self.last_logs_revision)
+                .map(|(revision, entries)| {
+                    self.last_logs_revision = revision;
+                    entries
+                })
+        };
+        if let Some(current_logs) = logs {
+            self.sync_logs(shared, &current_logs);
+        }
 
         let timeline_due = self
             .last_timeline_flush
@@ -1007,7 +1047,6 @@ impl DaemonCore {
             *shared.timeline.lock().unwrap() = wire;
         }
 
-        let mut snapshot = raw;
         snapshot.logs.clear();
         let update_wire = shared.update.lock().unwrap().wire();
         if self.last_update_wire.as_ref() != Some(&update_wire) {
@@ -1067,16 +1106,28 @@ impl DaemonCore {
             update: update_wire,
             split: split_wire,
         };
-        let state = StateResponse {
-            runtime_view: view,
-            config: self.config.clone(),
-            cfg_path: self.db_path_string(),
-            warnings: self.warnings.clone(),
-            notices: self.notices_cache.clone(),
-            config_revision: self.config_revision,
-            log_epoch: self.log_epoch,
-        };
-        *shared.cache.lock().unwrap() = state;
+        let cfg_path = self.db_path_string();
+        {
+            let mut cache = shared.cache.lock().unwrap();
+            let first = !cache.initialized;
+            cache.runtime_view = Arc::new(view);
+            if first || cache.config_revision != self.config_revision {
+                cache.config = Arc::new(self.config.clone());
+                cache.rule_set = Arc::new(RuleSet::new(self.config.routes.clone()));
+            }
+            cache.config_revision = self.config_revision;
+            if first || cache.warnings.as_slice() != self.warnings.as_slice() {
+                cache.warnings = Arc::new(self.warnings.clone());
+            }
+            if first || cache.notices.as_slice() != self.notices_cache.as_slice() {
+                cache.notices = Arc::new(self.notices_cache.clone());
+            }
+            if first || cache.cfg_path.as_ref() != cfg_path {
+                cache.cfg_path = Arc::from(cfg_path);
+            }
+            cache.log_epoch = self.log_epoch;
+            cache.initialized = true;
+        }
         if dirty {
             shared.mark_dirty();
         }
@@ -1816,12 +1867,18 @@ fn broadcast_loop(shared: Arc<Shared>) {
         if now.duration_since(last) < Duration::from_millis(100) {
             continue;
         }
+        // 无订阅者时不构建 StateEvent；保留 dirty 供新订阅者接入后及时推送。
+        if shared.subscribers.lock().unwrap().is_empty() {
+            continue;
+        }
         let dirty = shared.state_dirty.swap(false, Ordering::SeqCst);
         let due = now.duration_since(last) >= Duration::from_secs(1);
         if dirty || due {
             last = now;
             let view = shared.cache.lock().unwrap().runtime_view.clone();
-            shared.broadcast(ServerMessage::StateEvent { view });
+            shared.broadcast(ServerMessage::StateEvent {
+                view: (*view).clone(),
+            });
         }
     }
 }
@@ -1888,7 +1945,28 @@ fn handle_connection(
                 let _ = send_msg(&writer, &ServerMessage::Pong { id });
             }
             ClientMessage::GetState { id } => {
-                let state = shared.cache.lock().unwrap().clone();
+                let (view, config, cfg_path, warnings, notices, config_revision, log_epoch) = {
+                    let cache = shared.cache.lock().unwrap();
+                    (
+                        cache.runtime_view.clone(),
+                        cache.config.clone(),
+                        cache.cfg_path.clone(),
+                        cache.warnings.clone(),
+                        cache.notices.clone(),
+                        cache.config_revision,
+                        cache.log_epoch,
+                    )
+                };
+                // 锁外组装响应，避免深拷贝期间阻塞 flush / 广播线程。
+                let state = StateResponse {
+                    runtime_view: (*view).clone(),
+                    config: (*config).clone(),
+                    cfg_path: cfg_path.to_string(),
+                    warnings: (*warnings).clone(),
+                    notices: (*notices).clone(),
+                    config_revision,
+                    log_epoch,
+                };
                 let _ = send_msg(&writer, &ServerMessage::State { id, state });
             }
             ClientMessage::GetLogs { id } => {
@@ -1917,7 +1995,7 @@ fn handle_connection(
                 );
             }
             ClientMessage::RuleLookup { id, host, port } => {
-                let result = {
+                let (config, rules, engine_running, live_upstream) = {
                     let cache = shared.cache.lock().unwrap();
                     let engine_running = matches!(
                         cache.runtime_view.snapshot.phase,
@@ -1932,16 +2010,23 @@ fn handle_connection(
                             .iter()
                             .any(|u| !u.disabled)
                     });
-                    let matcher = shared.split.lock().unwrap().matcher.clone();
-                    rule_lookup(
-                        &cache.config,
-                        Some(&matcher),
-                        live_upstream,
-                        &host,
-                        port.unwrap_or(443),
+                    (
+                        cache.config.clone(),
+                        cache.rule_set.clone(),
                         engine_running,
+                        live_upstream,
                     )
                 };
+                let matcher = shared.split.lock().unwrap().matcher.clone();
+                let result = rule_lookup(
+                    &config,
+                    &rules,
+                    Some(&matcher),
+                    live_upstream,
+                    &host,
+                    port.unwrap_or(443),
+                    engine_running,
+                );
                 let _ = send_msg(&writer, &ServerMessage::RuleLookupResult { id, result });
             }
             ClientMessage::GetSplitStatus { id } => {
@@ -2258,8 +2343,9 @@ mod tests {
             ],
             ..Config::default()
         };
+        let rules = RuleSet::new(cfg.routes.clone());
         assert_eq!(
-            rule_lookup(&cfg, None, None, "www.example.com", 443, true),
+            rule_lookup(&cfg, &rules, None, None, "www.example.com", 443, true),
             RuleLookupWire {
                 rule: Some(1),
                 action: RouteAction::Direct,
@@ -2270,7 +2356,7 @@ mod tests {
             "命中的规则：序号与动作都给界面"
         );
         assert_eq!(
-            rule_lookup(&cfg, None, None, "api.example.com", 8443, false),
+            rule_lookup(&cfg, &rules, None, None, "api.example.com", 8443, false),
             RuleLookupWire {
                 rule: Some(0),
                 action: RouteAction::Cf,
@@ -2280,7 +2366,7 @@ mod tests {
             }
         );
         assert_eq!(
-            rule_lookup(&cfg, None, None, "printer.lan", 8080, true),
+            rule_lookup(&cfg, &rules, None, None, "printer.lan", 8080, true),
             RuleLookupWire {
                 rule: None,
                 action: RouteAction::Proxy,
@@ -2291,23 +2377,23 @@ mod tests {
             "没有规则命中、有上游：走上游链"
         );
         assert_eq!(
-            rule_lookup(&cfg, None, None, "broken.example.com", 443, true).rule,
+            rule_lookup(&cfg, &rules, None, None, "broken.example.com", 443, true).rule,
             Some(1),
             "动作未知的规则被跳过，继续往后匹配"
         );
         assert_eq!(
-            rule_lookup(&cfg, None, None, "broken.test", 443, true).rule,
+            rule_lookup(&cfg, &rules, None, None, "broken.test", 443, true).rule,
             None,
             "只有动作未知的规则匹配时，等于没有规则命中"
         );
         cfg.upstreams.clear();
         assert_eq!(
-            rule_lookup(&cfg, None, None, "printer.lan", 8080, true).action,
+            rule_lookup(&cfg, &rules, None, None, "printer.lan", 8080, true).action,
             RouteAction::Direct,
             "没有上游：直连"
         );
         assert_eq!(
-            rule_lookup(&cfg, None, None, "localhost", 80, true).action,
+            rule_lookup(&cfg, &rules, None, None, "localhost", 80, true).action,
             RouteAction::Direct,
             "默认直连规则：直连"
         );

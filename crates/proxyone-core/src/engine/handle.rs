@@ -88,6 +88,24 @@ impl EngineHandle {
         self.state.snapshot()
     }
 
+    /// 不含日志的快照；daemon 的 RuntimeView 用独立日志通道，无需重复复制日志环。
+    pub fn snapshot_without_logs(&self) -> super::state::Snapshot {
+        self.state.snapshot_without_logs()
+    }
+
+    /// 日志环当前代次与全部内容（首次/强制重置时使用）。
+    pub fn logs_snapshot(&self) -> (u64, Vec<super::state::LogEntry>) {
+        self.state.logs_snapshot()
+    }
+
+    /// 日志环当前代次与内容（仅在需要同步时调用）。
+    pub fn logs_snapshot_if_changed(
+        &self,
+        since: u64,
+    ) -> Option<(u64, Vec<super::state::LogEntry>)> {
+        self.state.logs_snapshot_if_changed(since)
+    }
+
     /// 健康检查时间线快照：每上游 120 个 10s 格（最近 20 分钟）。
     pub fn timeline_snapshot(&self) -> Vec<Vec<super::state::TimelineCell>> {
         self.state.timeline_snapshot()

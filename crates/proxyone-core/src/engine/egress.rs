@@ -14,11 +14,12 @@
 //! 0，[`connect_out`] 直通 tokio 原始路径。loopback 流量不受影响：Linux 的
 //! `local` 表（优先级 0）先于 fwmark 规则（5000）命中。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 static EGRESS_MARK: AtomicU32 = AtomicU32::new(0);
@@ -220,24 +221,55 @@ const DNS_CACHE_CAP: usize = 1024;
 const DNS_POS_TTL_MAX_SECS: u64 = 300;
 const DNS_NEG_TTL_SECS: u64 = 5;
 
-fn dns_cache() -> &'static Mutex<HashMap<String, DnsCacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, DnsCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct DnsCache {
+    proxy: HashMap<String, DnsCacheEntry>,
+    bypass: HashMap<String, DnsCacheEntry>,
 }
 
-fn dns_cache_key(host: &str, bypass: bool) -> String {
-    format!(
-        "{}:{}",
-        if bypass { "m" } else { "p" },
-        host.to_ascii_lowercase()
-    )
+impl DnsCache {
+    fn table(&self, bypass: bool) -> &HashMap<String, DnsCacheEntry> {
+        if bypass { &self.bypass } else { &self.proxy }
+    }
+
+    fn table_mut(&mut self, bypass: bool) -> &mut HashMap<String, DnsCacheEntry> {
+        if bypass {
+            &mut self.bypass
+        } else {
+            &mut self.proxy
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.proxy.len() + self.bypass.len()
+    }
+
+    fn retain_valid(&mut self, generation: u64, now: Instant) {
+        let keep = |e: &DnsCacheEntry| e.generation == generation && e.expires_at > now;
+        self.proxy.retain(|_, e| keep(e));
+        self.bypass.retain(|_, e| keep(e));
+    }
+}
+
+fn dns_cache() -> &'static RwLock<DnsCache> {
+    static CACHE: LazyLock<RwLock<DnsCache>> = LazyLock::new(|| RwLock::new(DnsCache::default()));
+    &CACHE
+}
+
+fn dns_cache_key(host: &str) -> Cow<'_, str> {
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 
 fn dns_cache_get(host: &str, bypass: bool) -> Option<Vec<Ipv4Addr>> {
     let now = Instant::now();
     let generation = EGRESS_GEN.load(Ordering::SeqCst);
-    let map = dns_cache().lock().ok()?;
-    let e = map.get(&dns_cache_key(host, bypass))?;
+    let key = dns_cache_key(host);
+    let cache = dns_cache().read().ok()?;
+    let e = cache.table(bypass).get(key.as_ref())?;
     if e.generation != generation || e.expires_at <= now {
         return None;
     }
@@ -255,17 +287,19 @@ fn dns_cache_put(host: &str, bypass: bool, answer: &DnsAnswer) {
             .unwrap_or(DNS_NEG_TTL_SECS as u32)
             .clamp(1, DNS_POS_TTL_MAX_SECS as u32) as u64
     };
-    let Ok(mut map) = dns_cache().lock() else {
+    let key = dns_cache_key(host);
+    let Ok(mut cache) = dns_cache().write() else {
         return;
     };
-    if map.len() >= DNS_CACHE_CAP {
-        map.retain(|_, e| e.generation == generation && e.expires_at > now);
-        if map.len() >= DNS_CACHE_CAP {
-            map.clear();
+    if cache.len() >= DNS_CACHE_CAP {
+        cache.retain_valid(generation, now);
+        if cache.len() >= DNS_CACHE_CAP {
+            cache.proxy.clear();
+            cache.bypass.clear();
         }
     }
-    map.insert(
-        dns_cache_key(host, bypass),
+    cache.table_mut(bypass).insert(
+        key.into_owned(),
         DnsCacheEntry {
             addrs: answer.addrs.clone(),
             expires_at: now + Duration::from_secs(ttl),
@@ -1049,8 +1083,15 @@ mod tests {
         assert!(parse_a_reply(&b).addrs.is_empty());
     }
 
+    static DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn dns_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        DNS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn dns_cache_ttl_and_generation_invalidate() {
+        let _guard = dns_test_lock();
         let host = "dns-cache-test.invalid";
         let answer = DnsAnswer {
             addrs: vec![Ipv4Addr::new(203, 0, 113, 7)],
@@ -1060,9 +1101,38 @@ mod tests {
         assert_eq!(dns_cache_get(host, true).unwrap(), answer.addrs);
         // bypass 与非 bypass 缓存隔离
         assert!(dns_cache_get(host, false).is_none());
+        // host 大小写归一化后命中同一项
+        assert_eq!(
+            dns_cache_get("DNS-Cache-Test.INVALID", true).unwrap(),
+            answer.addrs
+        );
         // 旁路 mark/iface 变化（代际递增）后缓存失效
         bump_egress_generation();
         assert!(dns_cache_get(host, true).is_none());
+    }
+
+    #[test]
+    fn dns_cache_stays_bounded_when_full() {
+        let _guard = dns_test_lock();
+        {
+            let mut cache = dns_cache().write().unwrap();
+            cache.proxy.clear();
+            cache.bypass.clear();
+        }
+        let answer = DnsAnswer {
+            addrs: vec![Ipv4Addr::new(203, 0, 113, 8)],
+            ttl: Some(60),
+        };
+        for i in 0..DNS_CACHE_CAP {
+            dns_cache_put(&format!("cap-{i}.invalid"), true, &answer);
+        }
+        assert_eq!(dns_cache().read().unwrap().len(), DNS_CACHE_CAP);
+        dns_cache_put("overflow.invalid", true, &answer);
+        assert_eq!(
+            dns_cache().read().unwrap().len(),
+            1,
+            "满容量且无过期项时清空双表后只保留新项"
+        );
     }
 
     #[test]

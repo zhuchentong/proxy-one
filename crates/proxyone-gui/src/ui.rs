@@ -488,6 +488,8 @@ pub struct App {
     /// `--minimized` 启动后延迟隐藏（等待 Wayland 窗口映射到 sway 后再移到 scratchpad）。
     pub(crate) startup_hide_at: Option<std::time::Instant>,
     pub(crate) startup_hide_tries: u8,
+    /// 当前帧复用的状态快照：logic 采样一次，ui 直接使用，避免每帧多次克隆。
+    pub(crate) frame_snapshot: Option<std::sync::Arc<proxyone_core::engine::Snapshot>>,
 }
 
 impl App {
@@ -588,6 +590,7 @@ impl App {
             activation_rx: None,
             startup_hide_at: None,
             startup_hide_tries: 0,
+            frame_snapshot: None,
         }
     }
 
@@ -1538,10 +1541,12 @@ impl eframe::App for App {
         }
         // 窗口尺寸跟踪：变化防抖 1s 后落盘（logic 在窗口隐藏时也会被调用）
         self.track_window(ctx);
+        // 每帧只取一次快照：托盘、应用结果、后台任务提示与 ui() 共用。
+        let frame_snapshot = std::sync::Arc::new(self.engine.snapshot());
+        self.frame_snapshot = Some(frame_snapshot.clone());
         // 托盘信息放在 logic() 刷新：窗口隐藏到托盘时依然每秒同步
         if let Some(tray) = &mut self.tray {
-            let snap = self.engine.snapshot();
-            tray.sync_snapshot(&snap);
+            tray.sync_snapshot(&frame_snapshot);
             tray.set_sysproxy_checked(self.sysproxy_on);
             tray.set_tun_checked(self.cfg.tun.enabled);
         }
@@ -1561,7 +1566,7 @@ impl eframe::App for App {
         self.drain_update_events();
         // 保存并应用后等待引擎给出最终结果：Running 成功 / BindFailed 失败 / 超时兜底
         if self.apply_wait.is_some() {
-            let snap_now = self.engine.snapshot();
+            let snap_now = &frame_snapshot;
             let timed_out = self
                 .apply_wait
                 .as_ref()
@@ -1587,7 +1592,7 @@ impl eframe::App for App {
             }
         }
         // 检查/下载/上游测试/池刷新进行中提高重绘频率，让进度条与转圈动画流动
-        let busy_snap = self.engine.snapshot();
+        let busy_snap = &frame_snapshot;
         // CF 池任务完成提示：走全局状态卡，停留其他页面也能看到
         // （引擎重启后序号回落，自动重置基线）
         if busy_snap.pool.job_seq < self.pool_job_seen {
@@ -1608,7 +1613,7 @@ impl eframe::App for App {
             }
         }
         // 「测试全部」：结果齐了给汇总提示，太久没结果给超时提示
-        self.poll_test_all(&busy_snap);
+        self.poll_test_all(busy_snap);
         crate::platform::window_control::set_gui_dirty(self.dirty);
         let spinning = self.apply_wait.is_some()
             || self.test_all.is_some()
@@ -1636,7 +1641,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
             return;
         }
-        let snap = self.engine.snapshot();
+        let snap = self
+            .frame_snapshot
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(self.engine.snapshot()));
         // 每帧采样与页面开关无关：保证统计页热力图始终是真正的「最近 15 分钟」
         self.sample_rates(&snap);
 

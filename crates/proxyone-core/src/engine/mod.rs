@@ -37,7 +37,8 @@ mod url;
 pub use cf::HostStatus;
 pub use handle::EngineHandle;
 pub use router::{
-    RoutePlan, has_upstream, plan_route, plan_route_with_split, plan_route_with_upstreams,
+    RoutePlan, RuleSet, has_upstream, plan_route, plan_route_with_set, plan_route_with_split,
+    plan_route_with_upstreams,
 };
 pub use state::{
     CellKind, CheckSample, HealthStatus, LogEntry, LogLevel, Phase, Snapshot, TimelineCell,

@@ -3,6 +3,7 @@
 //! 规则优先级由路由层统一决定：手动规则 → 零上游 → gfwlist →
 //! GeoData → 上游优先级链。本模块只负责数据解析、快照替换与缓存。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::IpAddr;
@@ -97,16 +98,22 @@ impl DomainSet {
     fn insert(&mut self, domain: &str) {
         let d = normalize_domain(domain);
         if !d.is_empty() {
-            self.domains.insert(d);
+            self.domains.insert(d.into_owned());
         }
     }
 
+    #[cfg(test)]
     fn matched(&self, host: &str) -> Option<&str> {
         let host = normalize_domain(host);
+        self.matched_normalized(host.as_ref())
+    }
+
+    /// host 已归一化；供 SplitRules 内部避免重复归一化与分配。
+    fn matched_normalized(&self, host: &str) -> Option<&str> {
         if host.is_empty() {
             return None;
         }
-        let mut cur = host.as_str();
+        let mut cur = host;
         loop {
             if let Some(hit) = self.domains.get(cur) {
                 return Some(hit.as_str());
@@ -140,15 +147,21 @@ impl GeoSiteData {
         self.suffix.domains.len() + self.full.len() + self.plain.len()
     }
 
+    #[cfg(test)]
     fn matched(&self, host: &str) -> Option<&str> {
         let host = normalize_domain(host);
+        self.matched_normalized(host.as_ref())
+    }
+
+    /// host 已归一化；避免上层已归一化后在此重复处理。
+    fn matched_normalized(&self, host: &str) -> Option<&str> {
         if host.is_empty() {
             return None;
         }
-        if let Some(hit) = self.full.get(&host) {
+        if let Some(hit) = self.full.get(host) {
             return Some(hit.as_str());
         }
-        if let Some(hit) = self.suffix.matched(&host) {
+        if let Some(hit) = self.suffix.matched_normalized(host) {
             return Some(hit);
         }
         for p in &self.plain {
@@ -160,12 +173,16 @@ impl GeoSiteData {
     }
 }
 
-fn normalize_domain(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+fn normalize_domain(raw: &str) -> Cow<'_, str> {
+    let s = raw.trim();
+    let s = s.trim_start_matches('[');
+    let s = s.trim_end_matches(']');
+    let s = s.trim_end_matches('.');
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 fn valid_domain(domain: &str) -> bool {
@@ -279,10 +296,10 @@ fn parse_gfwlist_line(raw: &str) -> Option<(AbpTarget, String)> {
         return None;
     }
     let domain = normalize_domain(rest);
-    if !valid_domain(&domain) {
+    if !valid_domain(domain.as_ref()) {
         return None;
     }
-    Some((target, domain))
+    Some((target, domain.into_owned()))
 }
 
 fn parse_gfwlist_bytes(bytes: &[u8]) -> Result<GfwlistData, String> {
@@ -429,22 +446,22 @@ fn parse_geosite_entry(msg: &[u8], out: &mut GeoSiteData, wanted: bool) -> Resul
             0 => {
                 let v = normalize_domain(&value);
                 if !v.is_empty() {
-                    out.plain.push(v);
+                    out.plain.push(v.into_owned());
                 }
             }
             1 => out.skipped += 1, // 正则：首版忽略
             2 => {
                 let v = normalize_domain(&value);
-                if valid_domain(&v) {
-                    out.suffix.insert(&v);
+                if valid_domain(v.as_ref()) {
+                    out.suffix.insert(v.as_ref());
                 } else {
                     out.skipped += 1;
                 }
             }
             3 => {
                 let v = normalize_domain(&value);
-                if valid_domain(&v) {
-                    out.full.insert(v);
+                if valid_domain(v.as_ref()) {
+                    out.full.insert(v.into_owned());
                 } else {
                     out.skipped += 1;
                 }
@@ -518,21 +535,26 @@ impl Default for SplitRules {
 }
 
 impl SplitRules {
-    /// 对已归一化的 host 做 gfwlist → GeoData 判定；返回 `None` 表示数据缺失、回退默认链。
+    /// 查询自动分流判定；返回 `None` 表示数据缺失、回退默认链。
     pub fn decide(&self, host: &str) -> Option<SplitDecision> {
         let host = normalize_domain(host);
+        self.decide_normalized(host.as_ref())
+    }
+
+    /// 对已归一化的 host 做 gfwlist → GeoData 判定，避免重复归一化。
+    pub fn decide_normalized(&self, host: &str) -> Option<SplitDecision> {
         if host.is_empty() {
             return None;
         }
         if self.gfwlist_loaded {
-            if let Some(hit) = self.gfwlist.whitelist.matched(&host) {
+            if let Some(hit) = self.gfwlist.whitelist.matched_normalized(host) {
                 return Some(SplitDecision {
                     action: RouteAction::Direct,
                     source: RuleSource::GfwlistWhitelist,
                     detail: Some(hit.to_string()),
                 });
             }
-            if let Some(hit) = self.gfwlist.proxy.matched(&host) {
+            if let Some(hit) = self.gfwlist.proxy.matched_normalized(host) {
                 return Some(SplitDecision {
                     action: RouteAction::Proxy,
                     source: RuleSource::Gfwlist,
@@ -578,7 +600,7 @@ impl SplitRules {
         if !self.geosite_loaded {
             return None;
         }
-        if let Some(hit) = self.geosite.matched(&host) {
+        if let Some(hit) = self.geosite.matched_normalized(host) {
             return Some(SplitDecision {
                 action: RouteAction::Direct,
                 source: RuleSource::GeoSite,
@@ -740,10 +762,16 @@ pub fn load_rules_from_dir(dir: &Path, enabled: bool) -> Arc<SplitRules> {
     })
 }
 
+/// 缓存值显式区分负结果与命中，外层 HashMap 是否存在才表示「未缓存」。
+enum CachedDecision {
+    Negative,
+    Hit(Arc<SplitDecision>),
+}
+
 #[derive(Default)]
 struct SplitCache {
     version: u64,
-    entries: HashMap<String, Option<SplitDecision>>,
+    entries: HashMap<String, CachedDecision>,
 }
 
 /// 可热替换的自动分流快照 + 有界查询缓存。
@@ -792,7 +820,9 @@ impl SplitMatcher {
     }
 
     /// 查询自动分流判定（带缓存）；缓存按数据版本失效，容量有上限。
-    pub fn decide(&self, host: &str) -> Option<SplitDecision> {
+    ///
+    /// 命中与负结果都缓存；返回值共享 `Arc`，调用方无需再克隆明细字符串。
+    pub fn decide(&self, host: &str) -> Option<Arc<SplitDecision>> {
         let key = normalize_domain(host);
         if key.is_empty() {
             return None;
@@ -802,12 +832,15 @@ impl SplitMatcher {
         {
             let cache = self.cache.read().unwrap();
             if cache.version == version
-                && let Some(hit) = cache.entries.get(&key)
+                && let Some(hit) = cache.entries.get(key.as_ref())
             {
-                return hit.clone();
+                return match hit {
+                    CachedDecision::Negative => None,
+                    CachedDecision::Hit(decision) => Some(decision.clone()),
+                };
             }
         }
-        let decision = rules.decide(&key);
+        let decision = rules.decide_normalized(key.as_ref()).map(Arc::new);
         let mut cache = self.cache.write().unwrap();
         if cache.version != version {
             cache.version = version;
@@ -819,7 +852,13 @@ impl SplitMatcher {
                 cache.entries.remove(&k);
             }
         }
-        cache.entries.insert(key, decision.clone());
+        cache.entries.insert(
+            key.into_owned(),
+            match &decision {
+                Some(decision) => CachedDecision::Hit(decision.clone()),
+                None => CachedDecision::Negative,
+            },
+        );
         decision
     }
 }
@@ -1140,14 +1179,20 @@ mod tests {
         let matcher = SplitMatcher::new();
         matcher.replace(load_rules_from_dir(&dir, true));
         assert!(matcher.decide("example.com").is_none());
+        assert!(matcher.decide("sub.example.com").is_none());
+        // 归一化后的同一域名大小写/尾点查询复用同一缓存项
+        assert!(matcher.decide("SUB.Example.COM.").is_none());
 
         std::fs::write(dir.join(GFWLIST_FILE), b64(b"||example.com\n")).unwrap();
         let rules2 = load_rules_from_dir(&dir, true);
         assert!(rules2.report.gfwlist_loaded);
         matcher.replace(rules2);
+        // 旧版本缓存过的负结果在数据版本变化后必须失效
         let hit = matcher.decide("sub.example.com").unwrap();
         assert_eq!(hit.source, RuleSource::Gfwlist);
         assert_eq!(hit.action, RouteAction::Proxy);
+        let upper = matcher.decide("SUB.Example.COM.").unwrap();
+        assert_eq!(upper.action, RouteAction::Proxy);
     }
 
     #[test]

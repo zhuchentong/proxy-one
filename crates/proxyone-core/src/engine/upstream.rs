@@ -6,6 +6,7 @@ pub mod dial_socks5;
 pub(crate) mod mock;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -94,6 +95,24 @@ pub async fn probe(addr: &str, timeout: Duration) -> Result<ResolvedKind, String
     }
 }
 
+const KIND_HTTP: u8 = 1;
+const KIND_SOCKS5: u8 = 2;
+
+fn kind_code(kind: ResolvedKind) -> u8 {
+    match kind {
+        ResolvedKind::Http => KIND_HTTP,
+        ResolvedKind::Socks5 => KIND_SOCKS5,
+    }
+}
+
+fn kind_from_code(code: u8) -> Option<ResolvedKind> {
+    match code {
+        KIND_HTTP => Some(ResolvedKind::Http),
+        KIND_SOCKS5 => Some(ResolvedKind::Socks5),
+        _ => None,
+    }
+}
+
 /// 解析上游的线路协议：显式指定直接返回；auto 类型探测一次后缓存。
 pub async fn resolve_kind(ctx: &Arc<EngineCtx>, idx: usize) -> Result<ResolvedKind, String> {
     let up = &ctx.cfg.upstreams[idx];
@@ -101,12 +120,16 @@ pub async fn resolve_kind(ctx: &Arc<EngineCtx>, idx: usize) -> Result<ResolvedKi
         UpstreamKind::Http => Ok(ResolvedKind::Http),
         UpstreamKind::Socks5 => Ok(ResolvedKind::Socks5),
         UpstreamKind::Auto => {
-            if let Some(k) = ctx.kind_cache.lock().unwrap().get(&up.addr) {
-                return Ok(*k);
+            if let Some(slot) = ctx.kind_cache.get(idx)
+                && let Some(k) = kind_from_code(slot.load(Ordering::Acquire))
+            {
+                return Ok(k);
             }
             let t = dial_timeout(ctx);
             let k = probe(&up.addr, t).await?;
-            ctx.kind_cache.lock().unwrap().insert(up.addr.clone(), k);
+            if let Some(slot) = ctx.kind_cache.get(idx) {
+                slot.store(kind_code(k), Ordering::Release);
+            }
             ctx.state.update(idx, |u| {
                 u.detected = Some(k.label().to_string());
             });

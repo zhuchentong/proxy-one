@@ -20,34 +20,51 @@ use tokio::sync::watch;
 use crate::config::{Config, RouteAction, RouteRule};
 use crate::split::SplitMatcher;
 
+#[cfg(test)]
+use super::router::effective_rule;
+use super::router::{RuleSet, effective_rule_set};
+
 /// 转发规则表：可整体替换，每次替换版本号加一。
+///
+/// 规则内容与编译索引放在同一个 `RuleSet` 中，快照返回后两者始终一致。
 pub struct RuleTable {
-    inner: RwLock<(Arc<Vec<RouteRule>>, u64)>,
+    inner: RwLock<(Arc<RuleSet>, u64)>,
 }
 
 impl RuleTable {
     /// 建表；初始版本号为 1。
     pub fn new(rules: Vec<RouteRule>) -> Self {
         RuleTable {
-            inner: RwLock::new((Arc::new(rules), 1)),
+            inner: RwLock::new((Arc::new(RuleSet::new(rules)), 1)),
         }
     }
 
     /// 当前的规则与版本号（两者一定一致）。
     pub fn snapshot(&self) -> (Arc<Vec<RouteRule>>, u64) {
+        let guard = self.inner.read().unwrap();
+        (guard.0.rules_arc().clone(), guard.1)
+    }
+
+    /// 当前规则、已编译索引与版本号；热路径使用这一入口避免重复构建索引。
+    pub fn snapshot_set(&self) -> (Arc<RuleSet>, u64) {
         self.inner.read().unwrap().clone()
     }
 
     /// 换入新规则并递增版本号，返回被换下的旧表。
     /// 新旧内容相同则什么都不做（版本号不变），返回 `None`。
     pub fn replace(&self, rules: Vec<RouteRule>) -> Option<(Arc<Vec<RouteRule>>, u64)> {
-        let mut guard = self.inner.write().unwrap();
-        if *guard.0 == rules {
+        // 先在锁外构建候选规则集；若内容没变则避免无谓的索引编译。
+        if self.inner.read().unwrap().0.rules() == rules.as_slice() {
             return None;
         }
-        let old = guard.clone();
+        let candidate = Arc::new(RuleSet::new(rules));
+        let mut guard = self.inner.write().unwrap();
+        if guard.0.rules() == candidate.rules() {
+            return None;
+        }
+        let old = (guard.0.rules_arc().clone(), guard.1);
         guard.1 += 1;
-        guard.0 = Arc::new(rules);
+        guard.0 = candidate;
         Some(old)
     }
 }
@@ -75,6 +92,7 @@ pub fn verdict_of(rules: &[RouteRule], cfg: &Config, host: &str, port: u16) -> V
 }
 
 /// 按当前自动分流快照判定选路结论：自动代理映射为 `Chain`，自动直连映射为 `Direct`。
+#[cfg(test)]
 pub fn verdict_of_with_split(
     rules: &[RouteRule],
     cfg: &Config,
@@ -82,7 +100,29 @@ pub fn verdict_of_with_split(
     host: &str,
     port: u16,
 ) -> Verdict {
-    if let Some((_, rule)) = super::router::effective_rule(rules, host, port) {
+    let matched = effective_rule(rules, host, port).map(|(_, rule)| rule);
+    verdict_with_rule(matched, cfg, split, host)
+}
+
+/// 使用已编译索引版本的 [`verdict_of_with_split`]，供连接登记与规则重扫使用。
+pub(crate) fn verdict_of_set_with_split(
+    rules: &RuleSet,
+    cfg: &Config,
+    split: Option<&SplitMatcher>,
+    host: &str,
+    port: u16,
+) -> Verdict {
+    let matched = effective_rule_set(rules, host, port).map(|(_, rule)| rule);
+    verdict_with_rule(matched, cfg, split, host)
+}
+
+fn verdict_with_rule(
+    rule: Option<&RouteRule>,
+    cfg: &Config,
+    split: Option<&SplitMatcher>,
+    host: &str,
+) -> Verdict {
+    if let Some(rule) = rule {
         return Verdict::Rule {
             action: rule.action,
             upstream: rule.upstream.clone(),
@@ -166,11 +206,11 @@ impl ConnRegistry {
         let shard = Self::shard_of(id);
         // 锁内读当前规则：这之后发生的换表都会被换表后的扫描看到。
         let mut entries = self.shards[shard].lock().unwrap();
-        let (current, version) = rules.snapshot();
+        let (current, version) = rules.snapshot_set();
         let verdict = if recorded_version == version {
             verdict
         } else {
-            let now = verdict_of_with_split(&current, cfg, split, host, port);
+            let now = verdict_of_set_with_split(&current, cfg, split, host, port);
             if now != verdict {
                 let _ = cancel.send(true);
             }
@@ -208,7 +248,7 @@ impl ConnRegistry {
         cfg: &Config,
         split: Option<&SplitMatcher>,
     ) -> usize {
-        let (current, version) = rules.snapshot();
+        let (current, version) = rules.snapshot_set();
         let mut cancelled = 0;
         for shard in &self.shards {
             let mut entries = shard.lock().unwrap();
@@ -217,7 +257,7 @@ impl ConnRegistry {
                 if entry.version >= version {
                     continue;
                 }
-                let now = verdict_of_with_split(&current, cfg, split, &entry.host, entry.port);
+                let now = verdict_of_set_with_split(&current, cfg, split, &entry.host, entry.port);
                 entry.version = version;
                 if now != entry.verdict {
                     entry.verdict = now;

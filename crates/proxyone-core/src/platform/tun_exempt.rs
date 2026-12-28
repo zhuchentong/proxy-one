@@ -14,12 +14,12 @@
 //!
 //! 系统相关的读写都在 Linux 实现里；本文件只放跨平台纯逻辑与状态机。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -194,12 +194,13 @@ pub fn count_rules(json: &serde_json::Value) -> Option<usize> {
 
 // ---------------- 未豁免登记表：硬性防环路 ----------------
 
-static UNPROTECTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static UNPROTECTED: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
 
 /// 登记尚无豁免的回环上游地址（配置里的 `host:port` 原文）。
 pub fn set_unprotected(addrs: Vec<String>) {
-    if let Ok(mut g) = UNPROTECTED.lock() {
-        *g = addrs;
+    if let Ok(mut g) = UNPROTECTED.write() {
+        *g = addrs.into_iter().collect();
     }
 }
 
@@ -210,8 +211,8 @@ pub fn clear_unprotected() {
 /// TUN 激活期间，该上游是否禁止转发/探测（没有豁免的本机回环上游）。
 pub fn is_unprotected(addr: &str) -> bool {
     UNPROTECTED
-        .lock()
-        .map(|g| g.iter().any(|a| a == addr))
+        .read()
+        .map(|g| g.contains(addr))
         .unwrap_or(false)
 }
 

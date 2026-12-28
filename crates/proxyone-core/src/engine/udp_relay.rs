@@ -446,7 +446,9 @@ async fn inbound(
     }
     // 字面 fake-IP：virtual DNS 的域名映射已过期，真实目标已无从得知。不建会话、
     // 不转上游（转了上游会替我们去连这个假地址）
-    if super::egress::bypass_active() && super::router::is_stale_fake_ip(&ctx.cfg, &dst.host()) {
+    if super::egress::bypass_active()
+        && super::router::is_stale_fake_ip_in_pool(&dst.host(), &ctx.fake_ip_pool)
+    {
         if LOG_DROP.allow() {
             ctx.log(
                 LogLevel::Warn,
@@ -588,8 +590,8 @@ async fn establish(
     let guard = CountGuard::acquire()?;
     let host = dst.host();
     let port = dst.port();
-    let (rules, _) = ctx.rules.snapshot();
-    let plan = router::plan_route_with_upstreams(
+    let (rules, _) = ctx.rules.snapshot_set();
+    let plan = router::plan_route_with_set(
         &rules,
         &ctx.cfg,
         Some(&ctx.split),
@@ -612,7 +614,7 @@ async fn establish(
     }
 
     let mut last = String::from("无候选上游");
-    for i in ctx.candidates() {
+    for i in ctx.candidates().iter().copied() {
         let name = ctx.cfg.upstreams[i].name.clone();
         let addr = ctx.cfg.upstreams[i].addr.clone();
         if egress::upstream_blocked(&addr) {
@@ -639,7 +641,7 @@ async fn establish(
         match associate_upstream(ctx, i, &addr).await {
             Ok(dg) => {
                 ctx.state.record_conn(i);
-                if ctx.state.set_active(&name) {
+                if ctx.state.set_active_idx(i) {
                     ctx.log(
                         LogLevel::Ok,
                         format!("🔀 使用上游 [{name}] 服务 UDP {host}:{port}"),
